@@ -7,8 +7,10 @@ package inflight
 import (
 	"fmt"
 	"runtime"
-	"sync"
 	"testing"
+
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // BenchmarkTracker benchmarks the overhead of Start/Stop under varying parallelism.
@@ -28,29 +30,30 @@ func BenchmarkTracker(b *testing.B) {
 			const batchSize = 100
 			// Each element of ch corresponds to a batch of operations to be performed.
 			// The batch size is intended to amortize the overhead of channel operations.
-			ch := make(chan int, 1+b.N/batchSize)
+			ch := dst.MakeChan[int](dstworld.Real(), 1+b.N/batchSize)
 
 			tr := NewTracker()
-			var wg sync.WaitGroup
+			var wg dst.WaitGroup
 			for range parallelism {
 				wg.Add(1)
-				go func() {
+				dstworld.Real().Go(func() {
 					defer wg.Done()
 
-					for numOps := range ch {
+					for numOps := range ch.All() {
 						for range numOps {
 							h := tr.Start()
 							tr.Stop(h)
 						}
 					}
-				}()
+				})
+
 			}
 
 			numOps := int64(b.N) * int64(parallelism)
 			for i := int64(0); i < numOps; i += batchSize {
-				ch <- int(min(batchSize, numOps-i))
+				ch.Send(int(min(batchSize, numOps-i)))
 			}
-			close(ch)
+			ch.Close()
 			wg.Wait()
 		})
 	}

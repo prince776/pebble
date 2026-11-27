@@ -7,6 +7,8 @@ package pebble
 import (
 	"bytes"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 	"io"
 	"regexp"
 	"runtime"
@@ -872,6 +874,13 @@ type Options struct {
 	//
 	// The default value uses the underlying operating system's file system.
 	FS vfs.FS
+
+	// World provides goroutines, time, locks that wait and randomness (see
+	// github.com/prince776/go-dst-kit). Nil means the real World: plain
+	// goroutines and the real clock. Simulation tests set a simulated one
+	// (and an FS over its disk), so a run is decided by its seed. File I/O
+	// always goes through FS, not the World.
+	World *dst.World
 
 	// KeySchema is the name of the key schema that should be used when writing
 	// new sstables. There must be a key schema with this name defined in
@@ -1753,11 +1762,12 @@ func (o *Options) EnsureDefaults() {
 	if o.Experimental.VirtualTableRewriteUnreferencedFraction == nil {
 		o.Experimental.VirtualTableRewriteUnreferencedFraction = func() float64 { return defaultVirtualTableUnreferencedFraction }
 	}
+	o.World = dstworld.Or(o.World)
 	if o.Experimental.Tiering.NowFn == nil {
-		o.Experimental.Tiering.NowFn = time.Now
+		o.Experimental.Tiering.NowFn = o.World.Now
 	}
 	if o.private.timeNow == nil {
-		o.private.timeNow = time.Now
+		o.private.timeNow = o.World.Now
 	}
 }
 

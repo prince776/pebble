@@ -5,10 +5,10 @@
 package ackseq
 
 import (
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -24,7 +24,7 @@ const (
 type S struct {
 	next atomic.Uint64
 	mu   struct {
-		sync.Mutex
+		dst.Mutex
 		base   uint64
 		window [windowBytes]uint8
 	}

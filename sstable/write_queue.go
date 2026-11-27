@@ -1,17 +1,18 @@
 package sstable
 
 import (
-	"sync"
-
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/sstable/block"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 type writeTask struct {
 	// Since writeTasks are pooled, the compressionDone channel will be re-used.
 	// It is necessary that any writes to the channel have already been read,
 	// before adding the writeTask back to the pool.
-	compressionDone chan bool
+	compressionDone dst.Chan[bool]
+	world           *dst.World // compressionDone's
 	buf             *dataBlockBuf
 	// If this is not nil, then this index block will be flushed.
 	flushableIndexBlock *indexBlockBuf
@@ -38,8 +39,9 @@ func (task *writeTask) clear() {
 // writeTask.compressionDone to indicate that the compression job associated with
 // a writeTask has finished.
 type writeQueue struct {
-	tasks  chan *writeTask
-	wg     sync.WaitGroup
+	world  *dst.World
+	tasks  dst.Chan[*writeTask]
+	wg     dst.WaitGroup
 	writer *RawRowWriter
 
 	// err represents an error which is encountered when the write queue attempts
@@ -50,12 +52,12 @@ type writeQueue struct {
 }
 
 func newWriteQueue(size int, writer *RawRowWriter) *writeQueue {
-	w := &writeQueue{}
-	w.tasks = make(chan *writeTask, size)
+	w := &writeQueue{world: dstworld.Or(writer.world)}
+	w.tasks = dst.MakeChan[*writeTask](dstworld.Or(writer.world), size)
 	w.writer = writer
 
 	w.wg.Add(1)
-	go w.runWorker()
+	dstworld.Or(writer.world).Go(func() { w.runWorker() })
 	return w
 }
 
@@ -92,8 +94,8 @@ func (w *writeQueue) releaseBuffers(task *writeTask) {
 }
 
 func (w *writeQueue) runWorker() {
-	for task := range w.tasks {
-		<-task.compressionDone
+	for task := range w.tasks.All() {
+		task.compressionDone.Recv()
 
 		if w.err == nil {
 			w.err = w.performWrite(task)
@@ -108,7 +110,7 @@ func (w *writeQueue) runWorker() {
 // are no longer valid once writeQueue.add has been called at least once.
 func (w *writeQueue) addSync(task *writeTask) error {
 	// This should instantly return without blocking.
-	<-task.compressionDone
+	task.compressionDone.Recv()
 
 	if w.err == nil {
 		w.err = w.performWrite(task)
@@ -126,7 +128,7 @@ func (w *writeQueue) finish() error {
 		return w.err
 	}
 
-	close(w.tasks)
+	w.tasks.Close()
 	w.wg.Wait()
 	w.closed = true
 	return w.err

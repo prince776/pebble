@@ -8,9 +8,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"math"
 	"slices"
-	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -19,6 +19,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/block/blockkind"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // RewriteKeySuffixesAndReturnFormat copies the content of the passed SSTable
@@ -153,18 +154,18 @@ func rewriteDataBlocksInParallel(
 	}
 	output := make([]blockWithSpan, len(input))
 
-	var compressionStatsMu sync.Mutex
+	var compressionStatsMu dst.Mutex
 
-	g := &sync.WaitGroup{}
+	g := &dst.WaitGroup{}
 	g.Add(concurrency)
 	type workerErr struct {
 		worker int
 		err    error
 	}
-	errCh := make(chan workerErr, concurrency)
+	errCh := dst.MakeChan[workerErr](dstworld.Or(opts.World), concurrency)
 	for j := 0; j < concurrency; j++ {
 		worker := j
-		go func() {
+		dstworld.Or(opts.World).Go(func() {
 			defer g.Done()
 			rw := newDataBlockRewriter()
 			var inputBlock, inputBlockBuf []byte
@@ -198,19 +199,20 @@ func rewriteDataBlocksInParallel(
 				return nil
 			}()
 			if err != nil {
-				errCh <- workerErr{worker: worker, err: err}
+				errCh.Send(workerErr{worker: worker, err: err})
 			}
 			compressionStatsMu.Lock()
 			compressionStats.Add(physBlockMaker.Compressor.Stats())
 			defer compressionStatsMu.Unlock()
-		}()
+		})
+
 	}
 	g.Wait()
-	close(errCh)
-	if werr, ok := <-errCh; ok {
+	errCh.Close()
+	if werr, ok := errCh.Recv(); ok {
 		// Collect errors from all workers and sort them by worker for determinism.
 		werrs := []workerErr{werr}
-		for werr := range errCh {
+		for werr := range errCh.All() {
 			werrs = append(werrs, werr)
 		}
 		slices.SortFunc(werrs, func(a, b workerErr) int { return cmp.Compare(a.worker, b.worker) })

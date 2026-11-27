@@ -11,14 +11,13 @@ import (
 	"io"
 	"math"
 	"os"
-	"sync"
 	"sync/atomic"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/errors/oserror"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/inflight"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -28,6 +27,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/wal"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -143,11 +143,11 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 	}
 
 	if opts.Cache == nil {
-		opts.Cache = cache.New(opts.CacheSize)
+		opts.Cache = cache.NewWithWorld(opts.World, opts.CacheSize)
 		defer opts.Cache.Unref()
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := dst.WithCancel(opts.World, context.Background())
 	d := &DB{
 		cacheHandle:         opts.Cache.NewHandle(),
 		dirname:             dirname,
@@ -161,7 +161,7 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 		dirs:                rs.dirs,
 		objProvider:         rs.objProvider,
 		closed:              new(atomic.Value),
-		closedCh:            make(chan struct{}),
+		closedCh:            dst.MakeChan[struct{}](opts.World, 0),
 		bgCtx:               ctx,
 		bgCtxCancel:         cancel,
 	}
@@ -171,10 +171,10 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 	if opts.Experimental.CompactionScheduler != nil {
 		d.compactionScheduler = opts.Experimental.CompactionScheduler()
 	} else {
-		d.compactionScheduler = newConcurrencyLimitScheduler(defaultTimeSource{})
+		d.compactionScheduler = newConcurrencyLimitScheduler(opts.World, defaultTimeSource{world: opts.World})
 	}
 	if iterTrackOpts := opts.Experimental.IteratorTracking; iterTrackOpts.PollInterval > 0 && iterTrackOpts.MaxAge > 0 {
-		d.iterTracker = inflight.NewPollingTracker(iterTrackOpts.PollInterval, iterTrackOpts.MaxAge, func(report string) {
+		d.iterTracker = inflight.NewPollingTracker(opts.World, iterTrackOpts.PollInterval, iterTrackOpts.MaxAge, func(report string) {
 			d.opts.Logger.Infof("Long-lived iterators detected:\n%s", report)
 		})
 	}
@@ -231,10 +231,10 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 	d.mu.mem.nextSize = min(opts.MemTableSize, initialMemTableSize)
 	d.mu.compact.cond.L = &d.mu.Mutex
 	d.mu.compact.inProgress = make(map[compaction]struct{})
-	d.mu.compact.noOngoingFlushStartTime = crtime.NowMono()
+	d.mu.compact.noOngoingFlushStartTime = dstworld.NowMono(opts.World)
 	d.mu.snapshots.snapshotList.init()
 	d.mu.snapshots.ongoingExcises = make(map[SeqNum]KeyRange)
-	d.mu.snapshots.ongoingExcisesRemovedCond = sync.NewCond(&d.mu.Mutex)
+	d.mu.snapshots.ongoingExcisesRemovedCond = dst.NewCond(&d.mu.Mutex)
 	d.mu.formatVers.vers.Store(uint64(formatVersion))
 	d.mu.formatVers.marker = rs.fmvMarker
 	d.openedAt = d.opts.private.timeNow()
@@ -334,7 +334,7 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 
 		walOpts.FailoverOptions = opts.WALFailover.FailoverOptions
 
-		walDir, err := wal.ValidateOrInitWALDir(walOpts.Secondary)
+		walDir, err := wal.ValidateOrInitWALDirInWorld(opts.World, walOpts.Secondary)
 		if err != nil {
 			return nil, err
 		}
@@ -358,7 +358,7 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 
 	fileCacheSize := FileCacheSize(opts.MaxOpenFiles)
 	if opts.FileCache == nil {
-		opts.FileCache = NewFileCache(opts.Experimental.FileCacheShards, fileCacheSize)
+		opts.FileCache = newFileCache(opts.World, opts.Experimental.FileCacheShards, fileCacheSize)
 		defer opts.FileCache.Unref()
 	}
 	fileCacheReaderOpts := d.opts.MakeReaderOptions()

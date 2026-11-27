@@ -4,7 +4,11 @@
 
 package genericcache
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+
+	"github.com/prince776/go-dst-kit/dst"
+)
 
 // node is an entry in the cache. Normally half the nodes in the cache have a
 // value, and half do not.
@@ -77,6 +81,6 @@ type value[V any] struct {
 	v   V
 	err error
 
-	initialized chan struct{}
+	initialized dst.Chan[struct{}]
 	refCount    atomic.Int32
 }

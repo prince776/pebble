@@ -7,21 +7,21 @@ package sstable
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"runtime"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,7 +61,7 @@ func TestIteratorErrorOnInit(t *testing.T) {
 
 	var stats base.InternalIteratorStats
 	for range 20 {
-		if rand.IntN(2) == 0 {
+		if dstworld.Real().Rand().IntN(2) == 0 {
 			iter, err := newRowBlockSingleLevelIterator(context.Background(), r, IterOptions{
 				Transforms:           NoTransforms,
 				FilterBlockSizeLimit: NeverUseFilterBlock,
@@ -311,22 +311,22 @@ func TestLazyLoadingConcurrentAccess(t *testing.T) {
 	const numGoroutines = 10
 	const operationsPerGoroutine = 50
 
-	errorCh := make(chan error, numGoroutines)
+	errorCh := dst.MakeChan[error](dstworld.Real(), numGoroutines)
 
 	// Launch concurrent goroutines performing iterator operations
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	for goroutineID := range numGoroutines {
-		wg.Go(func() {
+		wg.Go(dstworld.Real(), func() {
 			if err := performConcurrentOps(reader, keys, operationsPerGoroutine, goroutineID); err != nil {
-				errorCh <- err
+				errorCh.Send(err)
 			}
 		})
 	}
 	wg.Wait()
-	close(errorCh)
+	errorCh.Close()
 
 	// Check for any errors
-	for err := range errorCh {
+	for err := range errorCh.All() {
 		require.NoError(t, err)
 	}
 }
@@ -547,7 +547,7 @@ func performConcurrentOps(reader *Reader, keys [][]byte, numOps int, goroutineID
 
 		// Add small delay to increase chance of concurrent access
 		if i%10 == 0 {
-			time.Sleep(time.Microsecond)
+			dstworld.Real().Sleep(time.Microsecond)
 		}
 	}
 

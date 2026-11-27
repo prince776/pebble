@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/rangekey"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -792,7 +793,7 @@ func TestBlockPropertiesFilterer_Intersects(t *testing.T) {
 			if len(filters) > 1 {
 				// Permute the filters so that the use of
 				// shortIDToFiltersIndex is better tested.
-				permutation := rand.Perm(len(filters))
+				permutation := dstworld.Real().Rand().Perm(len(filters))
 				filterPerm := make([]BlockPropertyFilter, len(filters))
 				for i := range permutation {
 					filterPerm[i] = filters[permutation[i]]

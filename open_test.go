@@ -23,7 +23,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -36,6 +35,7 @@ import (
 	"github.com/cockroachdb/metamorphic"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
@@ -50,6 +50,7 @@ import (
 	"github.com/cockroachdb/redact"
 	"github.com/ghemawat/stream"
 	"github.com/kr/pretty"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -614,7 +615,7 @@ func TestNewDBFilenames(t *testing.T) {
 func testOpenCloseOpenClose(t *testing.T, fs vfs.FS, root string) {
 	opts := testingRandomized(t, &Options{FS: fs})
 
-	useStoreRelativeWALPath := rand.IntN(2) == 0
+	useStoreRelativeWALPath := dstworld.Real().Rand().IntN(2) == 0
 	for _, startFromEmpty := range []bool{false, true} {
 		for _, walDirname := range []string{"", "wal"} {
 			for _, length := range []int{-1, 0, 1, 1000, 100000} {
@@ -1873,7 +1874,7 @@ func TestMkdirAllAndSyncParents(t *testing.T) {
 // This test is partially a regression test for #3865.
 func TestWALFailoverRandomized(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := time.Now().UnixNano()
+	seed := dstworld.Real().Now().UnixNano()
 	t.Logf("seed %d", seed)
 	rng := rand.New(rand.NewPCG(1, uint64(seed)))
 	makeOptions := func(mem *vfs.MemFS) *Options {
@@ -1945,7 +1946,7 @@ func runRandomizedCrashTest(t *testing.T, opts randomizedCrashTestOptions) {
 	)
 	const keyspaceSize = math.MaxUint16 + 1
 	var kvs struct {
-		sync.Mutex
+		dst.Mutex
 		states   [keyspaceSize]kvState
 		count    uint64 // [0, math.MaxUint16]; INVARIANT: states[count:] all zeroes
 		crashing bool
@@ -2002,12 +2003,12 @@ func runRandomizedCrashTest(t *testing.T, opts randomizedCrashTestOptions) {
 	d, err := Open("primary", opts.makeOptions(mem))
 	require.NoError(t, err)
 	rng := rand.New(rand.NewPCG(0, uint64(opts.seed)))
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	var n uint64
 	v := make([]byte, max(opts.maxValueSize, 2))
 	randomOps := metamorphic.Weighted[func()]{
 		{Weight: opts.opCrashWeight, Item: func() {
-			time.Sleep(time.Microsecond * time.Duration(rand.IntN(30)))
+			dstworld.Real().Sleep(time.Microsecond * time.Duration(dstworld.Real().Rand().IntN(30)))
 			t.Log("initiating hard crash")
 			setIsCrashing(true)
 			// Take a crash-consistent clone of the filesystem and use that going forward.
@@ -2038,14 +2039,24 @@ func runRandomizedCrashTest(t *testing.T, opts randomizedCrashTestOptions) {
 				maybeSync = Sync
 			}
 			wg.Add(1)
-			go func(n, count uint64) {
-				defer wg.Done()
-				transitionState(n, count, kvMaybeSet)
-				require.NoError(t, b.Commit(maybeSync))
-				if maybeSync == Sync {
-					transitionState(n, count, kvSet)
-				}
-			}(n, uint64(count))
+			{
+				goArg3 :=
+
+					uint64(count)
+				dstworld.Real().Go(func() {
+					func(n, count uint64) {
+						defer wg.Done()
+						transitionState(n, count, kvMaybeSet)
+						require.NoError(t, b.Commit(maybeSync))
+						if maybeSync == Sync {
+							transitionState(n, count, kvSet)
+						}
+					}(
+
+						n, goArg3)
+				})
+			}
+
 			n += uint64(count)
 		}},
 	}
@@ -2066,13 +2077,13 @@ func TestWALHardCrashRandomized(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	for i := 0; i < 4; i++ {
 		func() {
-			seed := time.Now().UnixNano()
+			seed := dstworld.Real().Now().UnixNano()
 			t.Logf("seed %d", seed)
 			prng := rand.New(rand.NewPCG(0, uint64(seed)))
 			makeOptions := func(mem *vfs.MemFS) *Options {
 				var fs vfs.FS = mem
 				mean := time.Duration(rand.ExpFloat64() * float64(time.Microsecond))
-				p := rand.Float64()
+				p := dstworld.Real().Rand().Float64()
 				t.Logf("Injecting mean %s of latency with p=%.3f", mean, p)
 				fs = errorfs.Wrap(mem, errorfs.RandomLatency(errorfs.Randomly(p, seed), mean, seed, time.Second))
 				opts := &Options{
@@ -2177,7 +2188,7 @@ func TestWALCorruptionBitFlip(t *testing.T) {
 	_, err = f.ReadAt(buf, 100)
 	require.NoError(t, err)
 
-	bitToFlip := byte(1 << rand.IntN(8))
+	bitToFlip := byte(1 << dstworld.Real().Rand().IntN(8))
 	buf[0] ^= bitToFlip
 	_, err = f.WriteAt(buf, 100)
 	require.NoError(t, err)
@@ -2216,7 +2227,7 @@ func TestWALCorruptionBitFlip(t *testing.T) {
 // contents of the DB match the expectations based on the keys written.
 func TestCrashDuringOpenRandomized(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := time.Now().UnixNano()
+	seed := dstworld.Real().Now().UnixNano()
 	t.Logf("seed %d", seed)
 	rng := rand.New(rand.NewPCG(0, uint64(seed)))
 
@@ -2290,16 +2301,16 @@ func TestCrashDuringOpenRandomized(t *testing.T) {
 		db  *DB
 		err error
 	}
-	openResultChan := make(chan openResult, 1)
-	go func() {
+	openResultChan := dst.MakeChan[openResult](dstworld.Real(), 1)
+	dstworld.Real().Go(func() {
 		t.Log("opening database")
 		db, err := Open("testdb", slowOpts)
 		t.Log("opened database")
-		openResultChan <- openResult{db: db, err: err}
-	}()
+		openResultChan.Send(openResult{db: db, err: err})
+	})
 
 	// Wait a bit to let the open process make some progress.
-	time.Sleep(time.Millisecond * time.Duration(5+rng.IntN(10)))
+	dstworld.Real().Sleep(time.Millisecond * time.Duration(5+rng.IntN(10)))
 
 	// Take crash clone while the open process is still running.
 	t.Log("taking crash clone during open process")
@@ -2309,7 +2320,7 @@ func TestCrashDuringOpenRandomized(t *testing.T) {
 	})
 
 	// Wait for the original open to complete (it might succeed or fail).
-	result := <-openResultChan
+	result, _ := openResultChan.Recv()
 	openedDB := result.db
 	if result.err != nil {
 		t.Errorf("open failed: %v", result.err)

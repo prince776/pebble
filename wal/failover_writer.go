@@ -6,15 +6,16 @@ package wal
 
 import (
 	"io"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -42,10 +43,11 @@ const initialBufferLen = 8192
 // atomically grab a snapshot of the queued records and provide them to a new
 // LogWriter that is being switched to.
 type recordQueue struct {
+	world *dst.World
 	// Only held for reading for all pop operations and most push operations.
 	// Held for writing when buffer needs to be grown or when switching to a new
 	// writer.
-	mu sync.RWMutex
+	mu dst.RWMutex
 
 	// queue is [tail, head). tail is the oldest entry and head is the index for
 	// the next entry.
@@ -122,7 +124,7 @@ type recordQueue struct {
 	// head is most-significant 32 bits and tail is least-significant 32 bits.
 	headTail atomic.Uint64
 
-	consumerMu sync.Mutex
+	consumerMu dst.Mutex
 
 	// Access to buffer requires at least RLock.
 	buffer []recordQueueEntry
@@ -141,7 +143,8 @@ type recordQueue struct {
 	failoverWriteAndSyncLatency prometheus.Histogram
 }
 
-func (q *recordQueue) init(failoverWriteAndSyncLatency prometheus.Histogram) {
+func (q *recordQueue) init(world *dst.World, failoverWriteAndSyncLatency prometheus.Histogram) {
+	q.world = world
 	*q = recordQueue{
 		buffer:                      make([]recordQueueEntry, initialBufferLen),
 		failoverWriteAndSyncLatency: failoverWriteAndSyncLatency,
@@ -224,7 +227,7 @@ func (q *recordQueue) popAll(err error) (numRecords int, numSyncsPopped int) {
 // pop. This would avoid the CAS below, but it seems better to reduce the
 // amount of queued work regardless of who has successfully written it.
 func (q *recordQueue) pop(index uint32, err error) (numSyncsPopped int) {
-	now := crtime.NowMono()
+	now := dstworld.NowMono(dstworld.Or(q.world))
 	var buf [512]poppedEntry
 	tailEntriesToPop := func() (t uint32, numEntriesToPop int) {
 		ht := q.headTail.Load()
@@ -355,7 +358,7 @@ type failoverWriter struct {
 	opts failoverWriterOpts
 	q    recordQueue
 	mu   struct {
-		sync.Mutex
+		dst.Mutex
 		// writers is protected by mu, except for updates to the
 		// latencyAndErrorRecorder field. WriteRecord does not acquire mu, so the
 		// protection by mu is for handling concurrent calls to switchToNewDir,
@@ -367,7 +370,7 @@ type failoverWriter struct {
 		// closed. It is waited on in Close. We don't use channels and select
 		// since what Close is waiting on is dynamic based on the local state in
 		// Close, so using Cond is simpler.
-		cond *sync.Cond
+		cond *dst.Cond
 		// nextWriterIndex is advanced before creating the *LogWriter. That is, a
 		// slot is reserved by taking the current value of nextWriterIndex and
 		// incrementing it, and then the *LogWriter for that slot is created. When
@@ -442,6 +445,7 @@ var _ Writer = &failoverWriter{}
 var _ switchableWriter = &failoverWriter{}
 
 type failoverWriterOpts struct {
+	world  *dst.World
 	wn     NumWAL
 	logger base.Logger
 	timeSource
@@ -462,7 +466,7 @@ type failoverWriterOpts struct {
 	primaryFileOpHistogram   record.WALFileOpHistogram
 	secondaryFileOpHistogram record.WALFileOpHistogram
 
-	queueSemChan chan struct{}
+	queueSemChan dst.Chan[struct{}]
 	stopper      *stopper
 
 	failoverWriteAndSyncLatency prometheus.Histogram
@@ -484,7 +488,7 @@ type failoverWriterOpts struct {
 	// closed.
 	segmentClosed func(logicalLogWithSizesEtc)
 
-	writerCreatedForTest chan<- struct{}
+	writerCreatedForTest dst.Chan[struct{}]
 
 	// writeWALSyncOffsets determines whether to write WAL sync chunk offsets.
 	// The format major version can change (ratchet) at runtime, so this must be
@@ -513,8 +517,8 @@ func newFailoverWriter(
 	ww := &failoverWriter{
 		opts: opts,
 	}
-	ww.q.init(opts.failoverWriteAndSyncLatency)
-	ww.mu.cond = sync.NewCond(&ww.mu)
+	ww.q.init(opts.world, opts.failoverWriteAndSyncLatency)
+	ww.mu.cond = dst.NewCond(&ww.mu)
 	// The initial record.LogWriter creation also happens via a
 	// switchToNewWriter since we don't want it to block newFailoverWriter.
 	err := ww.switchToNewDir(initialDir)
@@ -534,7 +538,7 @@ func (ww *failoverWriter) WriteRecord(
 	}
 	var writeStart crtime.Mono
 	if opts.Done != nil {
-		writeStart = crtime.NowMono()
+		writeStart = dstworld.NowMono(dstworld.Or(ww.opts.world))
 	}
 	recordIndex, writer, lastLogSize := ww.q.push(
 		p,
@@ -592,8 +596,8 @@ func (ww *failoverWriter) switchToNewDir(dir dirAndFileHandle) error {
 	// been told that the writer is closed. Ignore.
 	if ww.mu.closed {
 		ww.mu.Unlock()
-		if ww.opts.writerCreatedForTest != nil {
-			ww.opts.writerCreatedForTest <- struct{}{}
+		if ww.opts.writerCreatedForTest != (dst.Chan[struct{}]{}) {
+			ww.opts.writerCreatedForTest.Send(struct{}{})
 		}
 		return nil
 	}
@@ -624,8 +628,8 @@ func (ww *failoverWriter) switchToNewDir(dir dirAndFileHandle) error {
 			defer ww.mu.Unlock()
 			ww.mu.writers[writerIndex].createError = err
 			ww.mu.cond.Signal()
-			if ww.opts.writerCreatedForTest != nil {
-				ww.opts.writerCreatedForTest <- struct{}{}
+			if ww.opts.writerCreatedForTest != (dst.Chan[struct{}]{}) {
+				ww.opts.writerCreatedForTest.Send(struct{}{})
 			}
 		}
 		if err != nil {
@@ -678,8 +682,8 @@ func (ww *failoverWriter) switchToNewDir(dir dirAndFileHandle) error {
 			if writerIndex+1 != ww.mu.nextWriterIndex || ww.mu.closed {
 				// Not the latest writer or the writer was closed while this async
 				// creation was ongoing.
-				if ww.opts.writerCreatedForTest != nil {
-					ww.opts.writerCreatedForTest <- struct{}{}
+				if ww.opts.writerCreatedForTest != (dst.Chan[struct{}]{}) {
+					ww.opts.writerCreatedForTest.Send(struct{}{})
 				}
 				return true
 			}
@@ -706,8 +710,8 @@ func (ww *failoverWriter) switchToNewDir(dir dirAndFileHandle) error {
 					}
 					return logSize
 				})
-			if ww.opts.writerCreatedForTest != nil {
-				ww.opts.writerCreatedForTest <- struct{}{}
+			if ww.opts.writerCreatedForTest != (dst.Chan[struct{}]{}) {
+				ww.opts.writerCreatedForTest.Send(struct{}{})
 			}
 			return false
 		}()
@@ -758,9 +762,9 @@ func (ww *failoverWriter) doneSyncCallback(doneSync record.PendingSyncIndex, err
 	}
 	// NB: harmless after Close returns since numSyncsPopped will be 0.
 	numSyncsPopped := ww.q.pop(uint32(doneSync.Index), err)
-	if ww.opts.queueSemChan != nil {
+	if ww.opts.queueSemChan != (dst.Chan[struct{}]{}) {
 		for i := 0; i < numSyncsPopped; i++ {
-			<-ww.opts.queueSemChan
+			ww.opts.queueSemChan.Recv()
 		}
 	}
 }

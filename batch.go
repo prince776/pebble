@@ -16,11 +16,11 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/batchrepr"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/batchskl"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/keyspan"
@@ -29,6 +29,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/rangekey"
 	"github.com/cockroachdb/pebble/internal/rawalloc"
 	"github.com/cockroachdb/pebble/internal/treesteps"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -364,8 +365,8 @@ type batchInternal struct {
 	// sync.Pool), and only that struct needs to outlive Batch.Close (which
 	// could then be called immediately after ApplyNoSyncWait). commitStats
 	// will also need to be in this separate struct.
-	commit    sync.WaitGroup
-	fsyncWait sync.WaitGroup
+	commit    dst.WaitGroup
+	fsyncWait dst.WaitGroup
 
 	commitStats BatchCommitStats
 
@@ -1701,14 +1702,22 @@ func (b *Batch) Reader() batchrepr.Reader {
 	return batchrepr.Read(b.data)
 }
 
+// world is the World of the batch's DB, or the real World.
+func (b *Batch) world() *dst.World {
+	if b.db != nil {
+		return b.db.opts.World
+	}
+	return dstworld.Real()
+}
+
 // SyncWait is to be used in conjunction with DB.ApplyNoSyncWait.
 func (b *Batch) SyncWait() error {
-	now := crtime.NowMono()
+	now := dstworld.NowMono(b.world())
 	b.fsyncWait.Wait()
 	if b.commitErr != nil {
 		b.db = nil // prevent batch reuse on error
 	}
-	waitDuration := now.Elapsed()
+	waitDuration := dstworld.MonoElapsed(b.world(), now)
 	b.commitStats.CommitWaitDuration += waitDuration
 	b.commitStats.TotalDuration += waitDuration
 	return b.commitErr

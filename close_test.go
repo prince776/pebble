@@ -7,14 +7,15 @@ package pebble
 import (
 	"context"
 	"io"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,16 +72,27 @@ func TestCloseWithBlockedRemoteIO(t *testing.T) {
 
 	// Close should cancel bgCtx, which unblocks any in-progress remote reads,
 	// allowing background goroutines to finish.
-	done := make(chan error, 1)
-	go func() {
-		done <- d.Close()
-	}()
+	done := dst.MakeChan[error](dstworld.Real(), 1)
+	dstworld.Real().Go(func() {
+		done.Send(d.Close())
+	})
 
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("DB.Close() hung; background operations likely blocked on remote I/O")
+	{
+		var sel1 int
+		var sel1v1 error
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(done, func(v error, _ bool) { sel1 = 1; sel1v1 = v }),
+			dst.OnRecv(dstworld.Real().After(10*time.Second), func(_ time.Time, _ bool) { sel1 = 2 }),
+		)
+		switch sel1 {
+		case 1:
+			err := sel1v1
+			require.NoError(t, err)
+		case 2:
+			t.Fatal("DB.Close() hung; background operations likely blocked on remote I/O")
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 }
 
@@ -89,15 +101,15 @@ func TestCloseWithBlockedRemoteIO(t *testing.T) {
 type blockingRemoteStorage struct {
 	inner remote.Storage
 
-	mu       sync.Mutex
+	mu       dst.Mutex
 	blocking bool
-	blockCh  chan struct{} // closed when blocking is enabled
+	blockCh  dst.Chan[struct{}] // closed when blocking is enabled
 }
 
 func newBlockingRemoteStorage() *blockingRemoteStorage {
 	return &blockingRemoteStorage{
 		inner:   remote.NewInMem(),
-		blockCh: make(chan struct{}),
+		blockCh: dst.MakeChan[struct{}](dstworld.Real(), 0),
 	}
 }
 
@@ -105,7 +117,7 @@ func (s *blockingRemoteStorage) block() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.blocking = true
-	close(s.blockCh)
+	s.blockCh.Close()
 }
 
 func (s *blockingRemoteStorage) isBlocking() bool {

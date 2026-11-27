@@ -11,7 +11,6 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,12 +19,14 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/buildtags"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -199,7 +200,7 @@ func TestFlushDelay(t *testing.T) {
 			flushed := d.mu.mem.queue[len(d.mu.mem.queue)-1].flushed
 			d.mu.Unlock()
 			f()
-			<-flushed
+			flushed.Recv()
 		}
 		require.NoError(t, d.Close())
 	})
@@ -208,7 +209,7 @@ func TestFlushDelay(t *testing.T) {
 func TestFlushDelayStress(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	synctest.Test(t, func(t *testing.T) {
-		rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+		rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 		opts := &Options{
 			FS:                    vfs.NewMem(),
 			Comparer:              testkeys.Comparer,
@@ -227,12 +228,12 @@ func TestFlushDelayStress(t *testing.T) {
 			d, err := Open("", opts)
 			require.NoError(t, err)
 
-			now := time.Now().UnixNano()
+			now := dstworld.Real().Now().UnixNano()
 			writers := runtime.GOMAXPROCS(0)
-			var wg sync.WaitGroup
+			var wg dst.WaitGroup
 			for i := range writers {
 				rng := rand.New(rand.NewPCG(0, uint64(now)+uint64(i)))
-				wg.Go(func() {
+				wg.Go(dstworld.Real(), func() {
 					const ops = 100
 
 					var k1, k2 [32]byte
@@ -256,7 +257,7 @@ func TestFlushDelayStress(t *testing.T) {
 					}
 				})
 			}
-			time.Sleep(time.Duration(rng.IntN(10)+1) * time.Millisecond)
+			dstworld.Real().Sleep(time.Duration(rng.IntN(10)+1) * time.Millisecond)
 			wg.Wait()
 			require.NoError(t, d.Close())
 		}

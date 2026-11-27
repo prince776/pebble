@@ -6,10 +6,10 @@ package objstorageprovider
 
 import (
 	"context"
-	"sync"
 
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // newColdReadableWithHotMeta returns an objstorage.Readable that reads the main
@@ -36,7 +36,7 @@ type coldReadableWithHotMeta struct {
 		filepath    string
 		startOffset int64
 		once        struct {
-			sync.Once
+			dst.Once
 			file vfs.File
 			err  error
 		}

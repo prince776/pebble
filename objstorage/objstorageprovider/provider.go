@@ -10,7 +10,6 @@ import (
 	"io"
 	"os"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -22,6 +21,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider/sharedcache"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // provider is the implementation of objstorage.Provider.
@@ -34,7 +34,7 @@ type provider struct {
 	remote remoteSubsystem
 
 	mu struct {
-		sync.RWMutex
+		dst.RWMutex
 
 		local  localLockedState
 		remote remoteLockedState

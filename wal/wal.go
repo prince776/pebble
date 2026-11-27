@@ -9,13 +9,13 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/redact"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -106,6 +106,8 @@ func ParseLogFilename(name string) (NumWAL, LogNameIndex, bool) {
 
 // Options provides configuration for the Manager.
 type Options struct {
+	// World runs the managers' goroutines and timers (nil: the real World).
+	World *dst.World
 	// Primary dir for storing WAL files. It must already be created and synced
 	// up to the root.
 	Primary Dir
@@ -145,7 +147,7 @@ type Options struct {
 	// when the WALManager is configured in standalone mode. In failover mode
 	// there is no syncQueue, so the pushback into the commit pipeline is
 	// unnecessary, but possibly harmless.
-	QueueSemChan chan struct{}
+	QueueSemChan dst.Chan[struct{}]
 
 	// Logger for logging.
 	Logger base.Logger
@@ -222,10 +224,10 @@ type FailoverOptions struct {
 	// timeSource is only non-nil for tests.
 	timeSource
 
-	monitorIterationForTesting chan<- struct{}
-	proberIterationForTesting  chan<- struct{}
+	monitorIterationForTesting dst.Chan[struct{}]
+	proberIterationForTesting  dst.Chan[struct{}]
 	monitorStateForTesting     func(numSwitches int, ongoingLatencyAtSwitch time.Duration)
-	logWriterCreatedForTesting chan<- struct{}
+	logWriterCreatedForTesting dst.Chan[struct{}]
 }
 
 // EnsureDefaults ensures that the default values for all options are set if a
@@ -397,7 +399,7 @@ type DeletableLog struct {
 // SyncOptions has non-nil Done and Err when fsync is requested, else both are
 // nil.
 type SyncOptions struct {
-	Done *sync.WaitGroup
+	Done *dst.WaitGroup
 	Err  *error
 }
 

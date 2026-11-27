@@ -8,12 +8,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"strings"
 	"testing"
 
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/vfs"
@@ -30,7 +30,7 @@ func (r *testObjectReader) init(size int) {
 	const letters = "abcdefghijklmnopqrstuvwxyz"
 	const lettersLen = len(letters)
 	for i := 0; i < len(r.buf); i++ {
-		r.buf[i] = letters[rand.IntN(lettersLen)]
+		r.buf[i] = letters[dstworld.Real().Rand().IntN(lettersLen)]
 	}
 }
 

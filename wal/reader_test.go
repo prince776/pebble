@@ -13,7 +13,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"unicode"
 
@@ -26,6 +25,7 @@ import (
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/vfstest"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -168,7 +168,7 @@ func TestReader(t *testing.T) {
 
 					var tailOffset int64
 					if fields.HasValue("sync") {
-						var wg sync.WaitGroup
+						var wg dst.WaitGroup
 						var writeErr, syncErr error
 						wg.Add(1)
 						tailOffset, writeErr = w.SyncRecord(repr, &wg, &syncErr)

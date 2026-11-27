@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"text/tabwriter"
 	"time"
@@ -26,6 +25,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/problemspans"
@@ -33,6 +33,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -512,7 +513,7 @@ func TestCompactionPickerTargetLevel(t *testing.T) {
 				iStart := base.MakeInternalKey([]byte(start), base.SeqNumMax, InternalKeyKindMax)
 				iEnd := base.MakeInternalKey([]byte(end), 0, 0)
 				manual := &manualCompaction{
-					done:  make(chan error, 1),
+					done:  dst.MakeChan[error](dstworld.Real(), 1),
 					level: startLevel,
 					start: iStart.UserKey,
 					end:   iEnd.UserKey,
@@ -684,7 +685,7 @@ func TestCompactionPickerL0(t *testing.T) {
 			var result strings.Builder
 			if ptc != nil {
 				checkClone(t, ptc)
-				c := newCompaction(context.TODO(), ptc, opts, time.Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+				c := newCompaction(context.TODO(), ptc, opts, dstworld.Real().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 				fmt.Fprintf(&result, "L%d -> L%d\n", ptc.startLevel.level, ptc.outputLevel.level)
 				fmt.Fprintf(&result, "L%d: %s\n", ptc.startLevel.level, tableNums(ptc.startLevel.files))
 				if !ptc.outputLevel.files.Empty() {
@@ -715,13 +716,13 @@ func TestCompactionPickerL0(t *testing.T) {
 			if ptc == nil {
 				return "no compaction"
 			}
-			c := newCompaction(context.TODO(), ptc, opts, time.Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+			c := newCompaction(context.TODO(), ptc, opts, dstworld.Real().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 			return fmt.Sprintf("%d", c.maxOutputFileSize)
 		case "max-overlap-bytes":
 			if ptc == nil {
 				return "no compaction"
 			}
-			c := newCompaction(context.TODO(), ptc, opts, time.Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+			c := newCompaction(context.TODO(), ptc, opts, dstworld.Real().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 			return fmt.Sprintf("%d", c.maxOverlapBytes)
 		}
 		return fmt.Sprintf("unrecognized command: %s", td.Cmd)
@@ -821,7 +822,7 @@ func TestCompactionPickerConcurrency(t *testing.T) {
 			var result strings.Builder
 			fmt.Fprintf(&result, "picker.getCompactionConcurrency: %d\n", allowedCompactions)
 			if pc != nil {
-				c := newCompaction(context.TODO(), ptc, opts, time.Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+				c := newCompaction(context.TODO(), ptc, opts, dstworld.Real().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 				fmt.Fprintf(&result, "L%d -> L%d\n", ptc.startLevel.level, ptc.outputLevel.level)
 				fmt.Fprintf(&result, "L%d: %s\n", ptc.startLevel.level, tableNums(ptc.startLevel.files))
 				if !ptc.outputLevel.files.Empty() {
@@ -1292,7 +1293,7 @@ func TestCompactionOutputFileSize(t *testing.T) {
 				ptc := pc.(*pickedTableCompaction)
 				fmt.Fprintf(&buf, "L%d -> L%d\n", ptc.startLevel.level, ptc.outputLevel.level)
 				fmt.Fprintf(&buf, "L%d: %s\n", ptc.startLevel.level, tableNums(ptc.startLevel.files))
-				c := newCompaction(context.TODO(), ptc, opts, time.Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+				c := newCompaction(context.TODO(), ptc, opts, dstworld.Real().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 				fmt.Fprintf(&buf, "maxOutputFileSize: %d\n", c.maxOutputFileSize)
 			} else {
 				return "nil"
@@ -1462,8 +1463,8 @@ func TestCompactionPickerPickFile(t *testing.T) {
 }
 
 type pausableCleaner struct {
-	mu      sync.Mutex
-	cond    sync.Cond
+	mu      dst.Mutex
+	cond    dst.Cond
 	paused  bool
 	cleaner Cleaner
 }
@@ -1639,7 +1640,7 @@ func TestCompactionPickerScores(t *testing.T) {
 						// d.mu.compact.cond isn't notified until the compaction
 						// is removed from inProgress, so we need to just sleep
 						// and check again soon.
-						time.Sleep(10 * time.Millisecond)
+						dstworld.Real().Sleep(10 * time.Millisecond)
 					}
 				}()
 			default:

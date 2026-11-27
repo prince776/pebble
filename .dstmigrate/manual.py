@@ -1,2 +1,450 @@
-import sys
-print("manual.py: nothing yet")
+# Hand edits after dstmigrate: where the tool can't know the World, and
+# the World fields and constructor parameters that carry it.
+import re, sys
+
+failed = []
+
+def sub(path, old, new, count=1):
+    """Replace old with new in path, exactly count times (0: all, at least once)."""
+    s = open(path).read()
+    n = s.count(old)
+    if n == 0 or (count and n != count):
+        failed.append(f"{path}: expected {count or 'some'} of {old!r}, found {n}")
+        return
+    open(path, 'w').write(s.replace(old, new))
+
+def in_func(path, func, old, new):
+    """Replace every old with new inside the body of func (a 'func ...' header prefix)."""
+    s = open(path).read()
+    i = s.find(func)
+    if i < 0:
+        failed.append(f"{path}: no {func!r}")
+        return
+    j = s.find('\n}\n', i)
+    body = s[i:j]
+    if old not in body:
+        failed.append(f"{path}: {old!r} not in {func!r}")
+        return
+    open(path, 'w').write(s[:i] + body.replace(old, new) + s[j:])
+
+def imports(path, *pkgs):
+    s = open(path).read()
+    for p in pkgs:
+        if '"%s"' % p not in s:
+            s = s.replace('import (\n', 'import (\n\t"%s"\n' % p, 1)
+    open(path, 'w').write(s)
+
+DST = "github.com/prince776/go-dst-kit/dst"
+DW = "github.com/cockroachdb/pebble/internal/dstworld"
+
+# ---- options.go: Options.World ----
+sub('options.go', '''	// FS provides the interface for persistent file storage.
+	//
+	// The default value uses the underlying operating system's file system.
+	FS vfs.FS
+''', '''	// FS provides the interface for persistent file storage.
+	//
+	// The default value uses the underlying operating system's file system.
+	FS vfs.FS
+
+	// World provides goroutines, time, locks that wait and randomness (see
+	// github.com/prince776/go-dst-kit). Nil means the real World: plain
+	// goroutines and the real clock. Simulation tests set a simulated one
+	// (and an FS over its disk), so a run is decided by its seed. File I/O
+	// always goes through FS, not the World.
+	World *dst.World
+''')
+sub('options.go', '''	if o.Experimental.Tiering.NowFn == nil {
+		o.Experimental.Tiering.NowFn = time.Now
+	}
+	if o.private.timeNow == nil {
+		o.private.timeNow = time.Now
+	}''', '''	o.World = dstworld.Or(o.World)
+	if o.Experimental.Tiering.NowFn == nil {
+		o.Experimental.Tiering.NowFn = o.World.Now
+	}
+	if o.private.timeNow == nil {
+		o.private.timeNow = o.World.Now
+	}''')
+imports('options.go', DST, DW)
+
+# ---- open.go ----
+in_func('open.go', 'func Open(dirname string, opts *Options)', '__w', 'opts.World')
+sub('open.go', 'opts.Cache = cache.New(opts.CacheSize)', 'opts.Cache = cache.NewWithWorld(opts.World, opts.CacheSize)')
+sub('open.go', 'd.compactionScheduler = newConcurrencyLimitScheduler(defaultTimeSource{})',
+    'd.compactionScheduler = newConcurrencyLimitScheduler(opts.World, defaultTimeSource{world: opts.World})')
+sub('open.go', 'd.iterTracker = inflight.NewPollingTracker(iterTrackOpts.PollInterval',
+    'd.iterTracker = inflight.NewPollingTracker(opts.World, iterTrackOpts.PollInterval')
+
+# ---- the commit pipeline ----
+sub('commit.go', '''type commitEnv struct {
+''', '''type commitEnv struct {
+	// world is the DB's World.
+	world *dst.World
+''')
+in_func('commit.go', 'func newCommitPipeline(env commitEnv)', '__w', 'dstworld.Or(env.world)')
+in_func('commit.go', 'func newCommitPipeline(env commitEnv)', 'p := &commitPipeline{', 'p := &commitPipeline{\n\t\tpending: commitQueue{world: env.world},')
+in_func('commit.go', 'func (p *commitPipeline) Commit(', '__w', 'dstworld.Or(p.env.world)')
+in_func('commit.go', 'func (p *commitPipeline) AllocateSeqNum(', '__w', 'dstworld.Or(p.env.world)')
+in_func('commit.go', 'func (p *commitPipeline) publish(', '__w', 'dstworld.Or(p.env.world)')
+in_func('commit.go', 'func (q *commitQueue) enqueue(', '__w', 'dstworld.Or(q.world)')
+sub('commit.go', '''	slots [record.SyncConcurrency]atomic.Pointer[Batch]
+}''', '''	slots [record.SyncConcurrency]atomic.Pointer[Batch]
+	// world spins (enqueue waits for a slot with World.Yield).
+	world *dst.World
+}''')
+
+# ---- batch.go: a batch's World is its DB's ----
+in_func('batch.go', 'func (b *Batch) SyncWait() error', '__w', 'b.world()')
+sub('batch.go', '''// SyncWait is to be used in conjunction with DB.ApplyNoSyncWait.''', '''// world is the World of the batch's DB, or the real World.
+func (b *Batch) world() *dst.World {
+	if b.db != nil {
+		return b.db.opts.World
+	}
+	return dstworld.Real()
+}
+
+// SyncWait is to be used in conjunction with DB.ApplyNoSyncWait.''')
+imports('batch.go', DW)
+
+# ---- version_set.go, table_stats.go, event.go, ingest.go ----
+in_func('version_set.go', 'func (vs *versionSet) UpdateVersionLocked(', '__w', 'dstworld.Or(vs.opts.World)')
+sub('table_stats.go', 'sanityCheckStats(c.TableMetadata, &c.TableStats, d.opts.Logger, "collected stats")',
+    'sanityCheckStats(d.opts.World, c.TableMetadata, &c.TableStats, d.opts.Logger, "collected stats")')
+sub('table_stats.go', 'func sanityCheckStats(\n', 'func sanityCheckStats(\n\tw *dst.World,\n')
+in_func('table_stats.go', 'func sanityCheckStats(', '__w', 'w')
+sub('event.go', 'func (r *lowDiskSpaceReporter) Report(availBytes, totalBytes uint64, el *EventListener) {',
+    'func (r *lowDiskSpaceReporter) Report(w *dst.World, availBytes, totalBytes uint64, el *EventListener) {')
+in_func('event.go', 'func (r *lowDiskSpaceReporter) Report(', '__w', 'w')
+sub('compaction.go', 'd.lowDiskSpaceReporter.Report(space.AvailBytes', 'd.lowDiskSpaceReporter.Report(d.opts.World, space.AvailBytes')
+for f in ['func ingestLoad1(', 'func ingestLoad1External(', 'func ingestSynthesizeShared(']:
+    in_func('ingest.go', f, '__w', 'opts.World')
+in_func('iterator.go', 'func (i *Iterator) Close() error', '__w.Go(', 'goArg2.opts.World.Go(')
+
+# ---- compaction_scheduler.go ----
+sub('compaction_scheduler.go', 'func newConcurrencyLimitScheduler(ts schedulerTimeSource) *ConcurrencyLimitScheduler {',
+    'func newConcurrencyLimitScheduler(w *dst.World, ts schedulerTimeSource) *ConcurrencyLimitScheduler {')
+in_func('compaction_scheduler.go', 'func newConcurrencyLimitScheduler(', '__w', 'w')
+in_func('compaction_scheduler.go', 'func newConcurrencyLimitScheduler(', 's := &ConcurrencyLimitScheduler{', 's := &ConcurrencyLimitScheduler{\n\t\tworld: w,')
+sub('compaction_scheduler.go', 'type defaultTimeSource struct{}', 'type defaultTimeSource struct{ world *dst.World }')
+sub('compaction_scheduler.go', 'func (defaultTimeSource) newTicker(duration time.Duration) schedulerTicker {',
+    'func (ts defaultTimeSource) newTicker(duration time.Duration) schedulerTicker {')
+in_func('compaction_scheduler.go', 'func (ts defaultTimeSource) newTicker(', '__w', 'dstworld.Or(ts.world)')
+
+# ---- record: LogWriterConfig.World ----
+sub('record/log_writer.go', '''	QueueSemChan dst.Chan[struct{}]''', '''	QueueSemChan dst.Chan[struct{}]
+
+	// World runs the flush loop and its timers (nil: the real World).
+	World *dst.World''')
+in_func('record/log_writer.go', 'func NewLogWriter(', '__w', 'r.world')
+in_func('record/log_writer.go', 'func NewLogWriter(', '	r := &LogWriter{\n', '	r := &LogWriter{\n\t\tworld: dstworld.Or(logWriterConfig.World),\n')
+imports('record/log_writer.go', DW)
+
+# ---- wal ----
+sub('wal/wal.go', '''type Options struct {
+''', '''type Options struct {
+	// World runs the managers' goroutines and timers (nil: the real World).
+	World *dst.World
+''')
+imports('wal/wal.go', DST)
+for fn in ['func (m *StandaloneManager) init(o Options, initial Logs) error {']:
+    in_func('wal/standalone_manager.go', fn, '__w', 'dstworld.Or(o.World)')
+in_func('wal/standalone_manager.go', 'func (m *StandaloneManager) Create(', '__w', 'dstworld.Or(m.o.World)')
+in_func('wal/failover_writer.go', 'func (q *recordQueue) pop(', '__w', 'dstworld.Or(q.world)')
+sub('wal/failover_writer.go', 'func (q *recordQueue) init(failoverWriteAndSyncLatency prometheus.Histogram) {',
+    'func (q *recordQueue) init(world *dst.World, failoverWriteAndSyncLatency prometheus.Histogram) {\n\tq.world = world')
+sub('wal/failover_writer.go', 'ww.q.init(opts.failoverWriteAndSyncLatency)', 'ww.q.init(opts.world, opts.failoverWriteAndSyncLatency)')
+in_func('wal/failover_writer.go', 'func (ww *failoverWriter) WriteRecord(', '__w', 'dstworld.Or(ww.opts.world)')
+sub('wal/failover_writer.go', '''type failoverWriterOpts struct {
+''', '''type failoverWriterOpts struct {
+	world  *dst.World
+''')
+sub('wal/failover_manager.go', '''		wn:                          wn,
+		logger:                      wm.opts.Logger,''', '''		world:                       wm.opts.World,
+		wn:                          wn,
+		logger:                      wm.opts.Logger,''')
+sub('wal/failover_manager.go', 'func generateStableIdentifier() (string, error) {', 'func generateStableIdentifier(w *dst.World) (string, error) {')
+in_func('wal/failover_manager.go', 'func generateStableIdentifier(', '__w', 'w')
+sub('wal/failover_manager.go', 'func newStopper() *stopper {', 'func newStopper(w *dst.World) *stopper {')
+in_func('wal/failover_manager.go', 'func newStopper(', '__w', 'w')
+sub('wal/failover_manager.go', 'func (defaultTime) now() time.Time {', 'func (t defaultTime) now() time.Time {')
+in_func('wal/failover_manager.go', 'func (t defaultTime) now(', '__w', 'dstworld.Or(t.world)')
+sub('wal/failover_manager.go', 'func (defaultTime) newTicker(duration time.Duration) tickerI {', 'func (t defaultTime) newTicker(duration time.Duration) tickerI {')
+in_func('wal/failover_manager.go', 'func (t defaultTime) newTicker(', '__w', 'dstworld.Or(t.world)')
+
+# ---- sstable: WriterOptions.World ----
+in_func('sstable/write_queue.go', 'func newWriteQueue(', '__w', 'writer.opts.World')
+in_func('sstable/colblk_writer.go', 'func newColumnarWriter(', '__w', 'dstworld.Or(o.World)')
+in_func('sstable/suffix_rewriter.go', 'func rewriteDataBlocksInParallel(', '__w', 'dstworld.Or(o.World)')
+
+# ---- internal packages: constructors take the World ----
+in_func('internal/inflight/in_flight.go', 'func NewPollingTracker(', '__w', 'w')
+sub('internal/inflight/in_flight.go', 'func NewPollingTracker(\n', 'func NewPollingTracker(\n\tw *dst.World,\n')
+# value.go's package-level draw runs once per process, only in cgo
+# invariants builds (sims build without cgo): it stays global.
+sub('internal/cache/value.go', '__w.Rand().IntN(2)', 'rand.IntN(2)')
+imports('internal/cache/value.go', 'math/rand/v2')
+
+# ---- more World fields and constructors ----
+sub('compaction_scheduler.go', '''type ConcurrencyLimitScheduler struct {
+	ts schedulerTimeSource''', '''type ConcurrencyLimitScheduler struct {
+	world *dst.World
+	ts    schedulerTimeSource''')
+sub('record/log_writer.go', '''type LogWriter struct {
+''', '''type LogWriter struct {
+	// world runs the flush loop and the sync timer.
+	world *dst.World
+''')
+# wal failover: the stopper carries the World.
+sub('wal/failover_manager.go', '''type stopper struct {
+''', '''type stopper struct {
+	world *dst.World
+''')
+in_func('wal/failover_manager.go', 'func newStopper(', 'return &stopper{', 'return &stopper{\n\t\tworld: w,')
+sub('wal/failover_manager.go', 'stopper := newStopper()', 'stopper := newStopper(dstworld.Or(o.World))')
+sub('wal/failover_manager.go', 'identifier, err := generateStableIdentifier()', 'identifier, err := generateStableIdentifier(dstworld.Or(wm.opts.World))')
+sub('wal/failover_manager.go', 'type defaultTime struct{}', 'type defaultTime struct{ world *dst.World }')
+sub('wal/failover_manager.go', 'o.timeSource = defaultTime{}', 'o.timeSource = defaultTime{world: dstworld.Or(o.World)}')
+sub('wal/failover_manager.go', '''type dirProber struct {
+	fs vfs.FS''', '''type dirProber struct {
+	world *dst.World
+	fs    vfs.FS''')
+in_func('wal/failover_manager.go', 'func (p *dirProber) init(', '''	*p = dirProber{
+		fs:                  fs,''', '''	*p = dirProber{
+		world:               stopper.world,
+		fs:                  fs,''')
+in_func('wal/failover_manager.go', 'func (p *dirProber) init(', 'dst.MakeChan[bool](dstworld.Or(p.world), 0)', 'dst.MakeChan[bool](dstworld.Or(stopper.world), 0)')
+imports('wal/failover_manager.go', DW)
+# block cache
+sub('internal/cache/cache.go', '''type Cache struct {
+''', '''type Cache struct {
+	world   *dst.World
+''')
+sub('internal/cache/cache.go', '''func NewWithShards(size int64, shards int) *Cache {
+	c := &Cache{
+''', '''func NewWithShards(size int64, shards int) *Cache { return newWithShards(nil, size, shards) }
+
+// NewWithWorld is New for a cache whose readers wait in w (nil: the real
+// World).
+func NewWithWorld(w *dst.World, size int64) *Cache {
+	c := New(size)
+	c.setWorld(w)
+	return c
+}
+
+// setWorld gives the cache and its shards w.
+func (c *Cache) setWorld(w *dst.World) {
+	c.world = dstworld.Or(w)
+	for i := range c.shards {
+		c.shards[i].world = c.world
+	}
+}
+
+func newWithShards(w *dst.World, size int64, shards int) *Cache {
+	c := &Cache{
+''')
+sub('internal/cache/cache.go', '''		c.shards[i].init(size / int64(len(c.shards)))
+	}''', '''		c.shards[i].init(size / int64(len(c.shards)))
+	}
+	c.setWorld(w)''')
+sub('internal/cache/clockpro.go', '''type shard struct {
+''', '''type shard struct {
+	world *dst.World
+''')
+imports('internal/cache/cache.go', DST, DW)
+imports('internal/cache/clockpro.go', DST)
+# file cache
+sub('internal/genericcache/shard.go', '''type shard[K Key, V any, InitOpts any] struct {
+''', '''type shard[K Key, V any, InitOpts any] struct {
+	world *dst.World
+''')
+sub('internal/genericcache/shard.go', '''func (s *shard[K, V, InitOpts]) Init(
+	capacity int,''', '''func (s *shard[K, V, InitOpts]) Init(
+	w *dst.World,
+	capacity int,''')
+sub('internal/genericcache/shard.go', '''	*s = shard[K, V, InitOpts]{
+''', '''	*s = shard[K, V, InitOpts]{
+		world:          w,
+''')
+sub('internal/genericcache/cache.go', '''func New[K Key, V any, InitOpts any](
+	capacity int,''', '''func New[K Key, V any, InitOpts any](
+	w *dst.World,
+	capacity int,''')
+sub('internal/genericcache/cache.go', 'c.Init(capacity, numShards, initValueFn, releaseValueFn)', 'c.Init(w, capacity, numShards, initValueFn, releaseValueFn)')
+sub('internal/genericcache/cache.go', '''func (c *Cache[K, V, InitOpts]) Init(
+	capacity int,''', '''func (c *Cache[K, V, InitOpts]) Init(
+	w *dst.World,
+	capacity int,''')
+sub('internal/genericcache/cache.go', 'c.shards[i].Init(shardCapacity, initValueFn, releaseValueFn)', 'c.shards[i].Init(w, shardCapacity, initValueFn, releaseValueFn)')
+imports('internal/genericcache/cache.go', DST)
+# delete pacer
+sub('internal/deletepacer/delete_pacer.go', '''func Open(
+	opts Options,''', '''func Open(
+	w *dst.World, opts Options,''')
+in_func('internal/deletepacer/delete_pacer.go', 'func Open(', '__w', 'w')
+in_func('internal/deletepacer/delete_pacer.go', 'func Open(', '	dp := &DeletePacer{\n', '	dp := &DeletePacer{\n\t\tworld:           w,\n')
+sub('internal/deletepacer/delete_pacer.go', '''type DeletePacer struct {
+''', '''type DeletePacer struct {
+	world           *dst.World
+''')
+sub('obsolete_files.go', '''	return deletepacer.Open(
+''', '''	return deletepacer.Open(
+		opts.World,
+''')
+sub('internal/deletepacer/rate_calc.go', '__w.Now().Format(time.Stamp)', 'time.Duration(now)')
+# metrics window, iterator tracker
+sub('internal/metricsutil/window.go', '''func NewWindow[M any](collectFn CollectFn[M]) *Window[M] {
+	return &Window[M]{collectFn: collectFn}
+}''', '''func NewWindow[M any](w *dst.World, collectFn CollectFn[M]) *Window[M] {
+	return &Window[M]{world: dstworld.Or(w), collectFn: collectFn}
+}''')
+sub('internal/metricsutil/window.go', '''type Window[M any] struct {
+''', '''type Window[M any] struct {
+	world     *dst.World
+''')
+imports('internal/metricsutil/window.go', DW)
+sub('internal/cache/cache.go', 'c.metricsWindow = metricsutil.NewWindow[HitsAndMisses](c.hitsAndMisses)', 'c.metricsWindow = metricsutil.NewWindow[HitsAndMisses](c.world, c.hitsAndMisses)')
+sub('internal/inflight/in_flight.go', '''type Tracker struct {
+''', '''type Tracker struct {
+	world *dst.World
+''')
+in_func('internal/inflight/in_flight.go', 'func NewPollingTracker(', '	t := newTracker(crsync.NumShards())\n', '	t := newTracker(crsync.NumShards())\n\tt.world = w\n')
+# sstable writers
+sub('sstable/options.go', '''type WriterOptions struct {
+''', '''type WriterOptions struct {
+	// World runs the writer's background goroutines (nil: the real World).
+	World *dst.World
+
+''')
+sub('sstable/options.go', '''func (o WriterOptions) ensureDefaults() WriterOptions {
+''', '''func (o WriterOptions) ensureDefaults() WriterOptions {
+	o.World = dstworld.Or(o.World)
+''')
+imports('sstable/options.go', DST, DW)
+sub('sstable/write_queue.go', '''type writeQueue struct {
+''', '''type writeQueue struct {
+	world  *dst.World
+''')
+in_func('sstable/write_queue.go', 'func newWriteQueue(', '	w := &writeQueue{}', '	w := &writeQueue{world: writer.opts.World}')
+
+# LogWriter: the sync timer's closure is built before r exists.
+in_func('record/log_writer.go', 'func NewLogWriter(', 'return r.world.AfterFunc(d, f)', 'return world.AfterFunc(d, f)')
+in_func('record/log_writer.go', 'func NewLogWriter(', '		world: dstworld.Or(logWriterConfig.World),\n', '		world: world,\n')
+in_func('record/log_writer.go', 'func NewLogWriter(', '	r := &LogWriter{\n', '	world := dstworld.Or(logWriterConfig.World)\n	r := &LogWriter{\n')
+# Pooled write tasks: a task's channel belongs to one World, so a task
+# taken from the pool by another World gets a new one.
+sub('sstable/rowblk_writer.go', '''		t := &writeTask{}
+		t.compressionDone = dst.MakeChan[bool](__w, 1)
+		return t''', '''		return &writeTask{}''')
+sub('sstable/rowblk_writer.go', '''	writeTask := writeTaskPool.Get().(*writeTask)
+''', '''	writeTask := writeTaskPool.Get().(*writeTask)
+	if writeTask.world != w.opts.World {
+		writeTask.world = w.opts.World
+		writeTask.compressionDone = dst.MakeChan[bool](w.opts.World, 1)
+	}
+''')
+sub('sstable/write_queue.go', '''	compressionDone dst.Chan[bool]
+	buf             *dataBlockBuf''', '''	compressionDone dst.Chan[bool]
+	world           *dst.World // compressionDone's
+	buf             *dataBlockBuf''')
+
+# RawRowWriter keeps its options' World (write queue, write tasks).
+sub('sstable/rowblk_writer.go', '''	w := &RawRowWriter{
+		meta: WriterMetadata{''', '''	w := &RawRowWriter{
+		world: o.World,
+		meta: WriterMetadata{''')
+sub('sstable/rowblk_writer.go', '''type RawRowWriter struct {
+''', '''type RawRowWriter struct {
+	world *dst.World
+''')
+sub('sstable/rowblk_writer.go', 'w.opts.World', 'dstworld.Or(w.world)', 0)
+sub('sstable/write_queue.go', 'writer.opts.World', 'dstworld.Or(writer.world)', 0)
+in_func('sstable/suffix_rewriter.go', 'func rewriteDataBlocksInParallel(', 'o.World', 'opts.World')
+# The failover monitor's World is its stopper's; the secondary
+# directory's identifier is drawn from the DB's World.
+sub('wal/failover_writer.go', '''type recordQueue struct {
+''', '''type recordQueue struct {
+	world *dst.World
+''')
+sub('wal/failover_manager.go', 'func ValidateOrInitWALDir(walDir Dir) (Dir, error) {', '''func ValidateOrInitWALDir(walDir Dir) (Dir, error) {
+	return ValidateOrInitWALDirInWorld(nil, walDir)
+}
+
+// ValidateOrInitWALDirInWorld is ValidateOrInitWALDir drawing a new
+// identifier from w's randomness (nil: the real World).
+func ValidateOrInitWALDirInWorld(w *dst.World, walDir Dir) (Dir, error) {''')
+sub('wal/failover_manager.go', 'generateStableIdentifier(dstworld.Or(wm.opts.World))', 'generateStableIdentifier(dstworld.Or(w))')
+sub('open.go', 'walDir, err := wal.ValidateOrInitWALDir(walOpts.Secondary)', 'walDir, err := wal.ValidateOrInitWALDirInWorld(opts.World, walOpts.Secondary)')
+
+imports('table_stats.go', DST)
+imports('event.go', DST)
+# The file cache: NewFileCache keeps its signature (the real World); the
+# DB makes its own with its World.
+sub('file_cache.go', '''func NewFileCache(numShards int, size int) *FileCache {
+''', '''func NewFileCache(numShards int, size int) *FileCache { return newFileCache(nil, numShards, size) }
+
+// newFileCache is NewFileCache for a cache whose goroutines and waits are
+// in w (nil: the real World).
+func newFileCache(w *dst.World, numShards int, size int) *FileCache {
+''')
+sub('file_cache.go', 'c.c.Init(size, numShards, initFn, releaseFn)', 'c.c.Init(dstworld.Or(w), size, numShards, initFn, releaseFn)')
+sub('file_cache.go', 'fc = NewFileCache(opts.Experimental.FileCacheShards, fileCacheSize)', 'fc = newFileCache(opts.World, opts.Experimental.FileCacheShards, fileCacheSize)')
+sub('file_cache.go', '		c = cache.New(opts.CacheSize)\n', '		c = cache.NewWithWorld(opts.World, opts.CacheSize)\n')
+imports('file_cache.go', DST, DW)
+sub('open.go', 'opts.FileCache = NewFileCache(opts.Experimental.FileCacheShards, fileCacheSize)', 'opts.FileCache = newFileCache(opts.World, opts.Experimental.FileCacheShards, fileCacheSize)')
+
+# Tests run on the real World: dstmigrate writes dstworld.Real() there;
+# give those files the import.
+import os
+for root, dirs, files in os.walk('.'):
+    if '/.git' in root or root.startswith('./cmd') or '/testdata' in root:
+        continue
+    for f in files:
+        if f.endswith('_test.go'):
+            p = os.path.join(root, f)
+            if 'dstworld.Real()' in open(p).read() and not p.endswith('internal/dstworld/dstworld_test.go'):
+                imports(p, DW)
+
+# Tests calling constructors that now take a World: the real one.
+def resub(path, pattern, repl):
+    t = open(path).read()
+    u, n = re.subn(pattern, repl, t)
+    if n == 0:
+        failed.append(f"{path}: no match for {pattern!r}")
+        return
+    open(path, 'w').write(u)
+
+import glob
+def test_files(d):
+    return sorted(glob.glob(os.path.join(d, '*_test.go')))
+for p in test_files('internal/deletepacer'):
+    if re.search(r'\bOpen\(', open(p).read()):
+        resub(p, r'\bOpen\(', 'Open(dstworld.Real(), ')
+for p in test_files('internal/genericcache'):
+    if re.search(r'\bNew\[[^\]]*\]\(', open(p).read()):
+        resub(p, r'\b(New\[[^\]]*\]\()', r'\1dstworld.Real(), ')
+for p in test_files('internal/inflight'):
+    if 'NewPollingTracker(' in open(p).read():
+        resub(p, r'NewPollingTracker\(', 'NewPollingTracker(dstworld.Real(), ')
+for p in test_files('internal/metricsutil'):
+    if 'NewWindow' in open(p).read():
+        resub(p, r'(NewWindow(\[[^\]]*\])?\()', r'\1dstworld.Real(), ')
+resub('compaction_scheduler_test.go', r'newConcurrencyLimitScheduler\(', 'newConcurrencyLimitScheduler(dstworld.Real(), ')
+for p in test_files('wal'):
+    if 'newStopper()' in open(p).read():
+        resub(p, r'newStopper\(\)', 'newStopper(dstworld.Real())')
+for p in test_files('internal/deletepacer') + test_files('internal/genericcache') + test_files('internal/inflight') + test_files('internal/metricsutil') + test_files('wal') + ['compaction_scheduler_test.go']:
+    if 'dstworld.Real()' in open(p).read():
+        imports(p, DW)
+
+for root, dirs, files in os.walk('.'):
+    if '/.git' in root or root.startswith('./cmd') or '/testdata' in root or root.startswith('./internal/dstworld'):
+        continue
+    for f in files:
+        if f.endswith('.go'):
+            p = os.path.join(root, f)
+            if 'dstworld.' in open(p).read():
+                imports(p, DW)
+
+if failed:
+    sys.exit("manual.py:\n  " + "\n  ".join(failed))

@@ -7,7 +7,6 @@ package pebble
 import (
 	"bytes"
 	"context"
-	crand "crypto/rand"
 	"fmt"
 	"io"
 	"math"
@@ -25,6 +24,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/blobtest"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -44,6 +44,7 @@ import (
 	"github.com/cockroachdb/pebble/wal"
 	"github.com/cockroachdb/redact"
 	"github.com/ghemawat/stream"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -587,7 +588,7 @@ func runBuildRemoteCmd(td *datadriven.TestData, d *DB, storage remote.Storage) e
 	// Use d.TableFormat() here and downgrade after, if necessary. This ensures
 	// that all fields are set.
 	writeOpts := d.opts.MakeWriterOptions(0 /* level */, d.TableFormat())
-	if rand.IntN(4) == 0 {
+	if dstworld.Real().Rand().IntN(4) == 0 {
 		// If block size is not specified (in which case these fields will be
 		// overridden by ParseWriterOptions), force two-level indexes some of the
 		// time.
@@ -797,7 +798,7 @@ func runCompactCmdFn(
 func runCompactCmd(t *testing.T, td *datadriven.TestData, d *DB) error {
 	ctx := context.Background()
 	// Set up a 1-minute deadline to detect stuck compactions.
-	ctx, cancelFn := context.WithDeadline(ctx, time.Now().Add(time.Minute))
+	ctx, cancelFn := dst.WithDeadline(dstworld.Real(), ctx, dstworld.Real().Now().Add(time.Minute))
 	defer cancelFn()
 	compactFunc := runCompactCmdFn(ctx, t, td, d)
 	err := compactFunc()
@@ -936,13 +937,13 @@ func runDBDefineCmd(td *datadriven.TestData, opts *Options) (*DB, error) {
 
 		toFlush := flushableList{{
 			flushable: mem,
-			flushed:   make(chan struct{}),
+			flushed:   dst.MakeChan[struct{}](dstworld.Real(), 0),
 		}}
 		getValueSeparator := func(JobID, *tableCompaction) valsep.ValueSeparation {
 			return valueSeparator
 		}
 		c, err := newFlush(d.opts, d.mu.versions.currentVersion(), d.mu.versions.latest.l0Organizer,
-			d.mu.versions.picker.getBaseLevel(), toFlush, time.Now(), d.shouldCreateShared(0), getValueSeparator)
+			d.mu.versions.picker.getBaseLevel(), toFlush, dstworld.Real().Now(), d.shouldCreateShared(0), getValueSeparator)
 		if err != nil {
 			return err
 		}
@@ -1455,7 +1456,7 @@ func runPopulateCmd(t *testing.T, td *datadriven.TestData, b *Batch) {
 			// length.
 			value := key
 			if valLength > 0 {
-				_, err := crand.Read(vbuf)
+				_, err := dstworld.Real().Rand().CryptoRead(vbuf)
 				require.NoError(t, err)
 				value = vbuf
 			}
@@ -1989,7 +1990,7 @@ func (vs *defineDBValueSeparator) Add(
 	if !ok {
 		meta = &manifest.PhysicalBlobFile{
 			FileNum:      base.DiskFileNum(fileID),
-			CreationTime: uint64(time.Now().Unix()),
+			CreationTime: uint64(dstworld.Real().Now().Unix()),
 		}
 		vs.metas[fileID] = meta
 	}

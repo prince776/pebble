@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +24,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/deletepacer"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/strparse"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -36,6 +36,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/atomicfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,7 +75,7 @@ func TestVersionSet(t *testing.T) {
 	}
 
 	opts.EnsureDefaults()
-	mu := &sync.Mutex{}
+	mu := &dst.Mutex{}
 	marker, _, err := atomicfs.LocateMarker(opts.FS, "", manifestMarkerName)
 	require.NoError(t, err)
 	provider, err := objstorageprovider.Open(objstorageprovider.DefaultSettings(opts.FS, "" /* dirName */))
@@ -154,7 +155,7 @@ func TestVersionSet(t *testing.T) {
 			_, err = vs.UpdateVersionLocked(func() (versionUpdate, error) {
 				return versionUpdate{
 					VE:                      ve,
-					ForceManifestRotation:   rand.IntN(3) == 0,
+					ForceManifestRotation:   dstworld.Real().Rand().IntN(3) == 0,
 					InProgressCompactionsFn: func() []compactionInfo { return nil },
 				}, nil
 			})
@@ -299,7 +300,7 @@ func TestVersionSetCheckpoint(t *testing.T) {
 func TestVersionSetSeqNums(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	var buf struct {
-		sync.Mutex
+		dst.Mutex
 		bytes.Buffer
 	}
 	fs := vfs.WithLogging(vfs.NewMem(), func(format string, args ...interface{}) {
@@ -512,7 +513,7 @@ func splitAt(s string, chars string) (string, string) {
 // previously been issues specifically decoding these multi-block version edits.
 func TestCrashDuringManifestWrite_LargeKeys(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := rand.Uint64()
+	seed := dstworld.Real().Rand().Uint64()
 	t.Logf("seed: %d", seed)
 	rng := rand.New(rand.NewPCG(seed, 0))
 

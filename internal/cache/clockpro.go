@@ -20,14 +20,14 @@ package cache // import "github.com/cockroachdb/pebble/internal/cache"
 import (
 	"fmt"
 	"os"
-	"runtime"
 	"runtime/debug"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // key is associated with a specific block.
@@ -83,9 +83,10 @@ type counters [NumLevels][NumCategories]struct {
 }
 
 type shard struct {
+	world    *dst.World
 	counters counters
 
-	mu sync.RWMutex
+	mu dst.RWMutex
 
 	reservedSize int64
 	maxSize      int64
@@ -311,7 +312,7 @@ func (c *shard) evictFile(id handleID, fileNum base.DiskFileNum) {
 	for c.evictFileRun(fkey) {
 		// Sched switch to give another goroutine an opportunity to acquire the
 		// shard mutex.
-		runtime.Gosched()
+		dstworld.Or(c.world).Yield()
 	}
 }
 

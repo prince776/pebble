@@ -5,15 +5,14 @@
 package pebble
 
 import (
-	"runtime"
-	"sync"
 	"sync/atomic"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/batchrepr"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/record"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // commitQueue is a lock-free fixed-size single-producer, multi-consumer
@@ -42,6 +41,8 @@ type commitQueue struct {
 	// it and the slot value has been set to nil. The slot value is set to nil
 	// atomically by the consumer and read atomically by the producer.
 	slots [record.SyncConcurrency]atomic.Pointer[Batch]
+	// world spins (enqueue waits for a slot with World.Yield).
+	world *dst.World
 }
 
 const dequeueBits = 32
@@ -74,7 +75,7 @@ func (q *commitQueue) enqueue(b *Batch) {
 		// Another goroutine is still cleaning up the tail, so the queue is
 		// actually still full. We spin because this should resolve itself
 		// momentarily.
-		runtime.Gosched()
+		dstworld.Or(q.world).Yield()
 	}
 
 	// The head slot is free, so we own it.
@@ -126,6 +127,8 @@ func (q *commitQueue) dequeueApplied() *Batch {
 // with. This allows fine-grained testing of commitPipeline behavior without
 // construction of an entire DB.
 type commitEnv struct {
+	// world is the DB's World.
+	world *dst.World
 	// The next sequence number to give to a batch. Protected by
 	// commitPipeline.mu.
 	logSeqNum *base.AtomicSeqNum
@@ -140,7 +143,7 @@ type commitEnv struct {
 	// and err != nil, a failure to persist the WAL will populate *err. Returns
 	// the memtable the batch should be applied to. Serial execution enforced by
 	// commitPipeline.mu.
-	write func(b *Batch, wg *sync.WaitGroup, err *error) (*memTable, error)
+	write func(b *Batch, wg *dst.WaitGroup, err *error) (*memTable, error)
 }
 
 // A commitPipeline manages the stages of committing a set of mutations
@@ -243,17 +246,18 @@ type commitPipeline struct {
 	// acquiring commitPipeline.mu, which also ensures that the push operation
 	// is guaranteed to have space in the queue. The commitQueueSem and
 	// logSyncQSem are used for this reservation.
-	commitQueueSem chan struct{}
-	logSyncQSem    chan struct{}
-	ingestSem      chan struct{}
+	commitQueueSem dst.Chan[struct{}]
+	logSyncQSem    dst.Chan[struct{}]
+	ingestSem      dst.Chan[struct{}]
 	// The mutex to use for synchronizing access to logSeqNum and serializing
 	// calls to commitEnv.write().
-	mu sync.Mutex
+	mu dst.Mutex
 }
 
 func newCommitPipeline(env commitEnv) *commitPipeline {
 	p := &commitPipeline{
-		env: env,
+		pending: commitQueue{world: env.world},
+		env:     env,
 		// The capacity of both commitQueue.slots and syncQueue.slots is set to
 		// record.SyncConcurrency, which also determines the value of these
 		// semaphores. We used to have a single semaphore, which required that the
@@ -268,9 +272,9 @@ func newCommitPipeline(env commitEnv) *commitPipeline {
 		// NB: the commit concurrency is one less than SyncConcurrency because we
 		// have to allow one "slot" for a concurrent WAL rotation which will close
 		// and sync the WAL.
-		commitQueueSem: make(chan struct{}, record.SyncConcurrency-1),
-		logSyncQSem:    make(chan struct{}, record.SyncConcurrency-1),
-		ingestSem:      make(chan struct{}, 1),
+		commitQueueSem: dst.MakeChan[struct{}](dstworld.Or(env.world), record.SyncConcurrency-1),
+		logSyncQSem:    dst.MakeChan[struct{}](dstworld.Or(env.world), record.SyncConcurrency-1),
+		ingestSem:      dst.MakeChan[struct{}](dstworld.Or(env.world), 1),
 	}
 	return p
 }
@@ -282,10 +286,10 @@ func newCommitPipeline(env commitEnv) *commitPipeline {
 // Reason carefully about the correctness argument when calling this function
 // from any context.
 func (p *commitPipeline) directWrite(b *Batch) error {
-	var syncWG sync.WaitGroup
+	var syncWG dst.WaitGroup
 	var syncErr error
 	syncWG.Add(1)
-	p.logSyncQSem <- struct{}{}
+	p.logSyncQSem.Send(struct{}{})
 	_, err := p.env.write(b, &syncWG, &syncErr)
 	syncWG.Wait()
 	err = firstError(err, syncErr)
@@ -301,13 +305,13 @@ func (p *commitPipeline) Commit(b *Batch, syncWAL bool, noSyncWait bool) error {
 		return nil
 	}
 
-	commitStartTime := crtime.NowMono()
+	commitStartTime := dstworld.NowMono(dstworld.Or(p.env.world))
 	// Acquire semaphores.
-	p.commitQueueSem <- struct{}{}
+	p.commitQueueSem.Send(struct{}{})
 	if syncWAL {
-		p.logSyncQSem <- struct{}{}
+		p.logSyncQSem.Send(struct{}{})
 	}
-	b.commitStats.SemaphoreWaitDuration = commitStartTime.Elapsed()
+	b.commitStats.SemaphoreWaitDuration = dstworld.MonoElapsed(dstworld.Or(p.env.world), commitStartTime)
 
 	// Prepare the batch for committing: enqueuing the batch in the pending
 	// queue, determining the batch sequence number and writing the data to the
@@ -336,7 +340,7 @@ func (p *commitPipeline) Commit(b *Batch, syncWAL bool, noSyncWait bool) error {
 	// Publish the batch sequence number.
 	p.publish(b)
 
-	<-p.commitQueueSem
+	p.commitQueueSem.Recv()
 
 	if !noSyncWait {
 		// Already waited for commit, so look at the error.
@@ -349,7 +353,7 @@ func (p *commitPipeline) Commit(b *Batch, syncWAL bool, noSyncWait bool) error {
 	// b.commitErr. We will read b.commitErr in Batch.SyncWait after the
 	// LogWriter is done writing.
 
-	b.commitStats.TotalDuration = commitStartTime.Elapsed()
+	b.commitStats.TotalDuration = dstworld.MonoElapsed(dstworld.Or(p.env.world), commitStartTime)
 
 	return err
 }
@@ -377,7 +381,7 @@ func (p *commitPipeline) AllocateSeqNum(
 	b.setCount(uint32(count))
 	b.commit.Add(1)
 
-	p.commitQueueSem <- struct{}{}
+	p.commitQueueSem.Send(struct{}{})
 
 	p.mu.Lock()
 
@@ -408,7 +412,7 @@ func (p *commitPipeline) AllocateSeqNum(
 		if visibleSeqNum == logSeqNum {
 			break
 		}
-		runtime.Gosched()
+		dstworld.Or(p.env.world).Yield()
 	}
 
 	// Invoke the prepare callback. Note the lack of error reporting. Even if the
@@ -424,7 +428,7 @@ func (p *commitPipeline) AllocateSeqNum(
 	// Publish the sequence number.
 	p.publish(b)
 
-	<-p.commitQueueSem
+	p.commitQueueSem.Recv()
 }
 
 func (p *commitPipeline) prepare(b *Batch, syncWAL bool, noSyncWait bool) (*memTable, error) {
@@ -432,7 +436,7 @@ func (p *commitPipeline) prepare(b *Batch, syncWAL bool, noSyncWait bool) (*memT
 	if n == invalidBatchCount {
 		return nil, ErrInvalidBatch
 	}
-	var syncWG *sync.WaitGroup
+	var syncWG *dst.WaitGroup
 	var syncErr *error
 	switch {
 	case !syncWAL:
@@ -489,9 +493,9 @@ func (p *commitPipeline) publish(b *Batch) {
 		if t == nil {
 			// Wait for another goroutine to publish us. We might also be waiting for
 			// the WAL sync to finish.
-			now := crtime.NowMono()
+			now := dstworld.NowMono(dstworld.Or(p.env.world))
 			b.commit.Wait()
-			b.commitStats.CommitWaitDuration += now.Elapsed()
+			b.commitStats.CommitWaitDuration += dstworld.MonoElapsed(dstworld.Or(p.env.world), now)
 			break
 		}
 		if !t.applied.Load() {

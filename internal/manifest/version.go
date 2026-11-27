@@ -10,13 +10,13 @@ import (
 	"iter"
 	"maps"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/strparse"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // Compare exports the base.Compare type.
@@ -689,12 +689,12 @@ func (v *Version) validateBlobFileInvariants() error {
 // VersionList holds a list of versions. The versions are ordered from oldest
 // to newest.
 type VersionList struct {
-	mu   *sync.Mutex
+	mu   *dst.Mutex
 	root Version
 }
 
 // Init initializes the version list.
-func (l *VersionList) Init(mu *sync.Mutex) {
+func (l *VersionList) Init(mu *dst.Mutex) {
 	l.mu = mu
 	l.root.next = &l.root
 	l.root.prev = &l.root

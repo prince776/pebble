@@ -9,21 +9,21 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"runtime"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -297,10 +297,10 @@ func TestCheckpointCompaction(t *testing.T) {
 	d, err := Open("", &Options{FS: fs, Logger: testutils.Logger{T: t}})
 	require.NoError(t, err)
 
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := dst.WithCancel(dstworld.Real(), t.Context())
 
-	var wg sync.WaitGroup
-	wg.Go(func() {
+	var wg dst.WaitGroup
+	wg.Go(dstworld.Real(), func() {
 		defer cancel()
 		for i := 0; ctx.Err() == nil; i++ {
 			if err := d.Set([]byte(fmt.Sprintf("key%06d", i)), nil, nil); err != nil {
@@ -309,7 +309,7 @@ func TestCheckpointCompaction(t *testing.T) {
 			}
 		}
 	})
-	wg.Go(func() {
+	wg.Go(dstworld.Real(), func() {
 		defer cancel()
 		for ctx.Err() == nil {
 			if err := d.Compact(t.Context(), []byte("key"), []byte("key999999"), false); err != nil {
@@ -318,27 +318,36 @@ func TestCheckpointCompaction(t *testing.T) {
 			}
 		}
 	})
-	check := make(chan string, 100)
-	wg.Go(func() {
+	check := dst.MakeChan[string](dstworld.Real(), 100)
+	wg.Go(dstworld.Real(), func() {
 		defer cancel()
-		defer close(check)
+		defer check.Close()
 		for i := 0; ctx.Err() == nil && i < 200; i++ {
 			dir := fmt.Sprintf("checkpoint%06d", i)
 			if err := d.Checkpoint(dir); err != nil {
 				t.Error(err)
 				return
 			}
-			select {
-			case <-ctx.Done():
-				return
-			case check <- dir:
+			{
+				var sel1 int
+				dst.Select(dstworld.Real(),
+					dst.OnDone(ctx, func() { sel1 = 1 }),
+					dst.OnSend(check, dir, func() { sel1 = 2 }),
+				)
+				switch sel1 {
+				case 1:
+					return
+				case 2:
+				default:
+					panic("dstmigrate: no select case ran")
+				}
 			}
 		}
 	})
-	wg.Go(func() {
+	wg.Go(dstworld.Real(), func() {
 		opts := &Options{FS: fs, Logger: testutils.Logger{T: t}}
 		defer cancel()
-		for dir := range check {
+		for dir := range check.All() {
 			d2, err := Open(dir, opts)
 			if err != nil {
 				t.Error(err)
@@ -451,7 +460,7 @@ func TestCheckpointManyFiles(t *testing.T) {
 	// We want to test the case where the appended record with the excluded files
 	// makes the manifest cross 32KB. This will happen for a range of values
 	// around 450.
-	n := 400 + rand.IntN(100)
+	n := 400 + dstworld.Real().Rand().IntN(100)
 	for i := 0; i < n; i++ {
 		err := d.Set(mkKey(i), nil, nil)
 		require.NoError(t, err)

@@ -8,13 +8,13 @@ import (
 	"context"
 	"io"
 	"math"
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/manifest"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // Snapshot provides a read-only point-in-time view of the DB state.
@@ -212,7 +212,7 @@ type EventuallyFileOnlySnapshot struct {
 	mu struct {
 		// NB: If both this mutex and db.mu are being grabbed, db.mu should be
 		// grabbed _before_ grabbing this one.
-		sync.Mutex
+		dst.Mutex
 
 		// Either the snap field is set below, or the version is set at any given
 		// point of time. If a snapshot is referenced, this is not a file-only
@@ -231,7 +231,7 @@ type EventuallyFileOnlySnapshot struct {
 	// The db the snapshot was created from.
 	db     *DB
 	seqNum base.SeqNum
-	closed chan struct{}
+	closed dst.Chan[struct{}]
 }
 
 func (d *DB) makeEventuallyFileOnlySnapshot(keyRanges []KeyRange) *EventuallyFileOnlySnapshot {
@@ -322,7 +322,7 @@ func (d *DB) makeEventuallyFileOnlySnapshot(keyRanges []KeyRange) *EventuallyFil
 		db:              d,
 		seqNum:          snapshotSeqNum,
 		protectedRanges: keyRanges,
-		closed:          make(chan struct{}),
+		closed:          dst.MakeChan[struct{}](d.opts.World, 0),
 	}
 	if isFileOnly {
 		es.mu.vers = d.mu.versions.currentVersion()
@@ -350,12 +350,21 @@ func (d *DB) makeEventuallyFileOnlySnapshot(keyRanges []KeyRange) *EventuallyFil
 // d.mu must be held when calling this method.
 func (es *EventuallyFileOnlySnapshot) transitionToFileOnlySnapshot(vers *manifest.Version) error {
 	es.mu.Lock()
-	select {
-	case <-es.closed:
-		vers.UnrefLocked()
-		es.mu.Unlock()
-		return ErrClosed
-	default:
+	{
+		var sel1 int
+		dst.Select(es.db.opts.World,
+			dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel1 = 1 }),
+			dst.Default(func() { sel1 = 2 }),
+		)
+		switch sel1 {
+		case 1:
+			vers.UnrefLocked()
+			es.mu.Unlock()
+			return ErrClosed
+		case 2:
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 	if es.mu.snap == nil {
 		es.mu.Unlock()
@@ -379,11 +388,20 @@ func (es *EventuallyFileOnlySnapshot) hasTransitioned() bool {
 }
 
 func (es *EventuallyFileOnlySnapshot) isClosed() bool {
-	select {
-	case <-es.closed:
-		return true
-	default:
-		return false
+	{
+		var sel2 int
+		dst.Select(es.db.opts.World,
+			dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel2 = 1 }),
+			dst.Default(func() { sel2 = 2 }),
+		)
+		switch sel2 {
+		case 1:
+			return true
+		case 2:
+			return false
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 }
 
@@ -398,12 +416,22 @@ func (es *EventuallyFileOnlySnapshot) waitForFlush(ctx context.Context, dur time
 
 	earliestUnflushedSeqNum := es.db.getEarliestUnflushedSeqNumLocked()
 	for earliestUnflushedSeqNum < es.seqNum {
-		select {
-		case <-es.closed:
-			return ErrClosed
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		{
+			var sel3 int
+			dst.Select(es.db.opts.World,
+				dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel3 = 1 }),
+				dst.OnDone(ctx, func() { sel3 = 2 }),
+				dst.Default(func() { sel3 = 3 }),
+			)
+			switch sel3 {
+			case 1:
+				return ErrClosed
+			case 2:
+				return ctx.Err()
+			case 3:
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 		// Check if the current mutable memtable contains keys less than seqNum.
 		// If so, rotate it.
@@ -458,7 +486,7 @@ func (es *EventuallyFileOnlySnapshot) WaitForFileOnlySnapshot(
 // Close closes the file-only snapshot and releases all referenced resources.
 // Not idempotent.
 func (es *EventuallyFileOnlySnapshot) Close() error {
-	close(es.closed)
+	es.closed.Close()
 	es.db.mu.Lock()
 	defer es.db.mu.Unlock()
 	es.mu.Lock()
@@ -506,10 +534,19 @@ func (es *EventuallyFileOnlySnapshot) NewIter(o *IterOptions) (*Iterator, error)
 func (es *EventuallyFileOnlySnapshot) NewIterWithContext(
 	ctx context.Context, o *IterOptions,
 ) (*Iterator, error) {
-	select {
-	case <-es.closed:
-		panic(ErrClosed)
-	default:
+	{
+		var sel4 int
+		dst.Select(es.db.opts.World,
+			dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel4 = 1 }),
+			dst.Default(func() { sel4 = 2 }),
+		)
+		switch sel4 {
+		case 1:
+			panic(ErrClosed)
+		case 2:
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 
 	es.mu.Lock()

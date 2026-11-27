@@ -13,12 +13,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/metamorphic"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/bytealloc"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
@@ -36,7 +36,7 @@ import (
 // caller.
 func TestIterator_RandomErrors(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	root := time.Now().UnixNano()
+	root := dstworld.Real().Now().UnixNano()
 	// Run the test a few times with various seeds for more consistent code
 	// coverage.
 	for i := int64(0); i < 50; i++ {

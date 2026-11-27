@@ -13,7 +13,6 @@ import (
 	"math"
 	"math/rand/v2"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -25,11 +24,13 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/batchskl"
 	"github.com/cockroachdb/pebble/internal/datadrivenutil"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/itertest"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1412,11 +1413,20 @@ func TestBatchCommitStats(t *testing.T) {
 			commitSemaphoreReserved := 0
 			done := false
 			for !done {
-				select {
-				case commitPipeline.commitQueueSem <- struct{}{}:
-					commitSemaphoreReserved++
-				default:
-					done = true
+				{
+					var sel1 int
+					dst.Select(dstworld.Real(),
+						dst.OnSend(commitPipeline.commitQueueSem, struct{}{}, func() { sel1 = 1 }),
+						dst.Default(func() { sel1 = 2 }),
+					)
+					switch sel1 {
+					case 1:
+						commitSemaphoreReserved++
+					case 2:
+						done = true
+					default:
+						panic("dstmigrate: no select case ran")
+					}
 				}
 				if done {
 					break
@@ -1424,7 +1434,7 @@ func TestBatchCommitStats(t *testing.T) {
 			}
 			unstallCommitSemaphore = func() {
 				for i := 0; i < commitSemaphoreReserved; i++ {
-					<-commitPipeline.commitQueueSem
+					commitPipeline.commitQueueSem.Recv()
 				}
 			}
 		}
@@ -1477,21 +1487,22 @@ func TestBatchCommitStats(t *testing.T) {
 		// Exceed initialMemTableSize -- this is needed to make stallMemtable work.
 		require.NoError(t, b.Set(make([]byte, initialMemTableSize), nil, nil))
 
-		var commitWG sync.WaitGroup
+		var commitWG dst.WaitGroup
 		commitWG.Add(1)
-		go func() {
+		dstworld.Real().Go(func() {
 			require.NoError(t, db.Apply(b, &WriteOptions{Sync: true}))
 			commitWG.Done()
-		}()
+		})
+
 		// Unstall things in the order that the stalls will happen.
 		sleepDuration := 10 * time.Millisecond
-		time.Sleep(sleepDuration)
+		dstworld.Real().Sleep(sleepDuration)
 		unstallCommitSemaphore()
-		time.Sleep(sleepDuration)
+		dstworld.Real().Sleep(sleepDuration)
 		unstallMemtable()
-		time.Sleep(sleepDuration)
+		dstworld.Real().Sleep(sleepDuration)
 		unstallL0ReadAmp()
-		time.Sleep(sleepDuration)
+		dstworld.Real().Sleep(sleepDuration)
 		unstallCommitWait()
 
 		// Wait for Apply to return.
@@ -1724,7 +1735,7 @@ func TestBatchSpanCaching(t *testing.T) {
 		require.NoError(t, b.Set(k, k, nil))
 	}
 
-	seed := uint64(time.Now().UnixNano())
+	seed := uint64(dstworld.Real().Now().UnixNano())
 	t.Logf("seed = %d", seed)
 	rng := rand.New(rand.NewPCG(seed, seed))
 	iters := make([][]*Iterator, ks.Count())

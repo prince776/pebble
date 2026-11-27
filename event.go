@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/crlib/crhumanize"
@@ -16,6 +15,7 @@ import (
 	"github.com/cockroachdb/errors"
 	errorsjoin "github.com/cockroachdb/errors/join"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -23,6 +23,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/redact"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // TableNum is an identifier for a table within a database.
@@ -1378,7 +1379,7 @@ func TeeEventListener(a, b EventListener) EventListener {
 // minutes until we are above all thresholds.
 type lowDiskSpaceReporter struct {
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		lastNoticeThreshold int
 		lastNoticeTime      crtime.Mono
 	}
@@ -1388,13 +1389,13 @@ var lowDiskSpaceThresholds = []int{10, 5, 3, 2, 1}
 
 const lowDiskSpaceFrequency = 30 * time.Minute
 
-func (r *lowDiskSpaceReporter) Report(availBytes, totalBytes uint64, el *EventListener) {
+func (r *lowDiskSpaceReporter) Report(w *dst.World, availBytes, totalBytes uint64, el *EventListener) {
 	threshold, ok := r.findThreshold(availBytes, totalBytes)
 	if !ok {
 		// Normal path.
 		return
 	}
-	if r.shouldReport(threshold, crtime.NowMono()) {
+	if r.shouldReport(threshold, dstworld.NowMono(w)) {
 		el.LowDiskSpace(LowDiskSpaceInfo{
 			AvailBytes:       availBytes,
 			TotalBytes:       totalBytes,

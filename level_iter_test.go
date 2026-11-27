@@ -11,13 +11,13 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/itertest"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -613,7 +613,7 @@ func BenchmarkLevelIterSeekGE(b *testing.B) {
 								return iterSet{point: iter}, err
 							}
 							l := newLevelIter(context.Background(), IterOptions{}, DefaultComparer, newIters, metas.Iter(), manifest.Level(level), internalIterOpts{})
-							rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+							rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 
 							b.ResetTimer()
 							for i := 0; i < b.N; i++ {

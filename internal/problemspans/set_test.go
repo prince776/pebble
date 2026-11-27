@@ -7,7 +7,6 @@ package problemspans
 import (
 	"bytes"
 	"fmt"
-	"math/rand"
 	"slices"
 	"testing"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 )
 
 func TestSet(t *testing.T) {
@@ -114,22 +114,22 @@ func TestSetRandomized(t *testing.T) {
 		set.init(base.DefaultComparer.Compare, nowFn)
 		var naive naiveSet
 
-		keys := 4 + rand.Intn(100)
+		keys := 4 + dstworld.Real().Rand().IntN(100)
 		key := func(k int) []byte {
 			return []byte(fmt.Sprintf("%04d", k))
 		}
 		for op := 0; op < 300; op++ {
-			k1, k2 := rand.Intn(keys), rand.Intn(keys)
+			k1, k2 := dstworld.Real().Rand().IntN(keys), dstworld.Real().Rand().IntN(keys)
 			if k1 > k2 {
 				k1, k2 = k2, k1
 			}
 			bounds := base.UserKeyBoundsInclusive(key(k1), key(k2))
-			if k1 < k2 && rand.Intn(2) == 0 {
+			if k1 < k2 && dstworld.Real().Rand().IntN(2) == 0 {
 				bounds.End.Kind = base.Exclusive
 			}
 
-			if n := rand.Intn(10); n < 2 {
-				expiration := time.Duration(rand.Intn(100))
+			if n := dstworld.Real().Rand().IntN(10); n < 2 {
+				expiration := time.Duration(dstworld.Real().Rand().IntN(100))
 				set.Add(bounds, expiration)
 				naive.Add(bounds, now+crtime.Mono(expiration))
 			} else if bounds.End.Kind == base.Exclusive && n == 9 {
@@ -143,8 +143,8 @@ func TestSetRandomized(t *testing.T) {
 				}
 			}
 
-			if rand.Intn(4) == 0 {
-				now += crtime.Mono(rand.Intn(40))
+			if dstworld.Real().Rand().IntN(4) == 0 {
+				now += crtime.Mono(dstworld.Real().Rand().IntN(40))
 			}
 		}
 	}

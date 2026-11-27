@@ -5,11 +5,12 @@
 package pebble
 
 import (
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 type CompactionGrantHandle = base.CompactionGrantHandle
@@ -258,12 +259,13 @@ func (c *pickedCompactionCache) add(pc pickedCompaction) {
 // to having a background thread in ConcurrencyLimitScheduler sample the value
 // every 100ms, plus sample in UpdateGetAllowedWithoutPermission.
 type ConcurrencyLimitScheduler struct {
-	ts schedulerTimeSource
+	world *dst.World
+	ts    schedulerTimeSource
 	// db is set in Register, but not protected by mu since it is strictly
 	// before any calls to the other methods.
 	db DBForCompaction
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		runningCompactions int
 		// unregistered transitions once from false => true.
 		unregistered bool
@@ -271,24 +273,25 @@ type ConcurrencyLimitScheduler struct {
 		// periodicGranter, (b) ensure that granting is stopped before returning
 		// from Unregister.
 		isGranting                   bool
-		isGrantingCond               *sync.Cond
+		isGrantingCond               *dst.Cond
 		lastAllowedWithoutPermission int
 	}
-	stopPeriodicGranterCh chan struct{}
-	pokePeriodicGranterCh chan struct{}
+	stopPeriodicGranterCh dst.Chan[struct{}]
+	pokePeriodicGranterCh dst.Chan[struct{}]
 	// Only non-nil in some tests.
-	periodicGranterRanChForTesting chan struct{}
+	periodicGranterRanChForTesting dst.Chan[struct{}]
 }
 
 var _ CompactionScheduler = &ConcurrencyLimitScheduler{}
 
-func newConcurrencyLimitScheduler(ts schedulerTimeSource) *ConcurrencyLimitScheduler {
+func newConcurrencyLimitScheduler(w *dst.World, ts schedulerTimeSource) *ConcurrencyLimitScheduler {
 	s := &ConcurrencyLimitScheduler{
+		world:                 w,
 		ts:                    ts,
-		stopPeriodicGranterCh: make(chan struct{}),
-		pokePeriodicGranterCh: make(chan struct{}, 1),
+		stopPeriodicGranterCh: dst.MakeChan[struct{}](w, 0),
+		pokePeriodicGranterCh: dst.MakeChan[struct{}](w, 1),
 	}
-	s.mu.isGrantingCond = sync.NewCond(&s.mu.Mutex)
+	s.mu.isGrantingCond = dst.NewCond(&s.mu.Mutex)
 	return s
 }
 
@@ -296,14 +299,14 @@ func NewConcurrencyLimitSchedulerWithNoPeriodicGrantingForTest() *ConcurrencyLim
 	s := &ConcurrencyLimitScheduler{
 		ts: defaultTimeSource{},
 	}
-	s.mu.isGrantingCond = sync.NewCond(&s.mu.Mutex)
+	s.mu.isGrantingCond = dst.NewCond(&s.mu.Mutex)
 	return s
 }
 
 func (s *ConcurrencyLimitScheduler) Register(numGoroutinesPerCompaction int, db DBForCompaction) {
 	s.db = db
-	if s.stopPeriodicGranterCh != nil {
-		go s.periodicGranter()
+	if s.stopPeriodicGranterCh != (dst.Chan[struct{}]{}) {
+		dstworld.Or(s.world).Go(func() { s.periodicGranter() })
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -313,8 +316,8 @@ func (s *ConcurrencyLimitScheduler) Register(numGoroutinesPerCompaction int, db 
 }
 
 func (s *ConcurrencyLimitScheduler) Unregister() {
-	if s.stopPeriodicGranterCh != nil {
-		s.stopPeriodicGranterCh <- struct{}{}
+	if s.stopPeriodicGranterCh != (dst.Chan[struct{}]{}) {
+		s.stopPeriodicGranterCh.Send(struct{}{})
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -357,9 +360,18 @@ func (s *ConcurrencyLimitScheduler) UpdateGetAllowedWithoutPermission() {
 	s.mu.lastAllowedWithoutPermission = allowedWithoutPermission
 	s.mu.Unlock()
 	if tryGrant {
-		select {
-		case s.pokePeriodicGranterCh <- struct{}{}:
-		default:
+		{
+			var sel1 int
+			dst.Select(dstworld.Or(s.world),
+				dst.OnSend(s.pokePeriodicGranterCh, struct{}{}, func() { sel1 = 1 }),
+				dst.Default(func() { sel1 = 2 }),
+			)
+			switch sel1 {
+			case 1:
+			case 2:
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 	}
 }
@@ -412,19 +424,29 @@ func (s *ConcurrencyLimitScheduler) tryGrantLockedAndUnlock() {
 func (s *ConcurrencyLimitScheduler) periodicGranter() {
 	ticker := s.ts.newTicker(100 * time.Millisecond)
 	for {
-		select {
-		case <-ticker.ch():
-			s.mu.Lock()
-			s.tryGrantLockedAndUnlock()
-		case <-s.pokePeriodicGranterCh:
-			s.mu.Lock()
-			s.tryGrantLockedAndUnlock()
-		case <-s.stopPeriodicGranterCh:
-			ticker.stop()
-			return
+		{
+			var sel2 int
+			dst.Select(dstworld.Or(s.world),
+				dst.OnRecv(ticker.ch(), func(_ time.Time, _ bool) { sel2 = 1 }),
+				dst.OnRecv(s.pokePeriodicGranterCh, func(_ struct{}, _ bool) { sel2 = 2 }),
+				dst.OnRecv(s.stopPeriodicGranterCh, func(_ struct{}, _ bool) { sel2 = 3 }),
+			)
+			switch sel2 {
+			case 1:
+				s.mu.Lock()
+				s.tryGrantLockedAndUnlock()
+			case 2:
+				s.mu.Lock()
+				s.tryGrantLockedAndUnlock()
+			case 3:
+				ticker.stop()
+				return
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
-		if s.periodicGranterRanChForTesting != nil {
-			s.periodicGranterRanChForTesting <- struct{}{}
+		if s.periodicGranterRanChForTesting != (dst.Chan[struct{}]{}) {
+			s.periodicGranterRanChForTesting.Send(struct{}{})
 		}
 	}
 }
@@ -457,27 +479,27 @@ type schedulerTimeSource interface {
 // ConcurrencyLimitScheduler.
 type schedulerTicker interface {
 	stop()
-	ch() <-chan time.Time
+	ch() dst.Chan[time.Time]
 }
 
 // defaultTime is a schedulerTimeSource using the time package.
-type defaultTimeSource struct{}
+type defaultTimeSource struct{ world *dst.World }
 
 var _ schedulerTimeSource = defaultTimeSource{}
 
-func (defaultTimeSource) newTicker(duration time.Duration) schedulerTicker {
-	return (*defaultTicker)(time.NewTicker(duration))
+func (ts defaultTimeSource) newTicker(duration time.Duration) schedulerTicker {
+	return (*defaultTicker)(dstworld.Or(ts.world).NewTicker(duration))
 }
 
 // defaultTicker uses time.Ticker.
-type defaultTicker time.Ticker
+type defaultTicker dst.Ticker
 
 var _ schedulerTicker = &defaultTicker{}
 
 func (t *defaultTicker) stop() {
-	(*time.Ticker)(t).Stop()
+	(*dst.Ticker)(t).Stop()
 }
 
-func (t *defaultTicker) ch() <-chan time.Time {
-	return (*time.Ticker)(t).C
+func (t *defaultTicker) ch() dst.Chan[time.Time] {
+	return (*dst.Ticker)(t).C
 }

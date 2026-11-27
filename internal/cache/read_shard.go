@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/swiss"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // readShard coordinates the read of a block that will be put in the cache. It
@@ -71,7 +73,7 @@ type readShard struct {
 	shard *shard
 	// Protected by shard.mu.
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		readMap swiss.Map[key, *readEntry]
 	}
 }
@@ -118,7 +120,7 @@ type readEntry struct {
 	readShard *readShard
 	key       key
 	mu        struct {
-		sync.RWMutex
+		dst.RWMutex
 		// v, when non-nil, has a ref from readEntry, which is unreffed when
 		// readEntry is deleted from the readMap.
 		v *Value
@@ -148,7 +150,7 @@ type readEntry struct {
 		// INVARIANT:
 		// isReading => ch is nil or ch is empty.
 		isReading bool
-		ch        chan struct{}
+		ch        dst.Chan[struct{}]
 		// Total duration of reads and semaphore waiting that resulted in error.
 		errorDuration time.Duration
 		readStart     time.Time
@@ -202,15 +204,24 @@ func (e *readEntry) waitForReadPermissionOrHandle(
 			panic(errors.AssertionFailedf("isReading is already true"))
 		}
 		e.mu.isReading = true
-		if e.mu.ch != nil {
+		if e.mu.ch != (dst.Chan[struct{}]{}) {
 			// Drain the channel, so that no one else mistakenly believes they
 			// should read.
-			select {
-			case <-e.mu.ch:
-			default:
+			{
+				var sel1 int
+				dst.Select(dstworld.Or(e.readShard.shard.world),
+					dst.OnRecv(e.mu.ch, func(_ struct{}, _ bool) { sel1 = 1 }),
+					dst.Default(func() { sel1 = 2 }),
+				)
+				switch sel1 {
+				case 1:
+				case 2:
+				default:
+					panic("dstmigrate: no select case ran")
+				}
 			}
 		}
-		e.mu.readStart = time.Now()
+		e.mu.readStart = dstworld.Or(e.readShard.shard.world).Now()
 	}
 
 	for {
@@ -231,35 +242,47 @@ func (e *readEntry) waitForReadPermissionOrHandle(
 			e.mu.Unlock()
 			return nil, errorDuration, nil
 		}
-		if e.mu.ch == nil {
+		if e.mu.ch == (dst.Chan[struct{}]{}) {
 			// Rare case when multiple readers are concurrently trying to read. If
 			// this turns out to be common enough we could use a sync.Pool.
-			e.mu.ch = make(chan struct{}, 1)
+			e.mu.ch = dst.MakeChan[struct{}](dstworld.Or(e.readShard.shard.world), 1)
 		}
 		ch := e.mu.ch
 		e.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			e.mu.RLock()
-			errorDuration = e.mu.errorDuration
-			e.mu.RUnlock()
-			return nil, errorDuration, ctx.Err()
-		case _, ok := <-ch:
-			if !ok {
-				// Channel closed, so value was read.
+		{
+			var sel2 int
+			var sel2v2 struct{}
+			var sel2ok2 bool
+			dst.Select(dstworld.Or(e.readShard.shard.world),
+				dst.OnDone(ctx, func() { sel2 = 1 }),
+				dst.OnRecv(ch, func(v struct{}, ok bool) { sel2 = 2; sel2v2, sel2ok2 = v, ok }),
+			)
+			switch sel2 {
+			case 1:
 				e.mu.RLock()
-				if e.mu.v == nil {
-					panic(errors.AssertionFailedf("value is nil"))
-				}
-				h := constructValueLocked()
 				errorDuration = e.mu.errorDuration
 				e.mu.RUnlock()
-				return h, errorDuration, nil
+				return nil, errorDuration, ctx.Err()
+			case 2:
+				_, ok := sel2v2, sel2ok2
+				if !ok {
+					// Channel closed, so value was read.
+					e.mu.RLock()
+					if e.mu.v == nil {
+						panic(errors.AssertionFailedf("value is nil"))
+					}
+					h := constructValueLocked()
+					errorDuration = e.mu.errorDuration
+					e.mu.RUnlock()
+					return h, errorDuration, nil
+				}
+				// Else, probably granted permission to do the read. NB: since isReading
+				// is false, someone else can slip through before this thread acquires
+				// e.mu, and take the turn. So try to actually get the turn by trying
+				// again in the loop.
+			default:
+				panic("dstmigrate: no select case ran")
 			}
-			// Else, probably granted permission to do the read. NB: since isReading
-			// is false, someone else can slip through before this thread acquires
-			// e.mu, and take the turn. So try to actually get the turn by trying
-			// again in the loop.
 		}
 	}
 }
@@ -309,11 +332,11 @@ func (e *readEntry) setReadValue(v *Value) {
 		panic(errors.AssertionFailedf("isReading is false"))
 	}
 	e.mu.isReading = false
-	if e.mu.ch != nil {
+	if e.mu.ch != (dst.Chan[struct{}]{}) {
 		// Inform all waiters so they can use e.mu.v. Not all readers have called
 		// readEntry.waitForReadPermissionOrHandle, and those will also use
 		// e.mu.v.
-		close(e.mu.ch)
+		e.mu.ch.Close()
 		// e.mu.ch is non-nil only when there were concurrent requesters. NB: we
 		// can't read e.refCount here since it is protected by e.readShard.mu.
 		concurrentRequesters = true
@@ -329,14 +352,23 @@ func (e *readEntry) setReadError(err error) {
 		panic(errors.AssertionFailedf("isReading is false"))
 	}
 	e.mu.isReading = false
-	if e.mu.ch != nil {
-		select {
-		case e.mu.ch <- struct{}{}:
-		default:
-			panic(errors.AssertionFailedf("channel is not empty"))
+	if e.mu.ch != (dst.Chan[struct{}]{}) {
+		{
+			var sel3 int
+			dst.Select(dstworld.Or(e.readShard.shard.world),
+				dst.OnSend(e.mu.ch, struct{}{}, func() { sel3 = 1 }),
+				dst.Default(func() { sel3 = 2 }),
+			)
+			switch sel3 {
+			case 1:
+			case 2:
+				panic(errors.AssertionFailedf("channel is not empty"))
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 	}
-	e.mu.errorDuration += time.Since(e.mu.readStart)
+	e.mu.errorDuration += dstworld.Or(e.readShard.shard.world).Since(e.mu.readStart)
 	e.mu.Unlock()
 	e.unrefAndTryRemoveFromMap()
 }

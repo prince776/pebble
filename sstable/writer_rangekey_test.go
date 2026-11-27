@@ -3,7 +3,6 @@ package sstable
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"fmt"
 	"strings"
 	"testing"
@@ -12,6 +11,7 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable/colblk"
@@ -82,7 +82,7 @@ func TestWriter_RangeKeys(t *testing.T) {
 			// Scramble the bytes in each of the input arrays. This helps with
 			// flushing out subtle bugs due to byte slice re-use.
 			for _, slice := range [][]byte{start, end, suffix, value} {
-				_, _ = rand.Read(slice)
+				_, _ = dstworld.Real().Rand().CryptoRead(slice)
 			}
 		}
 

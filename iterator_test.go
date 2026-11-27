@@ -27,6 +27,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/bytealloc"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invalidating"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -1050,7 +1051,7 @@ func TestIteratorBlockIntervalFilter(t *testing.T) {
 						return fmt.Sprintf("unknown key: %s", arg.Key)
 					}
 				}
-				rand.Shuffle(len(opts.PointKeyFilters), func(i, j int) {
+				dstworld.Real().Rand().Shuffle(len(opts.PointKeyFilters), func(i, j int) {
 					opts.PointKeyFilters[i], opts.PointKeyFilters[j] =
 						opts.PointKeyFilters[j], opts.PointKeyFilters[i]
 				})
@@ -1101,7 +1102,7 @@ func TestIteratorRandomizedBlockIntervalFilter(t *testing.T) {
 	}
 	seed := *seed
 	if seed == 0 {
-		seed = uint64(time.Now().UnixNano())
+		seed = uint64(dstworld.Real().Now().UnixNano())
 		t.Logf("seed: %d", seed)
 	}
 	rng := rand.New(rand.NewPCG(seed, seed))
@@ -1202,7 +1203,7 @@ func TestIteratorGuaranteedDurable(t *testing.T) {
 
 func TestIteratorBoundsLifetimes(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	d := newPointTestkeysDatabase(t, testkeys.Alpha(2))
 	defer func() { require.NoError(t, d.Close()) }()
 
@@ -1468,7 +1469,7 @@ func TestIteratorValueRetrievalProfile(t *testing.T) {
 // iterator and the new iterator should surface identical iterator states.
 func TestSetOptionsEquivalence(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := uint64(time.Now().UnixNano())
+	seed := uint64(dstworld.Real().Now().UnixNano())
 	// Call a helper function with the seed so that the seed appears within
 	// stack traces if there's a panic.
 	testSetOptionsEquivalence(t, seed)
@@ -1697,7 +1698,7 @@ func BenchmarkIteratorSeekGE(b *testing.B) {
 		comparer: DefaultComparer,
 		iter:     m.newIter(nil),
 	}
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -2037,7 +2038,7 @@ func BenchmarkIteratorSeekGENoop(b *testing.B) {
 }
 
 func BenchmarkBlockPropertyFilter(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	for _, matchInterval := range []int{1, 10, 100, 1000} {
 		b.Run(fmt.Sprintf("match-interval=%d", matchInterval), func(b *testing.B) {
 			mem := vfs.NewMem()
@@ -2097,7 +2098,7 @@ func TestRangeKeyMaskingRandomized(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	seed := *seed
 	if seed == 0 {
-		seed = uint64(time.Now().UnixNano())
+		seed = uint64(dstworld.Real().Now().UnixNano())
 		t.Logf("seed: %d", seed)
 	}
 	rng := rand.New(rand.NewPCG(0, seed))
@@ -2320,7 +2321,7 @@ func TestRangeKeyMaskingRandomized(t *testing.T) {
 
 func TestIteratorSeekPrefixGERandomized(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := uint64(time.Now().UnixNano())
+	seed := uint64(dstworld.Real().Now().UnixNano())
 	t.Logf("seed: %d", seed)
 	rng := rand.New(rand.NewPCG(seed, seed))
 	ks := testkeys.Alpha(2)
@@ -2503,7 +2504,7 @@ func BenchmarkIterator_RangeKeyMasking(b *testing.B) {
 func BenchmarkIteratorScan(b *testing.B) {
 	const maxPrefixLen = 8
 	keyBuf := make([]byte, maxPrefixLen+testkeys.MaxSuffixLen)
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 
 	for _, keyCount := range []uint64{100, 1000, 10000} {
 		for _, readAmp := range []int{1, 3, 7, 10} {
@@ -3035,7 +3036,7 @@ func runBenchmarkQueueWorkload(b *testing.B, deleteRatio float32, initOps int, v
 	itemKeyspace := testkeys.Alpha(maxItemLen)
 	key := make([]byte, maxKeyLen)
 	val := make([]byte, valueSize)
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 
 	getKey := func(q int, i int) []byte {
 		n := testkeys.WriteKey(key, queueIDKeyspace, uint64(q))

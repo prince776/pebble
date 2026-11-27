@@ -16,10 +16,10 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/compact"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/keyspan/keyspanimpl"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -35,6 +35,7 @@ import (
 	"github.com/cockroachdb/pebble/valsep"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/redact"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 var errEmptyTable = errors.New("pebble: empty table")
@@ -1282,7 +1283,7 @@ type manualCompaction struct {
 	retries     int
 	level       int
 	outputLevel int
-	done        chan error
+	done        dst.Chan[error]
 	start       []byte
 	end         []byte
 	split       bool
@@ -1365,7 +1366,7 @@ func (d *DB) calculateDiskAvailableBytes() uint64 {
 		return d.diskAvailBytes.Load()
 	}
 
-	d.lowDiskSpaceReporter.Report(space.AvailBytes, space.TotalBytes, d.opts.EventListener)
+	d.lowDiskSpaceReporter.Report(d.opts.World, space.AvailBytes, space.TotalBytes, d.opts.EventListener)
 	d.diskAvailBytes.Store(space.AvailBytes)
 	return space.AvailBytes
 }
@@ -1386,7 +1387,7 @@ func (d *DB) maybeScheduleFlush() {
 	}
 
 	d.mu.compact.flushing = true
-	go d.flush()
+	d.opts.World.Go(func() { d.flush() })
 }
 
 func (d *DB) passedFlushThreshold() bool {
@@ -1434,44 +1435,55 @@ func (d *DB) maybeScheduleDelayedFlush(tbl *memTable, dur time.Duration) {
 		return
 	}
 	mem.delayedFlushForcedAt = deadline
-	go func() {
-		timer := time.NewTimer(dur)
+	d.opts.World.Go(func() {
+		timer := d.opts.World.NewTimer(dur)
 		defer timer.Stop()
 
-		select {
-		case <-d.closedCh:
-			return
-		case <-mem.flushed:
-			return
-		case <-timer.C:
-			d.commit.mu.Lock()
-			defer d.commit.mu.Unlock()
-			d.mu.Lock()
-			defer d.mu.Unlock()
-
-			// NB: The timer may fire concurrently with a call to Close.  If a
-			// Close call beat us to acquiring d.mu, d.closed holds ErrClosed,
-			// and it's too late to flush anything. Otherwise, the Close call
-			// will block on locking d.mu until we've finished scheduling the
-			// flush and set `d.mu.compact.flushing` to true. Close will wait
-			// for the current flush to complete.
-			if d.closed.Load() != nil {
+		{
+			var sel1 int
+			dst.Select(d.opts.World,
+				dst.OnRecv(d.closedCh, func(_ struct{}, _ bool) { sel1 = 1 }),
+				dst.OnRecv(mem.flushed, func(_ struct{}, _ bool) { sel1 = 2 }),
+				dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel1 = 3 }),
+			)
+			switch sel1 {
+			case 1:
 				return
-			}
+			case 2:
+				return
+			case 3:
+				d.commit.mu.Lock()
+				defer d.commit.mu.Unlock()
+				d.mu.Lock()
+				defer d.mu.Unlock()
 
-			if d.mu.mem.mutable == tbl {
-				_ = d.makeRoomForWrite(nil)
-			} else {
-				mem.flushForced = true
+				// NB: The timer may fire concurrently with a call to Close.  If a
+				// Close call beat us to acquiring d.mu, d.closed holds ErrClosed,
+				// and it's too late to flush anything. Otherwise, the Close call
+				// will block on locking d.mu until we've finished scheduling the
+				// flush and set `d.mu.compact.flushing` to true. Close will wait
+				// for the current flush to complete.
+				if d.closed.Load() != nil {
+					return
+				}
+
+				if d.mu.mem.mutable == tbl {
+					_ = d.makeRoomForWrite(nil)
+				} else {
+					mem.flushForced = true
+				}
+				d.maybeScheduleFlush()
+			default:
+				panic("dstmigrate: no select case ran")
 			}
-			d.maybeScheduleFlush()
 		}
-	}()
+	})
+
 }
 
 func (d *DB) flush() {
 	pprof.Do(context.Background(), flushLabels, func(context.Context) {
-		flushingWorkStart := crtime.NowMono()
+		flushingWorkStart := dstworld.NowMono(d.opts.World)
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		idleDuration := flushingWorkStart.Sub(d.mu.compact.noOngoingFlushStartTime)
@@ -1482,7 +1494,7 @@ func (d *DB) flush() {
 			d.opts.EventListener.BackgroundError(err)
 		}
 		d.mu.compact.flushing = false
-		d.mu.compact.noOngoingFlushStartTime = crtime.NowMono()
+		d.mu.compact.noOngoingFlushStartTime = dstworld.NowMono(d.opts.World)
 		workDuration := d.mu.compact.noOngoingFlushStartTime.Sub(flushingWorkStart)
 		d.mu.compact.flushWriteThroughput.Bytes += int64(bytesFlushed)
 		d.mu.compact.flushWriteThroughput.WorkDuration += workDuration
@@ -1889,7 +1901,7 @@ func (d *DB) flush1() (bytesFlushed uint64, err error) {
 
 	// Mark all the memtables we flushed as flushed.
 	for i := range flushed {
-		close(flushed[i].flushed)
+		flushed[i].flushed.Close()
 	}
 
 	return inputBytes, err
@@ -2095,7 +2107,7 @@ func (d *DB) pickAnyCompaction(env compactionEnv) (pc pickedCompaction) {
 //
 // REQUIRES: d.mu and d.mu.versions.logLock is held.
 func (d *DB) runPickedCompaction(pc pickedCompaction, grantHandle CompactionGrantHandle) {
-	var doneChannel chan error
+	var doneChannel dst.Chan[error]
 	if pc.ManualID() > 0 {
 		for i := range d.mu.compact.manual {
 			if d.mu.compact.manual[i].id == pc.ManualID() {
@@ -2105,7 +2117,7 @@ func (d *DB) runPickedCompaction(pc pickedCompaction, grantHandle CompactionGran
 				break
 			}
 		}
-		if doneChannel == nil {
+		if doneChannel == (dst.Chan[error]{}) {
 			panic(errors.AssertionFailedf("did not find manual compaction with id %d", errors.Safe(pc.ManualID())))
 		}
 	}
@@ -2114,9 +2126,10 @@ func (d *DB) runPickedCompaction(pc pickedCompaction, grantHandle CompactionGran
 	d.mu.compact.compactProcesses++
 	c := pc.ConstructCompaction(d, grantHandle)
 	c.AddInProgressLocked(d)
-	go func() {
+	d.opts.World.Go(func() {
 		d.compact(c, doneChannel)
-	}()
+	})
+
 }
 
 // Schedule implements DBForCompaction (it is called by the
@@ -2237,7 +2250,7 @@ func (d *DB) pickManualCompaction(env compactionEnv) (pc pickedCompaction) {
 			return nil
 		}
 		// Manual compaction is a no-op. Signal that it's complete.
-		manual.done <- nil
+		manual.done.Send(nil)
 		d.mu.compact.manual = d.mu.compact.manual[1:]
 		d.mu.compact.manualLen.Store(int32(len(d.mu.compact.manual)))
 	}
@@ -2245,7 +2258,7 @@ func (d *DB) pickManualCompaction(env compactionEnv) (pc pickedCompaction) {
 }
 
 // compact runs one compaction and maybe schedules another call to compact.
-func (d *DB) compact(c compaction, errChannel chan error) {
+func (d *DB) compact(c compaction, errChannel dst.Chan[error]) {
 	pprof.Do(d.bgCtx, c.PprofLabels(d.opts.Experimental.UserKeyCategories), func(context.Context) {
 		func() {
 			d.mu.Lock()
@@ -2259,8 +2272,8 @@ func (d *DB) compact(c compaction, errChannel chan error) {
 			// obsolete files so that tests performing manual compactions
 			// block until the obsolete files are deleted, and the test
 			// observes the deletion.
-			if errChannel != nil {
-				errChannel <- compactErr
+			if errChannel != (dst.Chan[error]{}) {
+				errChannel.Send(compactErr)
 			}
 			if compactErr != nil {
 				d.handleCompactFailure(c, compactErr)

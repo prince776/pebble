@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"math"
 	"slices"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/block/blockkind"
 	"github.com/cockroachdb/pebble/sstable/rowblk"
 	"github.com/cockroachdb/pebble/sstable/valblk"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // encodedBHPEstimatedSize estimates the size of the encoded BlockHandleWithProperties.
@@ -39,6 +41,7 @@ var errWriterClosed = errors.New("pebble: writer is closed")
 // blocks. All table formats TableFormatPebblev4 and earlier write row-oriented
 // blocks and use RawRowWriter.
 type RawRowWriter struct {
+	world      *dst.World
 	layout     layoutWriter
 	meta       WriterMetadata
 	err        error
@@ -394,9 +397,7 @@ func (d *dataBlockEstimates) addInflightDataBlock(size int) {
 
 var writeTaskPool = sync.Pool{
 	New: func() interface{} {
-		t := &writeTask{}
-		t.compressionDone = make(chan bool, 1)
-		return t
+		return &writeTask{}
 	},
 }
 
@@ -1045,9 +1046,13 @@ func (w *RawRowWriter) flush(key InternalKey) error {
 
 	// Schedule a write.
 	writeTask := writeTaskPool.Get().(*writeTask)
+	if writeTask.world != dstworld.Or(w.world) {
+		writeTask.world = dstworld.Or(w.world)
+		writeTask.compressionDone = dst.MakeChan[bool](dstworld.Or(w.world), 1)
+	}
 	// We're setting compressionDone to indicate that compression of this block
 	// has already been completed.
-	writeTask.compressionDone <- true
+	writeTask.compressionDone.Send(true)
 	writeTask.buf = w.dataBlockBuf
 	writeTask.indexEntrySep = sep
 	writeTask.currIndexBlock = w.indexBlock
@@ -1699,6 +1704,7 @@ func newRowWriter(writable objstorage.Writable, o WriterOptions) *RawRowWriter {
 	}
 	o = o.ensureDefaults()
 	w := &RawRowWriter{
+		world: o.World,
 		meta: WriterMetadata{
 			SeqNums: base.SeqNumRange{Low: math.MaxUint64},
 		},

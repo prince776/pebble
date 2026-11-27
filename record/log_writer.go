@@ -13,10 +13,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/crc"
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -50,7 +51,7 @@ const (
 )
 
 type syncSlot struct {
-	wg  *sync.WaitGroup
+	wg  *dst.WaitGroup
 	err *error
 }
 
@@ -93,7 +94,7 @@ func (q *syncQueue) unpack(ptrs uint64) (head, tail uint32) {
 	return head, tail
 }
 
-func (q *syncQueue) push(wg *sync.WaitGroup, err *error) {
+func (q *syncQueue) push(wg *dst.WaitGroup, err *error) {
 	ptrs := q.headTail.Load()
 	head, tail := q.unpack(ptrs)
 	if (tail+uint32(len(q.slots)))&(1<<dequeueBits-1) == head {
@@ -137,7 +138,7 @@ func (q *syncQueue) load() (head, tail, realLength uint32) {
 }
 
 // REQUIRES: queueSemChan is non-nil.
-func (q *syncQueue) pop(head, tail uint32, err error, queueSemChan chan struct{}) error {
+func (q *syncQueue) pop(head, tail uint32, err error, queueSemChan dst.Chan[struct{}]) error {
 	if tail == head {
 		// Queue is empty.
 		return nil
@@ -160,8 +161,8 @@ func (q *syncQueue) pop(head, tail uint32, err error, queueSemChan chan struct{}
 		wg.Done()
 		// Is always non-nil in production, unless using wal package for WAL
 		// failover.
-		if queueSemChan != nil {
-			<-queueSemChan
+		if queueSemChan != (dst.Chan[struct{}]{}) {
+			queueSemChan.Recv()
 		}
 	}
 
@@ -208,7 +209,7 @@ type pendingSyncsWithSyncQueue struct {
 	syncQueueLen    *base.GaugeSampleMetric
 	snapshotBacking syncQueueSnapshot
 	// See the comment for LogWriterConfig.QueueSemChan.
-	queueSemChan chan struct{}
+	queueSemChan dst.Chan[struct{}]
 }
 
 var _ pendingSyncs = &pendingSyncsWithSyncQueue{}
@@ -244,7 +245,7 @@ func (s *syncQueueSnapshot) empty() bool {
 
 // The implementation of pendingSync in standalone mode.
 type pendingSyncForSyncQueue struct {
-	wg  *sync.WaitGroup
+	wg  *dst.WaitGroup
 	err *error
 }
 
@@ -336,12 +337,12 @@ func (s *PendingSyncIndex) syncRequested() bool {
 // particular, when a waiter is added to syncQueue atomically, this condition
 // variable can be signalled without holding flusher.Mutex.
 type flusherCond struct {
-	mu   *sync.Mutex
+	mu   *dst.Mutex
 	q    pendingSyncs
-	cond sync.Cond
+	cond dst.Cond
 }
 
-func (c *flusherCond) init(mu *sync.Mutex, q pendingSyncs) {
+func (c *flusherCond) init(mu *dst.Mutex, q pendingSyncs) {
 	c.mu = mu
 	c.q = q
 	// Yes, this is a bit circular, but that is intentional. flusherCond.cond.L
@@ -416,6 +417,8 @@ type syncTimer interface {
 // number. When reading a log file a record from a previous incarnation of the
 // file will return the error ErrInvalidLogNum.
 type LogWriter struct {
+	// world runs the flush loop and the sync timer.
+	world *dst.World
 	// w is the underlying writer.
 	w io.Writer
 	// c is w as a closer.
@@ -436,12 +439,12 @@ type LogWriter struct {
 	// block is the current block being written. Protected by flusher.Mutex.
 	block *block
 	free  struct {
-		sync.Mutex
+		dst.Mutex
 		blocks []*block
 	}
 
 	flusher struct {
-		sync.Mutex
+		dst.Mutex
 		// Flusher ready is a condition variable that is signalled when there are
 		// blocks to flush, syncing has been requested, or the LogWriter has been
 		// closed. For signalling of a sync, it is safe to call without holding
@@ -450,7 +453,7 @@ type LogWriter struct {
 		// Set to true when the flush loop should be closed.
 		close bool
 		// Closed when the flush loop has terminated.
-		closed chan struct{}
+		closed dst.Chan[struct{}]
 		// Accumulated flush error.
 		err error
 		// minSyncInterval is the minimum duration between syncs.
@@ -503,7 +506,10 @@ type LogWriterConfig struct {
 	// LogWriter.flusher.syncQueue. It functions as a semaphore that prevents
 	// the syncQueue from overflowing (which will cause a panic). All production
 	// code ensures this is non-nil.
-	QueueSemChan chan struct{}
+	QueueSemChan dst.Chan[struct{}]
+
+	// World runs the flush loop and its timers (nil: the real World).
+	World *dst.World
 
 	// ExternalSyncQueueCallback is set to non-nil when the LogWriter is used
 	// as part of a WAL implementation that can failover between LogWriters.
@@ -549,17 +555,19 @@ func NewLogWriter(
 ) *LogWriter {
 	c, _ := w.(io.Closer)
 	s, _ := w.(syncer)
+	world := dstworld.Or(logWriterConfig.World)
 	r := &LogWriter{
-		w: w,
-		c: c,
-		s: s,
+		world: world,
+		w:     w,
+		c:     c,
+		s:     s,
 		// NB: we truncate the 64-bit log number to 32-bits. This is ok because a)
 		// we are very unlikely to reach a file number of 4 billion and b) the log
 		// number is used as a validation check and using only the low 32-bits is
 		// sufficient for that purpose.
 		logNum: uint32(logNum),
 		afterFunc: func(d time.Duration, f func()) syncTimer {
-			return time.AfterFunc(d, f)
+			return world.AfterFunc(d, f)
 		},
 	}
 
@@ -584,7 +592,7 @@ func NewLogWriter(
 	r.free.blocks = make([]*block, 0, initialAllocatedBlocksCap)
 	r.block = blockPool.Get().(*block)
 	r.flusher.ready.init(&r.flusher.Mutex, r.flusher.pendingSyncs)
-	r.flusher.closed = make(chan struct{})
+	r.flusher.closed = dst.MakeChan[struct{}](r.world, 0)
 	r.flusher.pending = make([]*block, 0, cap(r.free.blocks))
 	r.flusher.metrics = m
 
@@ -592,9 +600,10 @@ func NewLogWriter(
 	f.minSyncInterval = logWriterConfig.WALMinSyncInterval
 	f.walFileOpHistogram = logWriterConfig.WALFileOpHistogram
 
-	go func() {
+	r.world.Go(func() {
 		pprof.Do(context.Background(), walSyncLabels, r.flushLoop)
-	}()
+	})
+
 	return r
 }
 
@@ -603,16 +612,16 @@ func (w *LogWriter) flushLoop(context.Context) {
 	f.Lock()
 
 	// Initialize idleStartTime to when the loop starts.
-	idleStartTime := crtime.NowMono()
+	idleStartTime := dstworld.NowMono(dstworld.Or(w.world))
 	var syncTimer syncTimer
 	defer func() {
 		// Capture the idle duration between the last piece of work and when the
 		// loop terminated.
-		f.metrics.WriteThroughput.IdleDuration += idleStartTime.Elapsed()
+		f.metrics.WriteThroughput.IdleDuration += dstworld.MonoElapsed(dstworld.Or(w.world), idleStartTime)
 		if syncTimer != nil {
 			syncTimer.Stop()
 		}
-		close(f.closed)
+		f.closed.Close()
 		f.Unlock()
 	}()
 
@@ -695,7 +704,7 @@ func (w *LogWriter) flushLoop(context.Context) {
 		// 2. add block to pending
 		// 3. add to syncQ
 		//                         4. read syncQ
-		workStartTime := crtime.NowMono()
+		workStartTime := dstworld.NowMono(dstworld.Or(w.world))
 		idleDuration := workStartTime.Sub(idleStartTime)
 		pending = append(pending[:0], f.pending...)
 		f.pending = f.pending[:0]
@@ -727,7 +736,7 @@ func (w *LogWriter) flushLoop(context.Context) {
 			// Update the idleStartTime if work could not be done, so that we don't
 			// include the duration we tried to do work as idle. We don't bother
 			// with the rest of the accounting, which means we will undercount.
-			idleStartTime = crtime.NowMono()
+			idleStartTime = dstworld.NowMono(dstworld.Or(w.world))
 			f.Lock()
 			continue
 		}
@@ -744,7 +753,7 @@ func (w *LogWriter) flushLoop(context.Context) {
 			// Update the idleStartTime if work could not be done, so that we don't
 			// include the duration we tried to do work as idle. We don't bother
 			// with the rest of the accounting, which means we will undercount.
-			idleStartTime = crtime.NowMono()
+			idleStartTime = dstworld.NowMono(dstworld.Or(w.world))
 			continue
 		}
 
@@ -764,7 +773,7 @@ func (w *LogWriter) flushLoop(context.Context) {
 			}
 		}
 		// Finished work, and started idling.
-		idleStartTime = crtime.NowMono()
+		idleStartTime = dstworld.NowMono(dstworld.Or(w.world))
 		workDuration := idleStartTime.Sub(workStartTime)
 		f.metrics.WriteThroughput.Bytes += bytesWritten
 		f.metrics.WriteThroughput.WorkDuration += workDuration
@@ -794,10 +803,10 @@ func (w *LogWriter) flushPending(
 	if n := len(data); err == nil && n > 0 {
 		bytesWritten += int64(n)
 		// Measure write latency
-		writeStart := crtime.NowMono()
+		writeStart := dstworld.NowMono(dstworld.Or(w.world))
 		_, err = w.w.Write(data)
 		if w.flusher.walFileOpHistogram != nil {
-			w.flusher.walFileOpHistogram.Observe(float64(writeStart.Elapsed()))
+			w.flusher.walFileOpHistogram.Observe(float64(dstworld.MonoElapsed(dstworld.Or(w.world), writeStart)))
 		}
 	}
 
@@ -818,18 +827,18 @@ func (w *LogWriter) flushPending(
 }
 
 func (w *LogWriter) syncWithLatency() (time.Duration, error) {
-	start := crtime.NowMono()
+	start := dstworld.NowMono(dstworld.Or(w.world))
 	err := w.s.Sync()
-	syncLatency := start.Elapsed()
+	syncLatency := dstworld.MonoElapsed(dstworld.Or(w.world), start)
 	return syncLatency, err
 }
 
 func (w *LogWriter) flushBlock(b *block) error {
 	// Measure write latency for block flush
-	writeStart := crtime.NowMono()
+	writeStart := dstworld.NowMono(dstworld.Or(w.world))
 	_, err := w.w.Write(b.buf[b.flushed:])
 	if w.flusher.walFileOpHistogram != nil {
-		w.flusher.walFileOpHistogram.Observe(float64(writeStart.Elapsed()))
+		w.flusher.walFileOpHistogram.Observe(float64(dstworld.MonoElapsed(dstworld.Or(w.world), writeStart)))
 	}
 	if err != nil {
 		return err
@@ -894,7 +903,7 @@ func (w *LogWriter) closeInternal(lastQueuedRecord PendingSyncIndex) error {
 
 	// Wait for the flush loop to close. The flush loop will not close until all
 	// pending data has been written or an error occurs.
-	<-f.closed
+	f.closed.Recv()
 
 	// Sync any flushed data to disk. NB: flushLoop will sync after flushing the
 	// last buffered data only if it was requested via syncQ, so we need to sync
@@ -918,10 +927,10 @@ func (w *LogWriter) closeInternal(lastQueuedRecord PendingSyncIndex) error {
 	}
 	if w.c != nil {
 		// Measure close latency
-		closeStart := crtime.NowMono()
+		closeStart := dstworld.NowMono(dstworld.Or(w.world))
 		cerr := w.c.Close()
 		if w.flusher.walFileOpHistogram != nil {
-			w.flusher.walFileOpHistogram.Observe(float64(closeStart.Elapsed()))
+			w.flusher.walFileOpHistogram.Observe(float64(dstworld.MonoElapsed(dstworld.Or(w.world), closeStart)))
 		}
 		w.c = nil
 		err = firstError(err, cerr)
@@ -960,7 +969,7 @@ func (w *LogWriter) WriteRecord(p []byte) (int64, error) {
 // record.
 // External synchronisation provided by commitPipeline.mu.
 func (w *LogWriter) SyncRecord(
-	p []byte, wg *sync.WaitGroup, err *error,
+	p []byte, wg *dst.WaitGroup, err *error,
 ) (logSize int64, err2 error) {
 	w.pendingSyncForSyncQueueBacking = pendingSyncForSyncQueue{
 		wg:  wg,

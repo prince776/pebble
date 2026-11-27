@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/binfmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 )
 
@@ -58,7 +58,7 @@ func TestRunLengthBitmap(t *testing.T) {
 }
 
 func TestRunLengthBitmap_Randomized(t *testing.T) {
-	prng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))
+	prng := rand.New(rand.NewPCG(uint64(dstworld.Real().Now().UnixNano()), 0))
 
 	for range 20 {
 		n := testutils.RandIntInRange(prng, 1, 100000)

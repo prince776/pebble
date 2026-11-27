@@ -14,6 +14,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -71,7 +72,7 @@ func ingestSynthesizeShared(
 	// at a time is not worth it as it slows down ingestion.
 	meta := &manifest.TableMetadata{
 		TableNum:     tableNum,
-		CreationTime: time.Now().Unix(),
+		CreationTime: opts.World.Now().Unix(),
 		Virtual:      true,
 		Size:         sm.Size,
 	}
@@ -160,7 +161,7 @@ func ingestLoad1External(
 	// at a time is not worth it as it slows down ingestion.
 	meta := &manifest.TableMetadata{
 		TableNum:     tableNum,
-		CreationTime: time.Now().Unix(),
+		CreationTime: opts.World.Now().Unix(),
 		Size:         e.Size,
 		Virtual:      true,
 	}
@@ -322,7 +323,7 @@ func ingestLoad1(
 	meta = &manifest.TableMetadata{}
 	meta.TableNum = tableNum
 	meta.Size = max(uint64(readable.Size()), 1)
-	meta.CreationTime = time.Now().Unix()
+	meta.CreationTime = opts.World.Now().Unix()
 	meta.InitPhysicalBacking()
 
 	if r.Attributes.Has(sstable.AttributeBlobValues) {
@@ -1951,7 +1952,7 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 			mut = d.mu.mem.mutable
 			mut.writerRef()
 			mem.flushForced = true
-			waitFlushStart = crtime.NowMono()
+			waitFlushStart = dstworld.NowMono(d.opts.World)
 			d.maybeScheduleFlush()
 			return
 		}
@@ -2010,8 +2011,8 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 		// If we overlapped with a memtable in prepare wait for the flush to
 		// finish.
 		if mem != nil {
-			<-mem.flushed
-			waitFlushDuration = waitFlushStart.Elapsed()
+			mem.flushed.Recv()
+			waitFlushDuration = dstworld.MonoElapsed(d.opts.World, waitFlushStart)
 		}
 
 		if d.opts.private.testingBeforeIngestApplyFunc != nil {
@@ -2031,9 +2032,9 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 	if args.ExciseSpan.Valid() {
 		seqNumCount++
 	}
-	d.commit.ingestSem <- struct{}{}
+	d.commit.ingestSem.Send(struct{}{})
 	d.commit.AllocateSeqNum(seqNumCount, prepare, apply)
-	<-d.commit.ingestSem
+	d.commit.ingestSem.Recv()
 	if args.ExciseSpan.Valid() && !asFlushable {
 		// NB: this must happen after the assignedSeqNum has become visible, so
 		// that any concurrent EFOS creation that acquires d.mu after the removal
@@ -2569,7 +2570,7 @@ func (d *DB) maybeValidateSSTablesLocked(newFiles []manifest.NewTableEntry) {
 
 	d.mu.tableValidation.pending = append(d.mu.tableValidation.pending, newFiles...)
 	if d.shouldValidateSSTablesLocked() {
-		go d.validateSSTables()
+		d.opts.World.Go(func() { d.validateSSTables() })
 	}
 }
 
@@ -2675,6 +2676,6 @@ func (d *DB) validateSSTables() {
 	d.mu.tableValidation.validating = false
 	d.mu.tableValidation.cond.Broadcast()
 	if d.shouldValidateSSTablesLocked() {
-		go d.validateSSTables()
+		d.opts.World.Go(func() { d.validateSSTables() })
 	}
 }

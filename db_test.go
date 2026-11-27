@@ -12,11 +12,9 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +27,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/buildtags"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
@@ -36,6 +35,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/cockroachdb/pebble/wal"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +45,7 @@ import (
 func try(initialSleep, maxTotalSleep time.Duration, f func() error) error {
 	totalSleep := time.Duration(0)
 	for d := initialSleep; ; d *= 2 {
-		time.Sleep(d)
+		dstworld.Real().Sleep(d)
 		totalSleep += d
 		if err := f(); err == nil || totalSleep >= maxTotalSleep {
 			return err
@@ -55,13 +55,13 @@ func try(initialSleep, maxTotalSleep time.Duration, f func() error) error {
 
 func TestTry(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	c := make(chan struct{})
-	go func() {
-		time.Sleep(1 * time.Millisecond)
-		close(c)
-	}()
+	c := dst.MakeChan[struct{}](dstworld.Real(), 0)
+	dstworld.Real().Go(func() {
+		dstworld.Real().Sleep(1 * time.Millisecond)
+		c.Close()
+	})
 
-	attemptsMu := sync.Mutex{}
+	attemptsMu := dst.Mutex{}
 	attempts := 0
 
 	err := try(100*time.Microsecond, 20*time.Second, func() error {
@@ -69,11 +69,20 @@ func TestTry(t *testing.T) {
 		attempts++
 		attemptsMu.Unlock()
 
-		select {
-		default:
-			return errors.New("timed out")
-		case <-c:
-			return nil
+		{
+			var sel1 int
+			dst.Select(dstworld.Real(),
+				dst.Default(func() { sel1 = 1 }),
+				dst.OnRecv(c, func(_ struct{}, _ bool) { sel1 = 2 }),
+			)
+			switch sel1 {
+			case 1:
+				return errors.New("timed out")
+			case 2:
+				return nil
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 	})
 	require.NoError(t, err)
@@ -1187,9 +1196,9 @@ func TestDBConcurrentCommitCompactFlush(t *testing.T) {
 	// Concurrently commit, compact, and flush in order to stress the locking around
 	// those operations.
 	const n = 1000
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	for i := range n {
-		wg.Go(func() {
+		wg.Go(dstworld.Real(), func() {
 			_ = d.Set([]byte(fmt.Sprint(i)), nil, nil)
 			var err error
 			switch i % 3 {
@@ -1542,7 +1551,7 @@ func TestTracing(t *testing.T) {
 	}()
 	cache := NewCache(0)
 	defer cache.Unref()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := dst.WithCancel(dstworld.Real(), context.Background())
 	defer cancel()
 	datadriven.RunTest(t, "testdata/tracing", func(t *testing.T, td *datadriven.TestData) string {
 		buf.Reset()
@@ -1636,8 +1645,8 @@ func TestMemtableIngestInversion(t *testing.T) {
 	// intra-L0 compaction and 2 means block the next flush (as flushes have
 	// a -1 start level).
 	var nextBlockedCompaction, blockedJobID int
-	var blockedCompactionsMu sync.Mutex // protects the above two variables.
-	nextSem := make(chan chan struct{}, 1)
+	var blockedCompactionsMu dst.Mutex // protects the above two variables.
+	nextSem := dst.MakeChan[dst.Chan[struct{}]](dstworld.Real(), 1)
 	var el EventListener
 	el.EnsureDefaults(testutils.Logger{T: t})
 	el.FlushBegin = func(info FlushInfo) {
@@ -1671,9 +1680,9 @@ func TestMemtableIngestInversion(t *testing.T) {
 		}
 		blockedJobID = 0
 		blockedCompactionsMu.Unlock()
-		sem := make(chan struct{})
-		nextSem <- sem
-		<-sem
+		sem := dst.MakeChan[struct{}](dstworld.Real(), 0)
+		nextSem.Send(sem)
+		sem.Recv()
 	}
 	tel := TeeEventListener(MakeLoggingEventListener(testutils.Logger{T: t}), el)
 	opts.EventListener = &tel
@@ -1701,28 +1710,40 @@ func TestMemtableIngestInversion(t *testing.T) {
 	require.NoError(t, d.Flush())
 	require.NoError(t, d.Compact(context.Background(), []byte("a"), []byte("z"), true))
 
-	var baseCompactionSem, flushSem, intraL0Sem chan struct{}
+	var baseCompactionSem, flushSem, intraL0Sem dst.Chan[struct{}]
 	// Block an L0 -> LBase compaction. This is necessary to induce intra-L0
 	// compactions later on.
 	blockedCompactionsMu.Lock()
 	nextBlockedCompaction = 3
 	blockedCompactionsMu.Unlock()
-	timeoutSem := time.After(channelTimeout)
+	timeoutSem := dstworld.Real().After(channelTimeout)
 	t.Log("blocking an L0 -> LBase compaction")
 	// Write an sstable to L0 until we're blocked on an L0 -> LBase compaction.
 	breakLoop := false
 	for !breakLoop {
-		select {
-		case sem := <-nextSem:
-			baseCompactionSem = sem
-			breakLoop = true
-		case <-timeoutSem:
-			t.Fatal("did not get blocked on an LBase compaction")
-		default:
-			require.NoError(t, d.Set([]byte("b"), []byte("foo"), nil))
-			require.NoError(t, d.Set([]byte("g"), []byte("bar"), nil))
-			require.NoError(t, d.Flush())
-			time.Sleep(100 * time.Millisecond)
+		{
+			var sel2 int
+			var sel2v1 dst.Chan[struct{}]
+			dst.Select(dstworld.Real(),
+				dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel2 = 1; sel2v1 = v }),
+				dst.OnRecv(timeoutSem, func(_ time.Time, _ bool) { sel2 = 2 }),
+				dst.Default(func() { sel2 = 3 }),
+			)
+			switch sel2 {
+			case 1:
+				sem := sel2v1
+				baseCompactionSem = sem
+				breakLoop = true
+			case 2:
+				t.Fatal("did not get blocked on an LBase compaction")
+			case 3:
+				require.NoError(t, d.Set([]byte("b"), []byte("foo"), nil))
+				require.NoError(t, d.Set([]byte("g"), []byte("bar"), nil))
+				require.NoError(t, d.Flush())
+				dstworld.Real().Sleep(100 * time.Millisecond)
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 	}
 	printLSM()
@@ -1814,11 +1835,22 @@ func TestMemtableIngestInversion(t *testing.T) {
 	require.NoError(t, d.Set([]byte("b"), []byte("foo2"), nil))
 	require.NoError(t, d.Set([]byte("g"), []byte("bar2"), nil))
 	_, _ = d.AsyncFlush()
-	select {
-	case sem := <-nextSem:
-		flushSem = sem
-	case <-time.After(channelTimeout):
-		t.Fatal("did not get blocked on a flush")
+	{
+		var sel3 int
+		var sel3v1 dst.Chan[struct{}]
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel3 = 1; sel3v1 = v }),
+			dst.OnRecv(dstworld.Real().After(channelTimeout), func(_ time.Time, _ bool) { sel3 = 2 }),
+		)
+		switch sel3 {
+		case 1:
+			sem := sel3v1
+			flushSem = sem
+		case 2:
+			t.Fatal("did not get blocked on a flush")
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 	// Add one memtable to flush queue, and finish it off.
 	//
@@ -1939,14 +1971,25 @@ func TestMemtableIngestInversion(t *testing.T) {
 	//    bb-----cc*
 	//           cc*
 	t.Log("unblocking flush")
-	flushSem <- struct{}{}
+	flushSem.Send(struct{}{})
 	printLSM()
 
-	select {
-	case sem := <-nextSem:
-		intraL0Sem = sem
-	case <-time.After(channelTimeout):
-		t.Fatal("did not get blocked on an intra L0 compaction")
+	{
+		var sel4 int
+		var sel4v1 dst.Chan[struct{}]
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel4 = 1; sel4v1 = v }),
+			dst.OnRecv(dstworld.Real().After(channelTimeout), func(_ time.Time, _ bool) { sel4 = 2 }),
+		)
+		switch sel4 {
+		case 1:
+			sem := sel4v1
+			intraL0Sem = sem
+		case 2:
+			t.Fatal("did not get blocked on an intra L0 compaction")
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 
 	// Ensure all memtables are flushed. This will mean d=ThisShouldNotBeDeleted
@@ -1955,11 +1998,11 @@ func TestMemtableIngestInversion(t *testing.T) {
 	// compaction will elevate the cc-e rangedel above it and delete it
 	// (if #101896 is not fixed).
 	ch, _ := d.AsyncFlush()
-	<-ch
+	ch.Recv()
 
 	// Unblock earlier intra-L0 compaction.
 	t.Log("unblocking intraL0")
-	intraL0Sem <- struct{}{}
+	intraL0Sem.Send(struct{}{})
 	printLSM()
 
 	// Try reading d a couple times.
@@ -1970,15 +2013,15 @@ func TestMemtableIngestInversion(t *testing.T) {
 		if closer != nil {
 			closer.Close()
 		}
-		time.Sleep(100 * time.Millisecond)
+		dstworld.Real().Sleep(100 * time.Millisecond)
 	}
 
 	// Unblock everything.
-	baseCompactionSem <- struct{}{}
+	baseCompactionSem.Send(struct{}{})
 }
 
 func BenchmarkDelete(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	const keyCount = 10000
 	var keys [keyCount][]byte
 	for i := 0; i < keyCount; i++ {
@@ -2202,7 +2245,7 @@ type sstAndLogFileBlockingFS struct {
 	vfs.FS
 	blockWAL  bool
 	blockSST  bool
-	unblocker sync.WaitGroup
+	unblocker dst.WaitGroup
 }
 
 var _ vfs.FS = &sstAndLogFileBlockingFS{}
@@ -2250,7 +2293,7 @@ func TestWALFailoverAvoidsWriteStall(t *testing.T) {
 	defer d.Close()
 	value := make([]byte, 1<<20)
 	for i := range value {
-		value[i] = byte(rand.Uint32())
+		value[i] = byte(dstworld.Real().Rand().Uint32())
 	}
 	// After ~8 writes, the default write stall threshold is exceeded, but the
 	// writes will not block indefinitely since failover has or will happen, and
@@ -2279,10 +2322,10 @@ func TestElevateThresholdAfterWriteStallUnblocksStall(t *testing.T) {
 	mem := vfs.NewMem()
 	// All sst writes are blocked.
 	blockingFS := newBlockingFS(mem, false /*blockWAL*/, true /*blockSST*/)
-	writeStallBeginCh := make(chan struct{}, 1)
+	writeStallBeginCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
 	el := EventListener{
 		WriteStallBegin: func(_ WriteStallBeginInfo) {
-			writeStallBeginCh <- struct{}{}
+			writeStallBeginCh.Send(struct{}{})
 		},
 	}
 	o := &Options{
@@ -2301,31 +2344,42 @@ func TestElevateThresholdAfterWriteStallUnblocksStall(t *testing.T) {
 	require.NoError(t, err)
 	value := make([]byte, 1<<20)
 	for i := range value {
-		value[i] = byte(rand.Uint32())
+		value[i] = byte(dstworld.Real().Rand().Uint32())
 	}
-	go func() {
+	dstworld.Real().Go(func() {
 		// Wait for write stall to begin.
-		<-writeStallBeginCh
+		writeStallBeginCh.Recv()
 		t.Logf("write stall has begun")
 		testWALManager.elevateWriteStallThreshold.Store(true)
-	}()
-	done := make(chan struct{})
-	go func() {
+	})
+
+	done := dst.MakeChan[struct{}](dstworld.Real(), 0)
+	dstworld.Real().Go(func() {
 		// After ~8 writes, the default write stall threshold is exceeded.
 		// It is observed by the above goroutine, which removes the stall.
 		for i := 0; i < 200; i++ {
 			require.NoError(t, d.Set([]byte(fmt.Sprintf("%d", i)), value, nil))
 		}
-		done <- struct{}{}
-	}()
+		done.Send(struct{}{})
+	})
+
 	timeout := 15 * time.Second
 	if buildtags.SlowBuild {
 		timeout = time.Minute
 	}
-	select {
-	case <-time.After(timeout):
-		t.Fatalf("write stall did not terminate")
-	case <-done:
+	{
+		var sel5 int
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(dstworld.Real().After(timeout), func(_ time.Time, _ bool) { sel5 = 1 }),
+			dst.OnRecv(done, func(_ struct{}, _ bool) { sel5 = 2 }),
+		)
+		switch sel5 {
+		case 1:
+			t.Fatalf("write stall did not terminate")
+		case 2:
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 	require.True(t, testWALManager.elevateWriteStallThreshold.Load())
 	// Unblock the writes to allow the DB to close.
@@ -2383,7 +2437,7 @@ func TestDeterminism(t *testing.T) {
 						FormatMajorVersion:          FormatNewest,
 						DisableAutomaticCompactions: true,
 					}
-					opts.Experimental.IngestSplit = func() bool { return rand.IntN(2) == 1 }
+					opts.Experimental.IngestSplit = func() bool { return dstworld.Real().Rand().IntN(2) == 1 }
 					if d != nil {
 						require.NoError(t, d.Close())
 					}
@@ -2472,8 +2526,8 @@ func TestDeterminism(t *testing.T) {
 							}
 						} else if cmdArg.Key == "step-latency" {
 							beforeStep = func() {
-								if rand.Float64() < p {
-									time.Sleep(time.Duration(min(rand.ExpFloat64(), 20.0) * float64(mean)))
+								if dstworld.Real().Rand().Float64() < p {
+									dstworld.Real().Sleep(time.Duration(min(rand.ExpFloat64(), 20.0) * float64(mean)))
 								}
 							}
 						}
@@ -2528,7 +2582,7 @@ func (s sequential) visit(fn func(int)) {
 type reorder []orderingNode
 
 func (r reorder) visit(fn func(int)) {
-	for _, i := range rand.Perm(len(r)) {
+	for _, i := range dstworld.Real().Rand().Perm(len(r)) {
 		r[i].visit(fn)
 	}
 }
@@ -2536,9 +2590,9 @@ func (r reorder) visit(fn func(int)) {
 type parallel []orderingNode
 
 func (p parallel) visit(fn func(int)) {
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	for i := range p {
-		wg.Go(func() {
+		wg.Go(dstworld.Real(), func() {
 			p[i].visit(fn)
 		})
 	}
@@ -2672,20 +2726,20 @@ func TestLoadBlockSema(t *testing.T) {
 		t.Run(fmt.Sprintf("%d", n), func(t *testing.T) {
 			sema.UpdateCapacity(n)
 			fs.maxReadCount.Store(0)
-			var wg sync.WaitGroup
+			var wg dst.WaitGroup
 			// Spin up workers that perform random reads.
 			const numWorkers = 20
 			for range numWorkers {
-				wg.Go(func() {
+				wg.Go(dstworld.Real(), func() {
 					const numQueries = 100
 					for range numQueries {
-						val, closer, err := db.Get(key(rand.IntN(numRegions), rand.IntN(numKeys)))
+						val, closer, err := db.Get(key(dstworld.Real().Rand().IntN(numRegions), dstworld.Real().Rand().IntN(numKeys)))
 						require.NoError(t, err)
 						require.Equal(t, []byte("value"), val)
 						if closer != nil {
 							closer.Close()
 						}
-						runtime.Gosched()
+						dstworld.Real().Yield()
 					}
 				})
 			}

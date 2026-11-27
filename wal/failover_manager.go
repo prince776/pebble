@@ -6,29 +6,28 @@ package wal
 
 import (
 	"cmp"
-	crand "crypto/rand"
 	"fmt"
 	"io"
-	mathrand "math/rand/v2"
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/errors/oserror"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // dirProber probes the primary dir, until it is confirmed to be healthy. If
 // it doesn't have enough samples, it is deemed to be unhealthy. It is only
 // used for failback to the primary.
 type dirProber struct {
-	fs vfs.FS
+	world *dst.World
+	fs    vfs.FS
 	// The full path of the file to use for the probe. The probe is destructive
 	// in that it deletes and (re)creates the file.
 	filename string
@@ -39,16 +38,16 @@ type dirProber struct {
 	buf [100 << 10]byte
 	// enabled is signaled to enable and disable probing. The initial state of
 	// the prober is disabled.
-	enabled chan bool
+	enabled dst.Chan[bool]
 	mu      struct {
-		sync.Mutex
+		dst.Mutex
 		// Circular buffer of history samples.
 		history [probeHistoryLength]time.Duration
 		// The history is in [firstProbeIndex, nextProbeIndex).
 		firstProbeIndex int
 		nextProbeIndex  int
 	}
-	iterationForTesting chan<- struct{}
+	iterationForTesting dst.Chan[struct{}]
 }
 
 const probeHistoryLength = 128
@@ -73,14 +72,14 @@ func ResetGenerateStableIdentifierForTesting() {
 }
 
 // generateStableIdentifier generates a random hex string from 16 bytes.
-func generateStableIdentifier() (string, error) {
+func generateStableIdentifier(w *dst.World) (string, error) {
 	// For testing, use the override function if set.
 	if generateStableIdentifierForTesting != nil {
 		return generateStableIdentifierForTesting(), nil
 	}
 
 	var id [16]byte
-	crand.Read(id[:])
+	w.Rand().CryptoRead(id[:])
 	return fmt.Sprintf("%x", id), nil
 }
 
@@ -137,19 +136,20 @@ func (p *dirProber) init(
 	interval time.Duration,
 	stopper *stopper,
 	ts timeSource,
-	notifyIterationForTesting chan<- struct{},
+	notifyIterationForTesting dst.Chan[struct{}],
 ) {
 	*p = dirProber{
+		world:               stopper.world,
 		fs:                  fs,
 		filename:            filename,
 		interval:            interval,
 		timeSource:          ts,
-		enabled:             make(chan bool),
+		enabled:             dst.MakeChan[bool](dstworld.Or(stopper.world), 0),
 		iterationForTesting: notifyIterationForTesting,
 	}
 	// Random bytes for writing, to defeat any FS compression optimization.
 	for i := range p.buf {
-		p.buf[i] = byte(mathrand.Uint32())
+		p.buf[i] = byte(dstworld.Or(p.world).Rand().Uint32())
 	}
 	// dirProber has an explicit stop() method instead of listening on
 	// stopper.shouldQuiesce. This structure helps negotiate the shutdown
@@ -174,72 +174,84 @@ func (p *dirProber) probeLoop() {
 	shouldContinue := true
 	var enabled bool
 	for shouldContinue {
-		select {
-		case <-tickerCh:
-			if !enabled {
-				// Could have a tick waiting before we disabled it. Ignore.
-				continue
-			}
-			probeDur := func() time.Duration {
-				// Delete, create, write, sync.
-				start := p.timeSource.now()
-				_ = p.fs.Remove(p.filename)
-				f, err := p.fs.Create(p.filename, "pebble-wal")
-				if err != nil {
-					return failedProbeDuration
+		{
+			var sel1 int
+			var sel1v2 bool
+			var sel1ok2 bool
+			dst.Select(dstworld.Or(p.world),
+				dst.OnRecv(tickerCh, func(_ time.Time, _ bool) { sel1 = 1 }),
+				dst.OnRecv(p.enabled, func(v bool, ok bool) { sel1 = 2; sel1v2, sel1ok2 = v, ok }),
+			)
+			switch sel1 {
+			case 1:
+				if !enabled {
+					// Could have a tick waiting before we disabled it. Ignore.
+					continue
 				}
-				defer f.Close()
-				n, err := f.Write(p.buf[:])
-				if err != nil {
-					return failedProbeDuration
-				}
-				if n != len(p.buf) {
-					panic(errors.AssertionFailedf("invariant violation"))
-				}
-				err = f.Sync()
-				if err != nil {
-					return failedProbeDuration
-				}
-				return p.timeSource.now().Sub(start)
-			}()
-			p.mu.Lock()
-			nextIndex := p.mu.nextProbeIndex % probeHistoryLength
-			p.mu.history[nextIndex] = probeDur
-			p.mu.nextProbeIndex++
-			numSamples := p.mu.nextProbeIndex - p.mu.firstProbeIndex
-			if numSamples > probeHistoryLength {
-				// Length has exceeded capacity, i.e., overwritten the first probe.
-				p.mu.firstProbeIndex++
-			}
-			p.mu.Unlock()
-
-		case enabled, shouldContinue = <-p.enabled:
-			if !enabled || !shouldContinue {
-				ticker.stop()
+				probeDur := func() time.Duration {
+					// Delete, create, write, sync.
+					start := p.timeSource.now()
+					_ = p.fs.Remove(p.filename)
+					f, err := p.fs.Create(p.filename, "pebble-wal")
+					if err != nil {
+						return failedProbeDuration
+					}
+					defer f.Close()
+					n, err := f.Write(p.buf[:])
+					if err != nil {
+						return failedProbeDuration
+					}
+					if n != len(p.buf) {
+						panic(errors.AssertionFailedf("invariant violation"))
+					}
+					err = f.Sync()
+					if err != nil {
+						return failedProbeDuration
+					}
+					return p.timeSource.now().Sub(start)
+				}()
 				p.mu.Lock()
-				p.mu.firstProbeIndex = 0
-				p.mu.nextProbeIndex = 0
+				nextIndex := p.mu.nextProbeIndex % probeHistoryLength
+				p.mu.history[nextIndex] = probeDur
+				p.mu.nextProbeIndex++
+				numSamples := p.mu.nextProbeIndex - p.mu.firstProbeIndex
+				if numSamples > probeHistoryLength {
+					// Length has exceeded capacity, i.e., overwritten the first probe.
+					p.mu.firstProbeIndex++
+				}
 				p.mu.Unlock()
-			} else {
-				ticker.reset(p.interval)
+
+			case 2:
+				enabled, shouldContinue = sel1v2, sel1ok2
+				if !enabled || !shouldContinue {
+					ticker.stop()
+					p.mu.Lock()
+					p.mu.firstProbeIndex = 0
+					p.mu.nextProbeIndex = 0
+					p.mu.Unlock()
+				} else {
+					ticker.reset(p.interval)
+				}
+			default:
+				panic("dstmigrate: no select case ran")
 			}
 		}
-		if p.iterationForTesting != nil {
-			p.iterationForTesting <- struct{}{}
+		if p.iterationForTesting != (dst.Chan[struct{}]{}) {
+			p.iterationForTesting.Send(struct{}{})
 		}
 	}
 }
 
 func (p *dirProber) enableProbing() {
-	p.enabled <- true
+	p.enabled.Send(true)
 }
 
 func (p *dirProber) disableProbing() {
-	p.enabled <- false
+	p.enabled.Send(false)
 }
 
 func (p *dirProber) stop() {
-	close(p.enabled)
+	p.enabled.Close()
 }
 
 func (p *dirProber) getMeanMax(interval time.Duration) (time.Duration, time.Duration) {
@@ -303,7 +315,7 @@ type failoverMonitor struct {
 	opts   failoverMonitorOptions
 	prober dirProber
 	mu     struct {
-		sync.Mutex
+		dst.Mutex
 		// dirIndex and lastFailbackTime are only modified by monitorLoop. They
 		// are protected by the mutex for concurrent reads.
 
@@ -402,105 +414,114 @@ type lastWriterInfo struct {
 	errorCounts            [numDirIndices]int
 }
 
-func (m *failoverMonitor) monitorLoop(shouldQuiesce <-chan struct{}) {
+func (m *failoverMonitor) monitorLoop(shouldQuiesce dst.Chan[struct{}]) {
 	ticker := m.opts.timeSource.newTicker(m.opts.UnhealthySamplingInterval)
-	if m.opts.monitorIterationForTesting != nil {
-		m.opts.monitorIterationForTesting <- struct{}{}
+	if m.opts.monitorIterationForTesting != (dst.Chan[struct{}]{}) {
+		m.opts.monitorIterationForTesting.Send(struct{}{})
 	}
 	tickerCh := ticker.ch()
 	dirIndex := primaryDirIndex
 	var lastWriter lastWriterInfo
 	for {
-		select {
-		case <-shouldQuiesce:
-			ticker.stop()
-			m.prober.stop()
-			return
-		case <-tickerCh:
-			writerOngoingLatency, writerErr := func() (time.Duration, error) {
-				m.mu.Lock()
-				defer m.mu.Unlock()
-				if m.mu.writer != lastWriter.writer {
-					lastWriter = lastWriterInfo{writer: m.mu.writer}
-				}
-				if lastWriter.writer == nil {
-					return 0, nil
-				}
-				return lastWriter.writer.ongoingLatencyOrErrorForCurDir()
-			}()
-			switchDir := false
-			// Arbitrary value.
-			const highSecondaryErrorCountThreshold = 2
-			// We don't consider a switch if currently using the primary dir and the
-			// secondary dir has high enough errors. It is more likely that someone
-			// has misconfigured a secondary e.g. wrong permissions or not enough
-			// disk space. We only remember the error history in the context of the
-			// lastWriter since an operator can fix the underlying misconfiguration.
-			unhealthyThreshold, failoverEnabled := m.opts.UnhealthyOperationLatencyThreshold()
+		{
+			var sel2 int
+			dst.Select(dstworld.Or(m.opts.stopper.world),
+				dst.OnRecv(shouldQuiesce, func(_ struct{}, _ bool) { sel2 = 1 }),
+				dst.OnRecv(tickerCh, func(_ time.Time, _ bool) { sel2 = 2 }),
+			)
+			switch sel2 {
+			case 1:
+				ticker.stop()
+				m.prober.stop()
+				return
+			case 2:
+				writerOngoingLatency, writerErr := func() (time.Duration, error) {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					if m.mu.writer != lastWriter.writer {
+						lastWriter = lastWriterInfo{writer: m.mu.writer}
+					}
+					if lastWriter.writer == nil {
+						return 0, nil
+					}
+					return lastWriter.writer.ongoingLatencyOrErrorForCurDir()
+				}()
+				switchDir := false
+				// Arbitrary value.
+				const highSecondaryErrorCountThreshold = 2
+				// We don't consider a switch if currently using the primary dir and the
+				// secondary dir has high enough errors. It is more likely that someone
+				// has misconfigured a secondary e.g. wrong permissions or not enough
+				// disk space. We only remember the error history in the context of the
+				// lastWriter since an operator can fix the underlying misconfiguration.
+				unhealthyThreshold, failoverEnabled := m.opts.UnhealthyOperationLatencyThreshold()
 
-			if !(lastWriter.errorCounts[secondaryDirIndex] >= highSecondaryErrorCountThreshold &&
-				dirIndex == primaryDirIndex) && failoverEnabled {
-				// Switching heuristics. Subject to change based on real world experience.
-				if writerErr != nil {
-					// An error causes an immediate switch, since a LogWriter with an
-					// error is useless.
-					lastWriter.errorCounts[dirIndex]++
-					switchDir = true
-				} else if writerOngoingLatency > unhealthyThreshold {
-					// Arbitrary value.
-					const switchImmediatelyCountThreshold = 2
-					// High latency. Switch immediately if the number of switches that
-					// have been done is below the threshold, since that gives us an
-					// observation of both dirs. Once above that threshold, decay the
-					// switch rate by increasing the observed latency needed for a
-					// switch.
-					if lastWriter.numSwitches < switchImmediatelyCountThreshold ||
-						writerOngoingLatency > 2*lastWriter.ongoingLatencyAtSwitch {
+				if !(lastWriter.errorCounts[secondaryDirIndex] >= highSecondaryErrorCountThreshold &&
+					dirIndex == primaryDirIndex) && failoverEnabled {
+					// Switching heuristics. Subject to change based on real world experience.
+					if writerErr != nil {
+						// An error causes an immediate switch, since a LogWriter with an
+						// error is useless.
+						lastWriter.errorCounts[dirIndex]++
 						switchDir = true
-						lastWriter.ongoingLatencyAtSwitch = writerOngoingLatency
+					} else if writerOngoingLatency > unhealthyThreshold {
+						// Arbitrary value.
+						const switchImmediatelyCountThreshold = 2
+						// High latency. Switch immediately if the number of switches that
+						// have been done is below the threshold, since that gives us an
+						// observation of both dirs. Once above that threshold, decay the
+						// switch rate by increasing the observed latency needed for a
+						// switch.
+						if lastWriter.numSwitches < switchImmediatelyCountThreshold ||
+							writerOngoingLatency > 2*lastWriter.ongoingLatencyAtSwitch {
+							switchDir = true
+							lastWriter.ongoingLatencyAtSwitch = writerOngoingLatency
+						}
+						// Else high latency, but not high enough yet to motivate switch.
+					} else if dirIndex == secondaryDirIndex {
+						// The writer looks healthy. We can still switch if the writer is using the
+						// secondary dir and the primary is healthy again.
+						primaryMean, primaryMax := m.prober.getMeanMax(m.opts.HealthyInterval)
+						if primaryMean < m.opts.HealthyProbeLatencyThreshold &&
+							primaryMax < m.opts.HealthyProbeLatencyThreshold {
+							switchDir = true
+						}
 					}
-					// Else high latency, but not high enough yet to motivate switch.
-				} else if dirIndex == secondaryDirIndex {
-					// The writer looks healthy. We can still switch if the writer is using the
-					// secondary dir and the primary is healthy again.
-					primaryMean, primaryMax := m.prober.getMeanMax(m.opts.HealthyInterval)
-					if primaryMean < m.opts.HealthyProbeLatencyThreshold &&
-						primaryMax < m.opts.HealthyProbeLatencyThreshold {
-						switchDir = true
+				}
+				if switchDir {
+					lastWriter.numSwitches++
+					if dirIndex == secondaryDirIndex {
+						// Switching back to primary, so don't need to probe to see if
+						// primary is healthy.
+						m.prober.disableProbing()
+						dirIndex = primaryDirIndex
+					} else {
+						m.prober.enableProbing()
+						dirIndex = secondaryDirIndex
 					}
+					dir := m.opts.dirs[dirIndex]
+					m.mu.Lock()
+					now := m.opts.timeSource.now()
+					m.accumulateDurationLocked(now)
+					m.mu.dirIndex = dirIndex
+					m.mu.dirSwitchCount++
+					if dirIndex == primaryDirIndex {
+						m.mu.lastFailBackTime = now
+					}
+					if m.mu.writer != nil {
+						_ = m.mu.writer.switchToNewDir(dir)
+					}
+					m.mu.Unlock()
 				}
-			}
-			if switchDir {
-				lastWriter.numSwitches++
-				if dirIndex == secondaryDirIndex {
-					// Switching back to primary, so don't need to probe to see if
-					// primary is healthy.
-					m.prober.disableProbing()
-					dirIndex = primaryDirIndex
-				} else {
-					m.prober.enableProbing()
-					dirIndex = secondaryDirIndex
-				}
-				dir := m.opts.dirs[dirIndex]
-				m.mu.Lock()
-				now := m.opts.timeSource.now()
-				m.accumulateDurationLocked(now)
-				m.mu.dirIndex = dirIndex
-				m.mu.dirSwitchCount++
-				if dirIndex == primaryDirIndex {
-					m.mu.lastFailBackTime = now
-				}
-				if m.mu.writer != nil {
-					_ = m.mu.writer.switchToNewDir(dir)
-				}
-				m.mu.Unlock()
+			default:
+				panic("dstmigrate: no select case ran")
 			}
 		}
 		if m.opts.monitorStateForTesting != nil {
 			m.opts.monitorStateForTesting(lastWriter.numSwitches, lastWriter.ongoingLatencyAtSwitch)
 		}
-		if m.opts.monitorIterationForTesting != nil {
-			m.opts.monitorIterationForTesting <- struct{}{}
+		if m.opts.monitorIterationForTesting != (dst.Chan[struct{}]{}) {
+			m.opts.monitorIterationForTesting.Send(struct{}{})
 		}
 	}
 }
@@ -536,7 +557,7 @@ type failoverManager struct {
 	stopper    *stopper
 	monitor    *failoverMonitor
 	mu         struct {
-		sync.Mutex
+		dst.Mutex
 		closedWALs []logicalLogWithSizesEtc
 		ww         *failoverWriter
 	}
@@ -544,7 +565,7 @@ type failoverManager struct {
 	// Due to async creation of files in failoverWriter, multiple goroutines can
 	// concurrently try to get a file from the recycler. This mutex protects the
 	// logRecycler.{Peek,Pop} pair.
-	recyclerPeekPopMu sync.Mutex
+	recyclerPeekPopMu dst.Mutex
 }
 
 var _ Manager = &failoverManager{}
@@ -556,7 +577,7 @@ var _ Manager = &failoverManager{}
 // init implements Manager.
 func (wm *failoverManager) init(o Options, initial Logs) error {
 	if o.timeSource == nil {
-		o.timeSource = defaultTime{}
+		o.timeSource = defaultTime{world: dstworld.Or(o.World)}
 	}
 	o.FailoverOptions.EnsureDefaults()
 
@@ -570,7 +591,7 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 	}
 	if _, err := io.WriteString(f, fmt.Sprintf("primary: %s\nprocess start: %s\n",
 		o.Primary.Dirname,
-		time.Now(),
+		dstworld.Or(wm.opts.World).Now(),
 	)); err != nil {
 		return errors.Newf("failed to write metadata to WAL secondary dir: %v", err)
 	}
@@ -578,18 +599,18 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 		return err
 	}
 
-	stopper := newStopper()
+	stopper := newStopper(dstworld.Or(o.World))
 	var dirs [numDirIndices]dirAndFileHandle
 	for i, dir := range []Dir{o.Primary, o.Secondary} {
 		dirs[i].Dir = dir
 
 		// measure directory open operation
-		openStart := crtime.NowMono()
+		openStart := dstworld.NowMono(dstworld.Or(wm.opts.World))
 		f, err := dir.FS.OpenDir(dir.Dirname)
 		if err != nil {
 			return err
 		}
-		openLatency := openStart.Elapsed()
+		openLatency := dstworld.MonoElapsed(dstworld.Or(wm.opts.World), openStart)
 		if dirIndex(i) == primaryDirIndex && o.PrimaryFileOpHistogram != nil {
 			o.PrimaryFileOpHistogram.Observe(float64(openLatency))
 		} else if dirIndex(i) == secondaryDirIndex && o.SecondaryFileOpHistogram != nil {
@@ -626,6 +647,12 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 // failover validation. It ensures the correct secondary directory is mounted
 // by validating or generating a stable identifier.
 func ValidateOrInitWALDir(walDir Dir) (Dir, error) {
+	return ValidateOrInitWALDirInWorld(nil, walDir)
+}
+
+// ValidateOrInitWALDirInWorld is ValidateOrInitWALDir drawing a new
+// identifier from w's randomness (nil: the real World).
+func ValidateOrInitWALDirInWorld(w *dst.World, walDir Dir) (Dir, error) {
 	identifierFile := walDir.FS.PathJoin(walDir.Dirname, StableIdentifierFilename)
 	existingIdentifier, err := readSecondaryIdentifier(walDir.FS, identifierFile)
 	if err != nil {
@@ -653,7 +680,7 @@ func ValidateOrInitWALDir(walDir Dir) (Dir, error) {
 	// is updated, the next open will find the identifier in the directory but
 	// not in OPTIONS. In that case, we'll adopt the existing identifier (see
 	// the existingIdentifier != "" branch above), which is safe.
-	identifier, err := generateStableIdentifier()
+	identifier, err := generateStableIdentifier(dstworld.Or(w))
 	if err != nil {
 		return Dir{}, errors.Newf("failed to generate ID: %v", err)
 	}
@@ -750,6 +777,7 @@ func (wm *failoverManager) Create(wn NumWAL, jobID int) (Writer, error) {
 		}
 	}()
 	fwOpts := failoverWriterOpts{
+		world:                       wm.opts.World,
 		wn:                          wn,
 		logger:                      wm.opts.Logger,
 		timeSource:                  wm.opts.timeSource,
@@ -927,9 +955,9 @@ func (wm *failoverManager) logCreator(
 			createInfo.RecycledFileNum = recycleLog.FileNum
 			recycleLogName := dir.FS.PathJoin(dir.Dirname, makeLogFilename(NumWAL(recycleLog.FileNum), 0))
 			r.writeStart()
-			reuseStart := crtime.NowMono()
+			reuseStart := dstworld.NowMono(dstworld.Or(wm.opts.World))
 			logFile, err = dir.FS.ReuseForWrite(recycleLogName, logFilename, "pebble-wal")
-			reuseLatency := reuseStart.Elapsed()
+			reuseLatency := dstworld.MonoElapsed(dstworld.Or(wm.opts.World), reuseStart)
 			if isPrimary && wm.opts.PrimaryFileOpHistogram != nil {
 				wm.opts.PrimaryFileOpHistogram.Observe(float64(reuseLatency))
 			} else if !isPrimary && wm.opts.SecondaryFileOpHistogram != nil {
@@ -956,9 +984,9 @@ func (wm *failoverManager) logCreator(
 			// to skip the stat and use recycleLog.FileSize.
 			var finfo os.FileInfo
 			// Instrument file stat operation
-			statStart := crtime.NowMono()
+			statStart := dstworld.NowMono(dstworld.Or(wm.opts.World))
 			finfo, err = logFile.Stat()
-			statLatency := statStart.Elapsed()
+			statLatency := dstworld.MonoElapsed(dstworld.Or(wm.opts.World), statStart)
 			if isPrimary && wm.opts.PrimaryFileOpHistogram != nil {
 				wm.opts.PrimaryFileOpHistogram.Observe(float64(statLatency))
 			} else if !isPrimary && wm.opts.SecondaryFileOpHistogram != nil {
@@ -976,9 +1004,9 @@ func (wm *failoverManager) logCreator(
 	//
 	// Create file.
 	r.writeStart()
-	createStart := crtime.NowMono()
+	createStart := dstworld.NowMono(dstworld.Or(wm.opts.World))
 	logFile, err = dir.FS.Create(logFilename, "pebble-wal")
-	createLatency := createStart.Elapsed()
+	createLatency := dstworld.MonoElapsed(dstworld.Or(wm.opts.World), createStart)
 	if isPrimary && wm.opts.PrimaryFileOpHistogram != nil {
 		wm.opts.PrimaryFileOpHistogram.Observe(float64(createLatency))
 	} else if !isPrimary && wm.opts.SecondaryFileOpHistogram != nil {
@@ -994,28 +1022,32 @@ func (wm *failoverManager) Opts() Options {
 }
 
 type stopper struct {
-	quiescer chan struct{} // Closed when quiescing
-	wg       sync.WaitGroup
+	world    *dst.World
+	quiescer dst.Chan[struct{}] // Closed when quiescing
+	wg       dst.WaitGroup
 }
 
-func newStopper() *stopper {
+func newStopper(w *dst.World) *stopper {
 	return &stopper{
-		quiescer: make(chan struct{}),
+		world:    w,
+		quiescer: dst.MakeChan[struct{}](w, 0),
 	}
 }
 
 func (s *stopper) runAsync(f func()) {
-	s.wg.Go(f)
+	s.wg.Go(dstworld.
+
+		// shouldQuiesce returns a channel which will be closed when stop() has been
+		// invoked and outstanding goroutines should begin to quiesce.
+		Or(s.world), f)
 }
 
-// shouldQuiesce returns a channel which will be closed when stop() has been
-// invoked and outstanding goroutines should begin to quiesce.
-func (s *stopper) shouldQuiesce() <-chan struct{} {
+func (s *stopper) shouldQuiesce() dst.Chan[struct{}] {
 	return s.quiescer
 }
 
 func (s *stopper) stop() {
-	close(s.quiescer)
+	s.quiescer.Close()
 	s.wg.Wait()
 }
 
@@ -1034,35 +1066,35 @@ type timeSource interface {
 type tickerI interface {
 	reset(duration time.Duration)
 	stop()
-	ch() <-chan time.Time
+	ch() dst.Chan[time.Time]
 }
 
 // defaultTime is a timeSource using the time package.
-type defaultTime struct{}
+type defaultTime struct{ world *dst.World }
 
 var _ timeSource = defaultTime{}
 
-func (defaultTime) now() time.Time {
-	return time.Now()
+func (t defaultTime) now() time.Time {
+	return dstworld.Or(t.world).Now()
 }
 
-func (defaultTime) newTicker(duration time.Duration) tickerI {
-	return (*defaultTicker)(time.NewTicker(duration))
+func (t defaultTime) newTicker(duration time.Duration) tickerI {
+	return (*defaultTicker)(dstworld.Or(t.world).NewTicker(duration))
 }
 
 // defaultTicker uses time.Ticker.
-type defaultTicker time.Ticker
+type defaultTicker dst.Ticker
 
 var _ tickerI = &defaultTicker{}
 
 func (t *defaultTicker) reset(duration time.Duration) {
-	(*time.Ticker)(t).Reset(duration)
+	(*dst.Ticker)(t).Reset(duration)
 }
 
 func (t *defaultTicker) stop() {
-	(*time.Ticker)(t).Stop()
+	(*dst.Ticker)(t).Stop()
 }
 
-func (t *defaultTicker) ch() <-chan time.Time {
-	return (*time.Ticker)(t).C
+func (t *defaultTicker) ch() dst.Chan[time.Time] {
+	return (*dst.Ticker)(t).C
 }

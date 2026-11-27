@@ -6,10 +6,10 @@ package pebble
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"testing"
 
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/stretchr/testify/require"
 )
@@ -30,7 +30,7 @@ func TestApproximateMidKey(t *testing.T) {
 	// size, so each gets its own data block. This gives SSTs many index
 	// entries for the merge-walk to bisect within.
 	value := make([]byte, 4096)
-	rand.Read(value)
+	dstworld.Real().Rand().CryptoRead(value)
 
 	// Set up a single LSM with distinct key ranges that have different
 	// structures. After setup the LSM looks like:

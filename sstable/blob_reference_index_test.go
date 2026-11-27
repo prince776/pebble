@@ -9,9 +9,9 @@ import (
 	"maps"
 	"math/rand/v2"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/sstable/blob"
 	"github.com/stretchr/testify/require"
@@ -87,7 +87,7 @@ func TestBlobRefValueLivenessWriter(t *testing.T) {
 
 func TestBlobRefLivenessEncoding_Randomized(t *testing.T) {
 	const valueSize = uint64(10)
-	prng := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))
+	prng := rand.New(rand.NewPCG(uint64(dstworld.Real().Now().UnixNano()), 0))
 	w := blobRefValueLivenessWriter{}
 
 	collectSlice := func(i iter.Seq2[base.BlobReferenceID, []byte]) [][]byte {

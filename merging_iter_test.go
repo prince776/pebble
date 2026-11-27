@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/crlib/testutils/leaktest"
@@ -21,6 +20,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/itertest"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -378,7 +378,7 @@ func buildMergingIterTables(
 		key := []byte(fmt.Sprintf("%08d", i))
 		keys = append(keys, key)
 		ikey.UserKey = key
-		j := rand.IntN(len(writers))
+		j := dstworld.Real().Rand().IntN(len(writers))
 		w := writers[j]
 		w.Add(ikey, nil, false /* forceObsolete */, base.KVMeta{})
 	}
@@ -439,7 +439,7 @@ func BenchmarkMergingIterSeekGE(b *testing.B) {
 							var stats base.InternalIteratorStats
 							m := newMergingIter(nil /* logger */, &stats, DefaultComparer.Compare,
 								func(a []byte) int { return len(a) }, iters...)
-							rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+							rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 
 							b.ResetTimer()
 							for i := 0; i < b.N; i++ {

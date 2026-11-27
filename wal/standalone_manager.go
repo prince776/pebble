@@ -7,12 +7,12 @@ package wal
 import (
 	"os"
 	"slices"
-	"sync"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // StandaloneManager implements Manager with a single log file per WAL (no
@@ -34,7 +34,7 @@ type StandaloneManager struct {
 	w *standaloneWriter
 
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		// The queue of WALs, containing both flushed and unflushed WALs. The
 		// FileInfo.FileNum is also the NumWAL, since there is one log file for
 		// each WAL. The flushed logs are a prefix, the unflushed logs a suffix.
@@ -56,12 +56,12 @@ func (m *StandaloneManager) init(o Options, initial Logs) error {
 	var walDir vfs.File
 
 	// measure directory open operation
-	openStart := crtime.NowMono()
+	openStart := dstworld.NowMono(dstworld.Or(o.World))
 	if walDir, err = o.Primary.FS.OpenDir(o.Primary.Dirname); err != nil {
 		return err
 	}
 	if o.PrimaryFileOpHistogram != nil {
-		o.PrimaryFileOpHistogram.Observe(float64(openStart.Elapsed()))
+		o.PrimaryFileOpHistogram.Observe(float64(dstworld.MonoElapsed(dstworld.Or(o.World), openStart)))
 	}
 	*m = StandaloneManager{
 		o:      o,
@@ -153,18 +153,18 @@ func (m *StandaloneManager) Create(wn NumWAL, jobID int) (Writer, error) {
 	if recycleOK {
 		recycleLogName := m.o.Primary.FS.PathJoin(m.o.Primary.Dirname, makeLogFilename(NumWAL(recycleLog.FileNum), 0))
 		// measure file reuse operation
-		reuseStart := crtime.NowMono()
+		reuseStart := dstworld.NowMono(dstworld.Or(m.o.World))
 		newLogFile, err = m.o.Primary.FS.ReuseForWrite(recycleLogName, newLogName, "pebble-wal")
 		if m.o.PrimaryFileOpHistogram != nil {
-			m.o.PrimaryFileOpHistogram.Observe(float64(reuseStart.Elapsed()))
+			m.o.PrimaryFileOpHistogram.Observe(float64(dstworld.MonoElapsed(dstworld.Or(m.o.World), reuseStart)))
 		}
 		base.MustExist(m.o.Primary.FS, newLogName, m.o.Logger, err)
 	} else {
 		// measure file creation operation
-		createStart := crtime.NowMono()
+		createStart := dstworld.NowMono(dstworld.Or(m.o.World))
 		newLogFile, err = m.o.Primary.FS.Create(newLogName, "pebble-wal")
 		if m.o.PrimaryFileOpHistogram != nil {
-			m.o.PrimaryFileOpHistogram.Observe(float64(createStart.Elapsed()))
+			m.o.PrimaryFileOpHistogram.Observe(float64(dstworld.MonoElapsed(dstworld.Or(m.o.World), createStart)))
 		}
 		base.MustExist(m.o.Primary.FS, newLogName, m.o.Logger, err)
 	}
@@ -198,10 +198,10 @@ func (m *StandaloneManager) Create(wn NumWAL, jobID int) (Writer, error) {
 		// recycleLog.FileSize.
 		var finfo os.FileInfo
 		// measure file stat operation
-		statStart := crtime.NowMono()
+		statStart := dstworld.NowMono(dstworld.Or(m.o.World))
 		finfo, err = newLogFile.Stat()
 		if m.o.PrimaryFileOpHistogram != nil {
-			m.o.PrimaryFileOpHistogram.Observe(float64(statStart.Elapsed()))
+			m.o.PrimaryFileOpHistogram.Observe(float64(dstworld.MonoElapsed(dstworld.Or(m.o.World), statStart)))
 		}
 		if err == nil {
 			newLogSize = uint64(finfo.Size())

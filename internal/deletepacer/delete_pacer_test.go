@@ -20,7 +20,9 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/datadriven/diagram"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,10 +34,10 @@ func TestDataDriven(t *testing.T) {
 					switch td.Cmd {
 					case "run":
 						ts := &testState{
-							startTime:  time.Now(),
-							deleteSema: make(chan struct{}, 1),
+							startTime:  dstworld.Real().Now(),
+							deleteSema: dst.MakeChan[struct{}](dstworld.Real(), 1),
 						}
-						ts.deleteSema <- struct{}{}
+						ts.deleteSema.Send(struct{}{})
 						ts.baselineRate.Store(128 * MB)
 						ts.diskFreeSpace.Store(100 * GB)
 						opts := Options{
@@ -52,15 +54,15 @@ func TestDataDriven(t *testing.T) {
 						diskFreeSpaceFn := func() uint64 { return ts.diskFreeSpace.Load() }
 
 						deleteFn := func(of ObsoleteFile, jobID int) {
-							<-ts.deleteSema
-							ts.deleteSema <- struct{}{}
+							ts.deleteSema.Recv()
+							ts.deleteSema.Send(struct{}{})
 							ts.dels = append(ts.dels, logEntry{
-								timestamp: time.Now(),
+								timestamp: dstworld.Real().Now(),
 								fileSize:  of.FileSize,
 							})
 						}
 
-						ts.dp = Open(opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
+						ts.dp = Open(dstworld.Real(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
 						defer ts.dp.Close()
 						executeTest(t, td, ts)
 						return fmt.Sprintf("Enqueue:\n%sDelete:\n%s",
@@ -84,7 +86,7 @@ type testState struct {
 	diskFreeSpace atomic.Uint64
 	adds, dels    []logEntry
 	startTime     time.Time
-	deleteSema    chan struct{}
+	deleteSema    dst.Chan[struct{}]
 }
 
 func executeTest(t *testing.T, td *datadriven.TestData, ts *testState) {
@@ -105,20 +107,20 @@ func executeTest(t *testing.T, td *datadriven.TestData, ts *testState) {
 				Placement: base.Local,
 			})
 			ts.adds = append(ts.adds, logEntry{
-				timestamp: time.Now(),
+				timestamp: dstworld.Real().Now(),
 				fileSize:  fileSize,
 			})
 
 		case "sleep":
 			d, err := time.ParseDuration(words[1])
 			require.NoErrorf(t, err, "%s: %q", td.Pos, l)
-			time.Sleep(d)
+			dstworld.Real().Sleep(d)
 
 		case "block-deletes":
-			<-ts.deleteSema
+			ts.deleteSema.Recv()
 
 		case "unblock-deletes":
-			ts.deleteSema <- struct{}{}
+			ts.deleteSema.Send(struct{}{})
 
 		case "baseline-rate":
 			rate, err := crhumanize.ParseBytesPerSec[uint64](words[1])
@@ -142,7 +144,7 @@ type logEntry struct {
 func plot(startTime time.Time, log []logEntry, point string) string {
 	const width = 100
 	const height = 8
-	now := time.Now()
+	now := dstworld.Real().Now()
 	deltaT := now.Sub(startTime)
 	tStep := 1 + deltaT/width
 	var vals [width]uint64
@@ -187,7 +189,7 @@ func TestCloseWithPacing(t *testing.T) {
 	diskFreeSpaceFn := func() uint64 { return 10 * GB }
 	deleteFn := func(of ObsoleteFile, jobID int) {}
 
-	dp := Open(opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
+	dp := Open(dstworld.Real(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
 
 	// Create obsolete files that would normally take a long time to delete.
 	// At 1 KB/s, 100 files of 10 KB each would take 1000 seconds.
@@ -202,16 +204,25 @@ func TestCloseWithPacing(t *testing.T) {
 
 	dp.Enqueue(1, largeFiles...)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+	done := dst.MakeChan[struct{}](dstworld.Real(), 0)
+	dstworld.Real().Go(func() {
+		defer done.Close()
 		dp.Close()
-	}()
+	})
 
-	select {
-	case <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatalf("timed out waiting for cleanupManager.Close() to return")
+	{
+		var sel1 int
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(done, func(_ struct{}, _ bool) { sel1 = 1 }),
+			dst.OnRecv(dstworld.Real().After(30*time.Second), func(_ time.Time, _ bool) { sel1 = 2 }),
+		)
+		switch sel1 {
+		case 1:
+		case 2:
+			t.Fatalf("timed out waiting for cleanupManager.Close() to return")
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 }
 
@@ -228,7 +239,7 @@ func TestFallingBehind(t *testing.T) {
 	diskFreeSpaceFn := func() uint64 { return 100 * GB }
 	deleteFn := func(of ObsoleteFile, jobID int) {}
 
-	dp := Open(opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
+	dp := Open(dstworld.Real(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
 	defer dp.Close()
 
 	x := 0
@@ -253,7 +264,7 @@ func TestFallingBehind(t *testing.T) {
 	// At 1MB, each job will take 100ms each. Note that the rate increase based on
 	// history won't make much difference, since the enqueued size is averaged
 	// over 5 minutes.
-	time.Sleep(50 * time.Millisecond)
+	dstworld.Real().Sleep(50 * time.Millisecond)
 	require.Greater(t, queueSize(), initial/2)
 
 	// Add enough jobs to exceed the threshold. We add small jobs so that the
@@ -265,7 +276,7 @@ func TestFallingBehind(t *testing.T) {
 	const sleepTime = 10 * time.Millisecond
 	const timeout = 10 * time.Second
 	for i := 0; ; i++ {
-		time.Sleep(10 * time.Millisecond)
+		dstworld.Real().Sleep(10 * time.Millisecond)
 		if queueSize() <= maxQueueSize {
 			break
 		}

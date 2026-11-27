@@ -15,6 +15,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/keyspan/keyspanimpl"
 	"github.com/cockroachdb/pebble/internal/manifest"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // flushable defines the interface for immutable memtables.
@@ -69,7 +70,7 @@ func sliceAsBounded[B bounded](s []B) []bounded {
 type flushableEntry struct {
 	flushable
 	// Channel which is closed when the flushable has been flushed.
-	flushed chan struct{}
+	flushed dst.Chan[struct{}]
 	// flushForced indicates whether a flush was forced on this memtable (either
 	// manual, or due to ingestion). Protected by DB.mu.
 	flushForced bool

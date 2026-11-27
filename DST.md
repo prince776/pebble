@@ -328,3 +328,47 @@ Not proposed: disk stalls in the library (the adapter does them with
    manual.py and the stage-A dstmigrate run with the Gosched sites left
    as TODO; go directive lowered to 1.25.0. Pebble's own suite and long
    sweeps wait until the spin loops are handled.
+
+## 10. Stage A: the migration, as built (checkpoint 2 in progress)
+
+- `Options.World *dst.World` (nil: the real World, `internal/dstworld`);
+  `EnsureDefaults` sets it, and `timeNow`/`Tiering.NowFn` follow it.
+  File I/O still goes through `Options.FS` only.
+- `vfs.NewDSTFS(fsys dst.FS)` (`vfs/dst_fs.go`): Pebble's FS over a
+  World's filesystem. Create makes a new inode (remove, then O_EXCL),
+  ReuseForWrite renames and writes over the old bytes, List keeps the
+  filesystem's order, Lock is `dst.LockFile`, Link is `dst.Link`, SyncTo
+  promises nothing. Tests (`vfs/dst_fs_test.go`): Pebble's own `vfs`
+  datadriven test passes on it over the real World; the semantics Pebble
+  relies on (Create over a link, ReuseForWrite, List, Stat, directory
+  sync, Remove, exclusive locks) hold on Default, on the adapter over the
+  real World, and on the simulated disk (20 seeds, marker required).
+  Hand-broken twice (Create truncating in place; ReuseForWrite
+  truncating): each fails the semantics test.
+- Migrated by `.dstmigrate/run.sh` from `4b082f41`: dstmigrate over the
+  stage-A packages (root, record, wal, internal/cache, genericcache,
+  deletepacer, objstorageprovider, sstable, manifest, ackseq, inflight,
+  problemspans, metricsutil) with receiver mappings, `-map` for
+  `crtime.NowMono`, `Mono.Elapsed`, `Mono.ToUTC`, then `manual.py`
+  (World fields and constructor parameters; every exact edit is checked
+  and the script fails if one doesn't apply). Spin loops on
+  `runtime.Gosched` became `w.Yield()`. Each World field read goes
+  through `dstworld.Or`, so zero-value structs built in tests work.
+- Constructors that take a World now: `cache.NewWithWorld` (beside
+  `cache.New`), the file cache (`newFileCache`, beside `NewFileCache`),
+  `deletepacer.Open`, `genericcache.New`/`Init`,
+  `metricsutil.NewWindow`, `inflight.NewPollingTracker`,
+  `newConcurrencyLimitScheduler`, `wal.ValidateOrInitWALDirInWorld`;
+  `record.LogWriterConfig.World`, `wal.Options.World`,
+  `sstable.WriterOptions.World`. Pooled sstable write tasks remake their
+  channel when taken by a different World.
+- Global randomness (skiplist heights, read sampling, compressor seed,
+  `invariants.Sometimes`) is not yet routed: next.
+- go-dst-kit gaps found while migrating, fixed on `adopt/pebble`, each
+  with a test and a hand break: generic receivers with several type
+  parameters, `sync.NewCond`, `WaitGroup.Go(f)`, channels of channels in
+  select callbacks.
+- So far: `go build ./...` and `go vet ./...` (tests included) are clean;
+  the tests of record, wal, internal/cache, genericcache, deletepacer,
+  inflight, metricsutil, problemspans, ackseq and vfs pass. The full
+  suite against the base, test by test, is next (announced first).

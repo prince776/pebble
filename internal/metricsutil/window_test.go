@@ -11,41 +11,41 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/cockroachdb/crlib/crtime"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 )
 
 func TestWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		startTime := crtime.NowMono()
-		w := NewWindow[time.Duration](startTime.Elapsed)
+		startTime := dstworld.NowMono(dstworld.Real())
+		w := NewWindow[time.Duration](dstworld.Real(), startTime.Elapsed)
 		w.Start()
 		defer w.Stop()
-		<-time.After(5 * time.Minute)
+		dstworld.Real().After(5 * time.Minute).Recv()
 		v, x := w.TenMinutesAgo()
 		if v != 0 || x != 0 {
 			t.Fatalf("expected empty, got %v %v", v, x)
 		}
-		<-time.After(5*time.Minute + time.Second)
+		dstworld.Real().After(5*time.Minute + time.Second).Recv()
 		v, x = w.TenMinutesAgo()
-		if x := x.Elapsed(); x < 9*time.Minute || x > 11*time.Minute {
+		if x := dstworld.MonoElapsed(dstworld.Real(), x); x < 9*time.Minute || x > 11*time.Minute {
 			t.Fatalf("expected ~10md, got %s", x)
 		}
 		if v < 0 || v > time.Minute {
 			t.Fatalf("expected ~0, got %s", v)
 		}
 
-		<-time.After(20*time.Minute + time.Second)
+		dstworld.Real().After(20*time.Minute + time.Second).Recv()
 		v, x = w.TenMinutesAgo()
-		if x := x.Elapsed(); x < 9*time.Minute || x > 11*time.Minute {
+		if x := dstworld.MonoElapsed(dstworld.Real(), x); x < 9*time.Minute || x > 11*time.Minute {
 			t.Fatalf("expected ~10m, got %s", x)
 		}
 		if v < 19*time.Minute || v > 21*time.Minute {
 			t.Fatalf("expected ~0, got %s", v)
 		}
 
-		<-time.After(30*time.Minute + time.Second)
+		dstworld.Real().After(30*time.Minute + time.Second).Recv()
 		v, x = w.OneHourAgo()
-		if x := x.Elapsed(); x < 50*time.Minute || x > 70*time.Minute {
+		if x := dstworld.MonoElapsed(dstworld.Real(), x); x < 50*time.Minute || x > 70*time.Minute {
 			t.Fatalf("expected ~1h, got %s", x)
 		}
 		if v < 0 || v > 10*time.Minute {

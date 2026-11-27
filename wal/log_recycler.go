@@ -5,10 +5,9 @@
 package wal
 
 import (
-	"sync"
-
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // TODO(sumeer): hide LogRecycler once rest of Pebble is using wal.Manager.
@@ -29,7 +28,7 @@ type LogRecycler struct {
 	minRecycleLogNum base.DiskFileNum
 
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		logs      []base.FileInfo
 		maxLogNum base.DiskFileNum
 	}

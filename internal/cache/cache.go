@@ -7,11 +7,11 @@ package cache
 import (
 	"context"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +19,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/metricsutil"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // Cache implements Pebble's sharded block cache. The Clock-PRO algorithm is
@@ -63,6 +64,7 @@ import (
 // used in combination by specifying `-tags invariants,tracing`. Note that
 // "tracing" produces a significant slowdown, while "invariants" does not.
 type Cache struct {
+	world   *dst.World
 	refs    atomic.Int64
 	maxSize int64
 	idAlloc atomic.Uint64
@@ -72,7 +74,7 @@ type Cache struct {
 
 	// Traces recorded by Cache.trace. Used for debugging.
 	tr struct {
-		sync.Mutex
+		dst.Mutex
 		msgs []string
 	}
 	stack string
@@ -117,7 +119,25 @@ func New(size int64) *Cache {
 
 // NewWithShards creates a new cache with the specified size and number of
 // shards.
-func NewWithShards(size int64, shards int) *Cache {
+func NewWithShards(size int64, shards int) *Cache { return newWithShards(nil, size, shards) }
+
+// NewWithWorld is New for a cache whose readers wait in w (nil: the real
+// World).
+func NewWithWorld(w *dst.World, size int64) *Cache {
+	c := New(size)
+	c.setWorld(w)
+	return c
+}
+
+// setWorld gives the cache and its shards w.
+func (c *Cache) setWorld(w *dst.World) {
+	c.world = dstworld.Or(w)
+	for i := range c.shards {
+		c.shards[i].world = c.world
+	}
+}
+
+func newWithShards(w *dst.World, size int64, shards int) *Cache {
 	c := &Cache{
 		maxSize: size,
 		shards:  make([]shard, shards),
@@ -128,7 +148,8 @@ func NewWithShards(size int64, shards int) *Cache {
 	for i := range c.shards {
 		c.shards[i].init(size / int64(len(c.shards)))
 	}
-	c.metricsWindow = metricsutil.NewWindow[HitsAndMisses](c.hitsAndMisses)
+	c.setWorld(w)
+	c.metricsWindow = metricsutil.NewWindow[HitsAndMisses](c.world, c.hitsAndMisses)
 	c.metricsWindow.Start()
 
 	// Note: this is a no-op if invariants are disabled or race is enabled.

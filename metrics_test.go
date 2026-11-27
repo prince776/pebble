@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
 	"github.com/cockroachdb/pebble/internal/deletepacer"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -35,6 +35,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/cockroachdb/redact"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -661,7 +662,7 @@ func TestMetricsWAmpDisableWAL(t *testing.T) {
 func TestMetricsWALBytesWrittenMonotonicity(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	fs := errorfs.Wrap(vfs.NewMem(), errorfs.RandomLatency(
-		nil, 100*time.Microsecond, time.Now().UnixNano(), 0 /* no limit */))
+		nil, 100*time.Microsecond, dstworld.Real().Now().UnixNano(), 0 /* no limit */))
 	d, err := Open("", &Options{
 		FS:     fs,
 		Logger: testutils.Logger{T: t},
@@ -673,25 +674,34 @@ func TestMetricsWALBytesWrittenMonotonicity(t *testing.T) {
 	require.NoError(t, err)
 	defer d.Close()
 
-	stopCh := make(chan struct{})
+	stopCh := dst.MakeChan[struct{}](dstworld.Real(), 0)
 
 	ks := testkeys.Alpha(3)
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	const concurrentWriters = 5
 	for range concurrentWriters {
-		wg.Go(func() {
+		wg.Go(dstworld.Real(), func() {
 			data := make([]byte, 1<<10) // 1 KiB
-			rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+			rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 			for i := range data {
 				data[i] = byte(rng.Uint32())
 			}
 
 			buf := make([]byte, ks.MaxLen())
 			for i := 0; ; i++ {
-				select {
-				case <-stopCh:
-					return
-				default:
+				{
+					var sel1 int
+					dst.Select(dstworld.Real(),
+						dst.OnRecv(stopCh, func(_ struct{}, _ bool) { sel1 = 1 }),
+						dst.Default(func() { sel1 = 2 }),
+					)
+					switch sel1 {
+					case 1:
+						return
+					case 2:
+					default:
+						panic("dstmigrate: no select case ran")
+					}
 				}
 				n := testkeys.WriteKey(buf, ks, uint64(i)%ks.Count())
 				require.NoError(t, d.Set(buf[:n], data, NoSync))
@@ -700,14 +710,23 @@ func TestMetricsWALBytesWrittenMonotonicity(t *testing.T) {
 	}
 
 	func() {
-		defer func() { close(stopCh) }()
-		abort := time.After(time.Second)
+		defer func() { stopCh.Close() }()
+		abort := dstworld.Real().After(time.Second)
 		var prevWALBytesWritten uint64
 		for {
-			select {
-			case <-abort:
-				return
-			default:
+			{
+				var sel2 int
+				dst.Select(dstworld.Real(),
+					dst.OnRecv(abort, func(_ time.Time, _ bool) { sel2 = 1 }),
+					dst.Default(func() { sel2 = 2 }),
+				)
+				switch sel2 {
+				case 1:
+					return
+				case 2:
+				default:
+					panic("dstmigrate: no select case ran")
+				}
 			}
 
 			m := d.Metrics()

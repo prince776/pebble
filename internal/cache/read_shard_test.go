@@ -7,12 +7,9 @@ package cache
 import (
 	"cmp"
 	"context"
-	crand "crypto/rand"
 	"fmt"
-	"math/rand"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,6 +17,8 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,25 +27,25 @@ type testReader struct {
 	key key
 	re  *readEntry
 	mu  struct {
-		*sync.Mutex
+		*dst.Mutex
 		finishedWait     bool
 		waitedNeedToRead bool
 		waitedErr        error
 		waitedValue      string
 
-		cond *sync.Cond
+		cond *dst.Cond
 	}
 }
 
 func newTestReader(
-	ctx context.Context, id handleID, fileNum base.DiskFileNum, offset uint64, mu *sync.Mutex,
+	ctx context.Context, id handleID, fileNum base.DiskFileNum, offset uint64, mu *dst.Mutex,
 ) *testReader {
 	r := &testReader{
 		ctx: ctx,
 		key: makeKey(id, fileNum, offset),
 	}
 	r.mu.Mutex = mu
-	r.mu.cond = sync.NewCond(mu)
+	r.mu.cond = dst.NewCond(mu)
 	return r
 }
 
@@ -58,7 +57,7 @@ func (r *testReader) getAsync(shard *shard) *string {
 		return &str
 	}
 	r.re = re
-	go func() {
+	dstworld.Real().Go(func() {
 		v, _, err := re.waitForReadPermissionOrHandle(r.ctx)
 
 		r.mu.Lock()
@@ -80,7 +79,8 @@ func (r *testReader) getAsync(shard *shard) *string {
 
 		r.mu.finishedWait = true
 		r.mu.cond.Signal()
-	}()
+	})
+
 	return nil
 }
 
@@ -113,7 +113,7 @@ func (r *testReader) setError(err error) {
 func TestReadShard(t *testing.T) {
 	var c *shard
 	var readers map[string]*testReader
-	var mu sync.Mutex
+	var mu dst.Mutex
 	freeShard := func() {
 		if c != nil {
 			c.Free()
@@ -151,7 +151,7 @@ func TestReadShard(t *testing.T) {
 					ctx := context.Background()
 					if td.HasArg("cancelled-context") {
 						var cancelFunc context.CancelFunc
-						ctx, cancelFunc = context.WithCancel(ctx)
+						ctx, cancelFunc = dst.WithCancel(dstworld.Real(), ctx)
 						cancelFunc()
 					}
 					r := newTestReader(ctx, handleID(id), base.DiskFileNum(fileNum), uint64(offset), &mu)
@@ -249,11 +249,11 @@ type testSyncReaders struct {
 	// before setting the value or error.
 	sleepDuration time.Duration
 	// wg is used to wait for all reader goroutines to be done.
-	wg sync.WaitGroup
+	wg dst.WaitGroup
 }
 
 func TestReadShardConcurrent(t *testing.T) {
-	cache := New(rand.Int63n(20 << 10))
+	cache := New(dstworld.Real().Rand().Int64N(20 << 10))
 	defer cache.Unref()
 	c := cache.NewHandle()
 	defer c.Close()
@@ -271,46 +271,51 @@ func TestReadShardConcurrent(t *testing.T) {
 	var differentReaders []*testSyncReaders
 	// 50 blocks are read.
 	for range 50 {
-		valLen := rand.Intn(100) + 1
+		valLen := dstworld.Real().Rand().IntN(100) + 1
 		val := make([]byte, valLen)
-		crand.Read(val)
+		dstworld.Real().Rand().CryptoRead(val)
 		readers := &testSyncReaders{
-			handle:             handles[rand.Intn(len(handles))],
-			fileNum:            base.DiskFileNum(rand.Uint64()),
-			offset:             rand.Uint64(),
+			handle:             handles[dstworld.Real().Rand().IntN(len(handles))],
+			fileNum:            base.DiskFileNum(dstworld.Real().Rand().Uint64()),
+			offset:             dstworld.Real().Rand().Uint64(),
 			val:                val,
 			numReaders:         5,
-			readerWithErrIndex: rand.Intn(5),
-			sleepDuration:      time.Duration(rand.Intn(2)) * time.Millisecond,
+			readerWithErrIndex: dstworld.Real().Rand().IntN(5),
+			sleepDuration:      time.Duration(dstworld.Real().Rand().IntN(2)) * time.Millisecond,
 		}
 		readers.wg.Add(readers.numReaders)
 		differentReaders = append(differentReaders, readers)
 	}
 	for _, r := range differentReaders {
 		for j := 0; j < r.numReaders; j++ {
-			go func(r *testSyncReaders, index int) {
-				v, rh, _, _, _, err := r.handle.GetWithReadHandle(context.Background(), r.fileNum, r.offset, base.MakeLevel(0), CategorySSTableData)
-				require.NoError(t, err)
-				if v != nil {
-					require.Equal(t, r.val, v.RawBuffer())
+			dstworld.Real().Go(func() {
+				func(r *testSyncReaders, index int) {
+					v, rh, _, _, _, err := r.handle.GetWithReadHandle(context.Background(), r.fileNum, r.offset, base.MakeLevel(0), CategorySSTableData)
+					require.NoError(t, err)
+					if v != nil {
+						require.Equal(t, r.val, v.RawBuffer())
+						v.Release()
+						r.wg.Done()
+						return
+					}
+					if r.sleepDuration > 0 {
+						dstworld.Real().Sleep(r.sleepDuration)
+					}
+					if r.readerWithErrIndex == index {
+						rh.SetReadError(errors.Errorf("error"))
+						r.wg.Done()
+						return
+					}
+					v = Alloc(len(r.val))
+					copy(v.RawBuffer(), r.val)
+					rh.SetReadValue(v)
 					v.Release()
 					r.wg.Done()
-					return
-				}
-				if r.sleepDuration > 0 {
-					time.Sleep(r.sleepDuration)
-				}
-				if r.readerWithErrIndex == index {
-					rh.SetReadError(errors.Errorf("error"))
-					r.wg.Done()
-					return
-				}
-				v = Alloc(len(r.val))
-				copy(v.RawBuffer(), r.val)
-				rh.SetReadValue(v)
-				v.Release()
-				r.wg.Done()
-			}(r, j)
+				}(
+
+					r, j)
+			})
+
 		}
 	}
 	for _, r := range differentReaders {

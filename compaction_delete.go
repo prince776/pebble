@@ -14,6 +14,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/tombspan"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // tryScheduleDeleteOnlyCompaction tries to kick off a delete-only compaction
@@ -43,7 +44,10 @@ func (d *DB) tryScheduleDeleteOnlyCompaction() bool {
 	d.mu.compact.compactingCount++
 	d.mu.compact.compactProcesses++
 	c.AddInProgressLocked(d)
-	go d.compact(c, nil)
+	{
+		goArg1 := dst.Chan[error]{}
+		d.opts.World.Go(func() { d.compact(c, goArg1) })
+	}
 	return true
 }
 

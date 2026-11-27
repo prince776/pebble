@@ -8,11 +8,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"reflect"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,8 +19,10 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,7 +68,7 @@ func testSnapshotImpl(t *testing.T, newSnapshot func(d *DB) Reader) {
 	defer close()
 
 	randVersion := func() FormatMajorVersion {
-		return FormatMinSupported + FormatMajorVersion(rand.IntN(int(internalFormatNewest-FormatMinSupported)+1))
+		return FormatMinSupported + FormatMajorVersion(dstworld.Real().Rand().IntN(int(internalFormatNewest-FormatMinSupported)+1))
 	}
 	datadriven.RunTest(t, "testdata/snapshot", func(t *testing.T, td *datadriven.TestData) string {
 		switch td.Cmd {
@@ -281,43 +281,48 @@ func TestSnapshotRangeDeletionStress(t *testing.T) {
 
 	// Check that all the snapshots contain the expected number of keys.
 	// Iterating over so many keys is slow, so do it in parallel.
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0))
+	var wg dst.WaitGroup
+	sem := dst.MakeChan[struct{}](dstworld.Real(), runtime.GOMAXPROCS(0))
 	for r := range snapshots {
 		wg.Add(1)
-		sem <- struct{}{}
-		go func(r int) {
-			defer func() {
-				<-sem
-				wg.Done()
-			}()
+		sem.Send(struct{}{})
+		dstworld.Real().Go(func() {
+			func(r int) {
+				defer func() {
+					sem.Recv()
+					wg.Done()
+				}()
 
-			// Count the keys at this snapshot.
-			iter, _ := snapshots[r].NewIter(nil)
-			var keysFound int
-			for iter.First(); iter.Valid(); iter.Next() {
-				keysFound++
-			}
-			err := firstError(iter.Error(), iter.Close())
-			if err != nil {
-				t.Error(err)
-				return
-			}
+				// Count the keys at this snapshot.
+				iter, _ := snapshots[r].NewIter(nil)
+				var keysFound int
+				for iter.First(); iter.Valid(); iter.Next() {
+					keysFound++
+				}
+				err := firstError(iter.Error(), iter.Close())
+				if err != nil {
+					t.Error(err)
+					return
+				}
 
-			// At the time that this snapshot was taken, (r+1)*2*runs unique keys
-			// were Set (one in each of the 2*runs sections per run).  But this
-			// run also deleted the 2*r middlemost sections.  When this snapshot
-			// was taken, a Set to each of those sections had been made (r+1)
-			// times, so 2*r*(r+1) previously-set keys are now deleted.
+				// At the time that this snapshot was taken, (r+1)*2*runs unique keys
+				// were Set (one in each of the 2*runs sections per run).  But this
+				// run also deleted the 2*r middlemost sections.  When this snapshot
+				// was taken, a Set to each of those sections had been made (r+1)
+				// times, so 2*r*(r+1) previously-set keys are now deleted.
 
-			keysExpected := (r+1)*2*runs - 2*r*(r+1)
-			if keysFound != keysExpected {
-				t.Errorf("%d: found %d keys, want %d", r, keysFound, keysExpected)
-			}
-			if err := snapshots[r].Close(); err != nil {
-				t.Error(err)
-			}
-		}(r)
+				keysExpected := (r+1)*2*runs - 2*r*(r+1)
+				if keysFound != keysExpected {
+					t.Errorf("%d: found %d keys, want %d", r, keysFound, keysExpected)
+				}
+				if err := snapshots[r].Close(); err != nil {
+					t.Error(err)
+				}
+			}(
+
+				r)
+		})
+
 	}
 	wg.Wait()
 	require.NoError(t, d.Close())
@@ -340,13 +345,13 @@ func TestNewSnapshotRace(t *testing.T) {
 	require.NoError(t, err)
 
 	v := []byte(`foo`)
-	ch := make(chan string)
-	var wg sync.WaitGroup
+	ch := dst.MakeChan[string](dstworld.Real(), 0)
+	var wg dst.WaitGroup
 	wg.Add(1)
 
-	go func() {
+	dstworld.Real().Go(func() {
 		defer wg.Done()
-		for k := range ch {
+		for k := range ch.All() {
 			if err := d.Set([]byte(k), v, nil); err != nil {
 				t.Error(err)
 				return
@@ -356,7 +361,8 @@ func TestNewSnapshotRace(t *testing.T) {
 				return
 			}
 		}
-	}()
+	})
+
 	for i := 0; i < runs; i++ {
 		// This main test goroutine sets `k` before creating a new snapshot.
 		// The key `k` should always be present within the snapshot.
@@ -366,27 +372,28 @@ func TestNewSnapshotRace(t *testing.T) {
 		// Lock d.mu in another goroutine so that our call to NewSnapshot
 		// will need to contend for d.mu.
 		wg.Add(1)
-		locked := make(chan struct{})
-		go func() {
+		locked := dst.MakeChan[struct{}](dstworld.Real(), 0)
+		dstworld.Real().Go(func() {
 			defer wg.Done()
 			d.mu.Lock()
-			close(locked)
-			time.Sleep(20 * time.Millisecond)
+			locked.Close()
+			dstworld.Real().Sleep(20 * time.Millisecond)
 			d.mu.Unlock()
-		}()
-		<-locked
+		})
+
+		locked.Recv()
 
 		// Tell the other goroutine to overwrite `k` with a later sequence
 		// number. It's indeterminate which key we'll read, but we should
 		// always read one of them.
-		ch <- k
+		ch.Send(k)
 		s := d.NewSnapshot()
 		_, c, err := s.Get([]byte(k))
 		require.NoError(t, err)
 		require.NoError(t, c.Close())
 		require.NoError(t, s.Close())
 	}
-	close(ch)
+	ch.Close()
 	wg.Wait()
 	require.NoError(t, d.Close())
 }
@@ -400,11 +407,11 @@ func TestEFOSAndExciseRace(t *testing.T) {
 		DisableAutomaticCompactions: true,
 		FormatMajorVersion:          FormatNewest,
 	}
-	beforeIngestApply := make(chan struct{}, 1)
-	waitForCh := make(chan struct{}, 1)
+	beforeIngestApply := dst.MakeChan[struct{}](dstworld.Real(), 1)
+	waitForCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
 	o.private.testingBeforeIngestApplyFunc = func() {
-		beforeIngestApply <- struct{}{}
-		<-waitForCh
+		beforeIngestApply.Send(struct{}{})
+		waitForCh.Recv()
 	}
 	d, err := Open("", o)
 	require.NoError(t, err)
@@ -412,21 +419,22 @@ func TestEFOSAndExciseRace(t *testing.T) {
 	require.NoError(t, d.Set([]byte("c"), nil, nil))
 	require.NoError(t, d.Flush())
 	require.NoError(t, d.Set([]byte("a"), nil, nil))
-	go func() {
+	dstworld.Real().Go(func() {
 		_, err = d.IngestAndExcise(context.Background(), nil, nil, nil,
 			KeyRange{Start: []byte("b"), End: []byte("d")})
-	}()
-	<-beforeIngestApply
+	})
+
+	beforeIngestApply.Recv()
 	// IngestAndExcise is blocked, after waiting for memtable flush.
 	//
 	// Create a EFOS that overlaps with the excise. It will block due to the
 	// ongoing excise.
-	snapDone := make(chan struct{})
-	go func() {
+	snapDone := dst.MakeChan[struct{}](dstworld.Real(), 0)
+	dstworld.Real().Go(func() {
 		snap := d.NewEventuallyFileOnlySnapshot([]KeyRange{{Start: []byte("a"), End: []byte("d")}})
 		defer func() {
 			require.NoError(t, snap.Close())
-			snapDone <- struct{}{}
+			snapDone.Send(struct{}{})
 		}()
 		checkIter := func() {
 			iter, err := snap.NewIter(nil)
@@ -442,10 +450,11 @@ func TestEFOSAndExciseRace(t *testing.T) {
 		require.NoError(t, d.Flush())
 		require.NoError(t, snap.WaitForFileOnlySnapshot(context.Background(), 0))
 		checkIter()
-	}()
-	time.Sleep(100 * time.Millisecond)
+	})
+
+	dstworld.Real().Sleep(100 * time.Millisecond)
 	// Unblock the excise, which eventually unblocks the snapshot creation.
-	waitForCh <- struct{}{}
+	waitForCh.Send(struct{}{})
 	// Wait for the snapshot checking to finish.
-	<-snapDone
+	snapDone.Recv()
 }

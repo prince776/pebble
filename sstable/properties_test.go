@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 	"testing/quick"
-	"time"
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/sstable/rowblk"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/kr/pretty"
@@ -117,7 +117,7 @@ func TestPropertiesSave(t *testing.T) {
 
 	check1(expected)
 
-	rng := randv1.New(randv1.NewSource(time.Now().UnixNano()))
+	rng := randv1.New(randv1.NewSource(dstworld.Real().Now().UnixNano()))
 	for i := 0; i < 1000; i++ {
 		v, _ := quick.Value(reflect.TypeOf(Properties{}), rng)
 		props := v.Interface().(Properties)

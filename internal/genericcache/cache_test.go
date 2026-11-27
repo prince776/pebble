@@ -9,24 +9,24 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"slices"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
 type intKey int
 
 // Randomly distribute small key values to shards.
-var randPerm = rand.Perm(50)
+var randPerm = dstworld.Real().Rand().Perm(50)
 
 func (k intKey) Shard(numShards int) int {
 	if int(k) < len(randPerm) {
@@ -47,7 +47,7 @@ func TestBasic(t *testing.T) {
 	releaseFn := func(v *string) {
 		*v = "bogus"
 	}
-	c := New[intKey, string, int](10, 1, initFn, releaseFn)
+	c := New[intKey, string, int](dstworld.Real(), 10, 1, initFn, releaseFn)
 	ctx := context.Background()
 
 	for i := range 100 {
@@ -86,7 +86,7 @@ func TestClockPro(t *testing.T) {
 	}
 	// The cache must have a single shard of size 200 is required for the expected
 	// test values.
-	c := New[intKey, string, struct{}](200, 1, initFn, releaseFn)
+	c := New[intKey, string, struct{}](dstworld.Real(), 200, 1, initFn, releaseFn)
 	defer c.Close()
 
 	scanner := bufio.NewScanner(f)
@@ -138,7 +138,7 @@ func TestEvict(t *testing.T) {
 		released = append(released, *v)
 		*v = -1
 	}
-	c := New[intKey, int](20, 1+rand.IntN(4), initFn, releaseFn)
+	c := New[intKey, int](dstworld.Real(), 20, 1+dstworld.Real().Rand().IntN(4), initFn, releaseFn)
 	ctx := context.Background()
 	testutils.CheckErr(c.FindOrCreate(ctx, 1, struct{}{})).Unref()
 	testutils.CheckErr(c.FindOrCreate(ctx, 2, struct{}{})).Unref()
@@ -173,7 +173,7 @@ func TestEvictPanic(t *testing.T) {
 	}
 	// The cache must have a single shard of size 200 is required for the expected
 	// test values.
-	c := New[intKey, int](20, 4, initFn, releaseFn)
+	c := New[intKey, int](dstworld.Real(), 20, 4, initFn, releaseFn)
 	ctx := context.Background()
 	testutils.CheckErr(c.FindOrCreate(ctx, 1, struct{}{})).Unref()
 	testutils.CheckErr(c.FindOrCreate(ctx, 2, struct{}{})).Unref()
@@ -195,7 +195,7 @@ func TestErrorHandling(t *testing.T) {
 	var fail atomic.Int32
 	initFn := func(ctx context.Context, k intKey, opts struct{}, v ValueRef[intKey, int, struct{}]) error {
 		if errVal := fail.Load(); errVal != 0 {
-			time.Sleep(10 * time.Millisecond)
+			dstworld.Real().Sleep(10 * time.Millisecond)
 			return errors.Newf("%d", errVal)
 		}
 		*v.Value() = int(k)
@@ -204,13 +204,13 @@ func TestErrorHandling(t *testing.T) {
 	releaseFn := func(v *int) {
 		*v = -1
 	}
-	c := New[intKey, int](20, 4, initFn, releaseFn)
+	c := New[intKey, int](dstworld.Real(), 20, 4, initFn, releaseFn)
 	ctx := t.Context()
 
 	fail.Store(1)
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	for range 3 {
-		wg.Go(func() {
+		wg.Go(dstworld.Real(), func() {
 			_, err := c.FindOrCreate(ctx, 1, struct{}{})
 			require.ErrorContains(t, err, "1")
 		})
@@ -233,49 +233,49 @@ func TestErrorHandling(t *testing.T) {
 func TestContextCancellation(t *testing.T) {
 	// Test that findOrCreateValue respects context cancellation when waiting
 	// for another goroutine to initialize a value.
-	ready := make(chan struct{})
-	proceed := make(chan struct{})
+	ready := dst.MakeChan[struct{}](dstworld.Real(), 0)
+	proceed := dst.MakeChan[struct{}](dstworld.Real(), 0)
 
 	initFn := func(ctx context.Context, k intKey, opts struct{}, v ValueRef[intKey, int, struct{}]) error {
-		close(ready)
-		<-proceed
+		ready.Close()
+		proceed.Recv()
 		*v.Value() = int(k)
 		return nil
 	}
 	releaseFn := func(v *int) {
 		*v = -1
 	}
-	c := New[intKey, int](20, 1, initFn, releaseFn)
+	c := New[intKey, int](dstworld.Real(), 20, 1, initFn, releaseFn)
 	defer c.Close()
 
 	// Start a goroutine that will initialize the value but block.
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	wg.Add(1)
-	go func() {
+	dstworld.Real().Go(func() {
 		defer wg.Done()
 		ref, err := c.FindOrCreate(context.Background(), 1, struct{}{})
 		require.NoError(t, err)
 		require.Equal(t, 1, *ref.Value())
 		ref.Unref()
-	}()
+	})
 
 	// Wait for the first goroutine to start initializing.
-	<-ready
+	ready.Recv()
 
 	// Try to get the same value with a cancelled context.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := dst.WithCancel(dstworld.Real(), context.Background())
 	cancel()
 	_, err := c.FindOrCreate(ctx, 1, struct{}{})
 	require.ErrorIs(t, err, context.Canceled)
 
 	// Also test with a context that gets cancelled while waiting.
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	ctx2, cancel2 := dst.WithTimeout(dstworld.Real(), context.Background(), 10*time.Millisecond)
 	defer cancel2()
 	_, err = c.FindOrCreate(ctx2, 1, struct{}{})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	// Unblock the initializing goroutine.
-	close(proceed)
+	proceed.Close()
 	wg.Wait()
 
 	// Now subsequent calls with a valid context should succeed.

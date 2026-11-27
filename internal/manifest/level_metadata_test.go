@@ -7,7 +7,6 @@ package manifest
 import (
 	"bytes"
 	"fmt"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +15,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/bytealloc"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/stretchr/testify/require"
 )
@@ -127,7 +127,7 @@ func runIterCmd(t *testing.T, d *datadriven.TestData, iter LevelIterator, verbos
 			m = iter.Last()
 		case "next":
 			// 50% of the time, cross-check PeekNext with Next.
-			if rand.IntN(2) == 0 {
+			if dstworld.Real().Rand().IntN(2) == 0 {
 				peek := iter.PeekNext()
 				m = iter.Next()
 				if peek != m {

@@ -20,7 +20,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/crlib/crhumanize"
 	"github.com/cockroachdb/crlib/crstrings"
@@ -29,6 +28,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/internal/sstableinternal"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -107,8 +107,8 @@ func TestVirtualReader(t *testing.T) {
 		for run := 0; run < 100; run++ {
 			var blockSize, indexBlockSize int
 			if run > 0 {
-				blockSize = rand.IntN(200)
-				indexBlockSize = rand.IntN(200)
+				blockSize = dstworld.Real().Rand().IntN(200)
+				indexBlockSize = dstworld.Real().Rand().IntN(200)
 			}
 			t.Logf("run %d: blockSize=%d indexBlockSize=%d", run, blockSize, indexBlockSize)
 			runVirtualReaderTest(t, "testdata/virtual_reader_iter", blockSize, indexBlockSize)
@@ -1277,7 +1277,7 @@ func TestRandomizedPrefixSuffixRewriter(t *testing.T) {
 		bloom.FilterPolicy(10),
 	}
 
-	seed := uint64(time.Now().UnixNano())
+	seed := uint64(dstworld.Real().Now().UnixNano())
 	rng := rand.New(rand.NewPCG(0, seed))
 	mem := vfs.NewMem()
 
@@ -1514,7 +1514,7 @@ func TestReaderChecksumErrors(t *testing.T) {
 									data[bh.Offset] ^= 0xff
 								} else {
 									// Corrupt a random bit in the block.
-									r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))
+									r := rand.New(rand.NewPCG(uint64(dstworld.Real().Now().UnixNano()), 0))
 									randOffset := r.Uint64N(bh.Length) + bh.Offset
 									randBit := uint(r.IntN(8))
 									data[randOffset] ^= (1 << randBit)
@@ -1599,7 +1599,7 @@ func TestReaderChecksumErrors(t *testing.T) {
 
 func TestValidateBlockChecksums(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := uint64(time.Now().UnixNano())
+	seed := uint64(dstworld.Real().Now().UnixNano())
 	rng := rand.New(rand.NewPCG(0, seed))
 	t.Logf("using seed = %d", seed)
 
@@ -1951,7 +1951,7 @@ func BenchmarkTableIterSeekGE(b *testing.B) {
 				r, keys := buildBenchmarkTable(b, bm.options, false, 0, ch)
 				it, err := r.NewIter(NoTransforms, nil /* lower */, nil /* upper */, AssertNoBlobHandles)
 				require.NoError(b, err)
-				rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+				rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
@@ -1976,7 +1976,7 @@ func BenchmarkTableIterSeekLT(b *testing.B) {
 				r, keys := buildBenchmarkTable(b, bm.options, false, 0, ch)
 				it, err := r.NewIter(NoTransforms, nil /* lower */, nil /* upper */, AssertNoBlobHandles)
 				require.NoError(b, err)
-				rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+				rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {

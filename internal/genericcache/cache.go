@@ -6,6 +6,7 @@ package genericcache
 
 import (
 	"context"
+	"github.com/prince776/go-dst-kit/dst"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -50,18 +51,20 @@ type ReleaseValueFn[V any] func(*V)
 // initValue is used to initialize a new value when it is added to the cache.
 // releaseValueFn is used to close a V when it is no longer needed.
 func New[K Key, V any, InitOpts any](
+	w *dst.World,
 	capacity int,
 	numShards int,
 	initValueFn InitValueFn[K, V, InitOpts],
 	releaseValueFn ReleaseValueFn[V],
 ) *Cache[K, V, InitOpts] {
 	c := &Cache[K, V, InitOpts]{}
-	c.Init(capacity, numShards, initValueFn, releaseValueFn)
+	c.Init(w, capacity, numShards, initValueFn, releaseValueFn)
 	return c
 }
 
 // Init can be used instead of New when the cache is embedded in another struct.
 func (c *Cache[K, V, InitOpts]) Init(
+	w *dst.World,
 	capacity int,
 	numShards int,
 	initValueFn InitValueFn[K, V, InitOpts],
@@ -70,7 +73,7 @@ func (c *Cache[K, V, InitOpts]) Init(
 	c.shards = make([]shard[K, V, InitOpts], numShards)
 	shardCapacity := (capacity + numShards - 1) / numShards
 	for i := range c.shards {
-		c.shards[i].Init(shardCapacity, initValueFn, releaseValueFn)
+		c.shards[i].Init(w, shardCapacity, initValueFn, releaseValueFn)
 	}
 }
 

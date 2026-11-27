@@ -6,20 +6,20 @@ package pebble
 
 import (
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/deletepacer"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/atomicfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const numLevels = manifest.NumLevels
@@ -56,7 +56,7 @@ type versionSet struct {
 	dirname  string
 	provider objstorage.Provider
 	// Set to DB.mu.
-	mu   *sync.Mutex
+	mu   *dst.Mutex
 	opts *Options
 	fs   vfs.FS
 	cmp  *base.Comparer
@@ -117,7 +117,7 @@ type versionSet struct {
 	getFormatMajorVersion func() FormatMajorVersion
 
 	writing    bool
-	writerCond sync.Cond
+	writerCond dst.Cond
 	// State for deciding when to write a snapshot. Protected by mu.
 	rotationHelper record.RotationHelper
 
@@ -160,7 +160,7 @@ func (vs *versionSet) init(
 	opts *Options,
 	marker *atomicfs.Marker,
 	getFMV func() FormatMajorVersion,
-	mu *sync.Mutex,
+	mu *dst.Mutex,
 ) {
 	vs.dirname = dirname
 	vs.provider = provider
@@ -190,7 +190,7 @@ func (vs *versionSet) initNewDB(
 	marker *atomicfs.Marker,
 	getFormatMajorVersion func() FormatMajorVersion,
 	blobRewriteHeuristic manifest.BlobRewriteHeuristic,
-	mu *sync.Mutex,
+	mu *dst.Mutex,
 ) error {
 	vs.init(dirname, provider, opts, marker, getFormatMajorVersion, mu)
 	vs.latest = &latestVersionState{
@@ -245,7 +245,7 @@ func (vs *versionSet) initRecoveredDB(
 	rv *recoveredVersion,
 	marker *atomicfs.Marker,
 	getFormatMajorVersion func() FormatMajorVersion,
-	mu *sync.Mutex,
+	mu *dst.Mutex,
 ) error {
 	vs.init(dirname, provider, opts, marker, getFormatMajorVersion, mu)
 	vs.manifestFileNum = rv.manifestFileNum
@@ -358,7 +358,7 @@ func (vs *versionSet) UpdateVersionLocked(
 		vs.opts.Logger.Fatalf("MANIFEST not locked for writing")
 	}
 
-	updateManifestStart := crtime.NowMono()
+	updateManifestStart := dstworld.NowMono(dstworld.Or(vs.opts.World))
 	ve := vu.VE
 	if ve.MinUnflushedLogNum != 0 {
 		if ve.MinUnflushedLogNum < vs.minUnflushedLogNum ||
@@ -626,7 +626,7 @@ func (vs *versionSet) UpdateVersionLocked(
 		vs.picker.forceBaseLevel1()
 	}
 
-	return updateManifestStart.Elapsed(), nil
+	return dstworld.MonoElapsed(dstworld.Or(vs.opts.World), updateManifestStart), nil
 }
 
 func (vs *versionSet) setCompactionPicker(picker *compactionPickerByScore) {

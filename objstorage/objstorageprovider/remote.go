@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -19,6 +18,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider/remoteobjcat"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider/sharedcache"
 	"github.com/cockroachdb/pebble/objstorage/remote"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // remoteSubsystem contains the provider fields related to remote storage.
@@ -27,7 +27,7 @@ type remoteSubsystem struct {
 	catalog *remoteobjcat.Catalog
 	// catalogSyncMutex is used to correctly serialize two sharedSync operations.
 	// It must be acquired before the provider mutex.
-	catalogSyncMutex sync.Mutex
+	catalogSyncMutex dst.Mutex
 
 	cache *sharedcache.Cache
 
@@ -37,7 +37,7 @@ type remoteSubsystem struct {
 		// initialized guards access to the creatorID field.
 		initialized atomic.Bool
 		creatorID   objstorage.CreatorID
-		initOnce    sync.Once
+		initOnce    dst.Once
 
 		// checkRefsOnOpen controls whether we check the ref marker file when opening
 		// an object. Normally this is true when invariants are enabled (but the provider

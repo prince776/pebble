@@ -12,7 +12,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,11 +21,13 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/redact"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,7 +80,7 @@ func TestEventListener(t *testing.T) {
 				L0CompactionThreshold: 10,
 				WALDir:                "wal",
 			}
-			t := time.Now()
+			t := dstworld.Real().Now()
 			opts.private.timeNow = func() time.Time {
 				t = t.Add(time.Second)
 				return t
@@ -262,27 +263,36 @@ func TestWriteStallEvents(t *testing.T) {
 
 	for _, c := range testCases {
 		t.Run("", func(t *testing.T) {
-			stallEnded := make(chan struct{}, 1)
-			createReleased := make(chan struct{}, flushCount)
+			stallEnded := dst.MakeChan[struct{}](dstworld.Real(), 1)
+			createReleased := dst.MakeChan[struct{}](dstworld.Real(), flushCount)
 			var log base.InMemLogger
-			var delayOnce sync.Once
+			var delayOnce dst.Once
 			listener := &EventListener{
 				TableCreated: func(info TableCreateInfo) {
 					if c.delayFlush == (info.Reason == "flushing") {
 						delayOnce.Do(func() {
-							<-createReleased
+							createReleased.Recv()
 						})
 					}
 				},
 				WriteStallBegin: func(info WriteStallBeginInfo) {
 					log.Infof("%s", info.String())
-					createReleased <- struct{}{}
+					createReleased.Send(struct{}{})
 				},
 				WriteStallEnd: func() {
 					log.Infof("%s", writeStallEnd)
-					select {
-					case stallEnded <- struct{}{}:
-					default:
+					{
+						var sel1 int
+						dst.Select(dstworld.Real(),
+							dst.OnSend(stallEnded, struct{}{}, func() { sel1 = 1 }),
+							dst.Default(func() { sel1 = 2 }),
+						)
+						switch sel1 {
+						case 1:
+						case 2:
+						default:
+							panic("dstmigrate: no select case ran")
+						}
 					}
 				},
 			}
@@ -310,13 +320,13 @@ func TestWriteStallEvents(t *testing.T) {
 				// don't create too many memtables which would trigger a memtable write
 				// stall.
 				if !c.delayFlush {
-					<-ch
+					ch.Recv()
 				}
 				if strings.Contains(log.String(), c.expected) {
 					break
 				}
 			}
-			<-stallEnded
+			stallEnded.Recv()
 
 			events := log.String()
 			require.Contains(t, events, c.expected)
@@ -548,7 +558,7 @@ func TestSSTCorruptionEvent(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	for _, test := range []string{"missing-file", "missing-before-open", "meta-block-corruption", "data-block-corruption"} {
 		t.Run(test, func(t *testing.T) {
-			var mu sync.Mutex
+			var mu dst.Mutex
 			var events []DataCorruptionInfo
 			fs := vfs.NewMem()
 			opts := &Options{
@@ -627,7 +637,7 @@ func TestBlobCorruptionEvent(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	for _, test := range []string{"missing-file"} {
 		t.Run(test, func(t *testing.T) {
-			var mu sync.Mutex
+			var mu dst.Mutex
 			var events []DataCorruptionInfo
 			fs := vfs.NewMem()
 			opts := &Options{

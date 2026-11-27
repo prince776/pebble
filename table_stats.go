@@ -6,12 +6,14 @@ package pebble
 
 import (
 	"context"
+	"github.com/prince776/go-dst-kit/dst"
 	"time"
 
 	"github.com/cockroachdb/crlib/crmath"
 	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/keyspan/keyspanimpl"
@@ -51,7 +53,7 @@ import (
 
 func (d *DB) maybeCollectTableStatsLocked() {
 	if d.shouldCollectTableStatsLocked() {
-		go d.collectTableStats()
+		d.opts.World.Go(func() { d.collectTableStats() })
 	}
 }
 
@@ -139,7 +141,7 @@ func (d *DB) collectTableStats() bool {
 
 	maybeCompact := false
 	for _, c := range collected {
-		sanityCheckStats(c.TableMetadata, &c.TableStats, d.opts.Logger, "collected stats")
+		sanityCheckStats(d.opts.World, c.TableMetadata, &c.TableStats, d.opts.Logger, "collected stats")
 		c.TableMetadata.PopulateStats(&c.TableStats)
 		maybeCompact = maybeCompact || tableTombstoneCompensation(c.TableMetadata) > 0
 	}
@@ -777,6 +779,7 @@ func (d *DB) examineTablesBeneathTombstones(
 var lastSanityCheckStatsLog crtime.AtomicMono
 
 func sanityCheckStats(
+	w *dst.World,
 	meta *manifest.TableMetadata, stats *manifest.TableStats, logger Logger, info string,
 ) {
 	// Values for PointDeletionsBytesEstimate and RangeDeletionsBytesEstimate that
@@ -791,13 +794,13 @@ func sanityCheckStats(
 				redact.Safe(stats.PointDeletionsBytesEstimate),
 				redact.Safe(stats.RangeDeletionsBytesEstimate)))
 		}
-		if v := lastSanityCheckStatsLog.Load(); v == 0 || v.Elapsed() > 30*time.Second {
+		if v := lastSanityCheckStatsLog.Load(); v == 0 || dstworld.MonoElapsed(w, v) > 30*time.Second {
 			logger.Errorf("%s: table %s has extreme deletion bytes estimates: point=%d range=%d",
 				info, meta.TableNum,
 				redact.Safe(stats.PointDeletionsBytesEstimate),
 				redact.Safe(stats.RangeDeletionsBytesEstimate),
 			)
-			lastSanityCheckStatsLog.Store(crtime.NowMono())
+			lastSanityCheckStatsLog.Store(dstworld.NowMono(w))
 		}
 	}
 }

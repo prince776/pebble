@@ -8,14 +8,15 @@ import (
 	"context"
 	"runtime/pprof"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/metrics"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // DiskFreeSpaceFn returns the current amount of free space on the disk in
@@ -47,13 +48,14 @@ type DeleteFn func(of ObsoleteFile, jobID int)
 // DeletePacer is safe for concurrent use. It must be created with Open() and
 // closed with Close().
 type DeletePacer struct {
+	world           *dst.World
 	opts            Options
 	diskFreeSpaceFn DiskFreeSpaceFn
 	deleteFn        DeleteFn
 	logger          base.Logger
 
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 
 		queue             []queueEntry
 		queuedPacingBytes uint64
@@ -62,14 +64,14 @@ type DeletePacer struct {
 		queuedHistory history
 		metrics       Metrics
 		// deletedCond is signaled when we delete a file; used by WaitForTesting().
-		deletedCond sync.Cond
+		deletedCond dst.Cond
 		closed      bool
 	}
 	// notifyCh is used to wake up the background goroutine. Used when new files
 	// are enqueued, and on Close().
-	notifyCh chan struct{}
+	notifyCh dst.Chan[struct{}]
 	// waitGroup is used in Close() to wait for the background goroutine to exit.
-	waitGroup sync.WaitGroup
+	waitGroup dst.WaitGroup
 }
 
 // RecentRateWindow is the timeframe over which we smooth out deletion bursts.
@@ -91,24 +93,26 @@ const maxQueueSize = 1000
 // Open creates a DeletePacer and starts its background goroutine.
 // The DeletePacer must be Close()d.
 func Open(
-	opts Options, logger base.Logger, diskFreeSpaceFn DiskFreeSpaceFn, deleteFn DeleteFn,
+	w *dst.World, opts Options, logger base.Logger, diskFreeSpaceFn DiskFreeSpaceFn, deleteFn DeleteFn,
 ) *DeletePacer {
 	opts.EnsureDefaults()
 	dp := &DeletePacer{
+		world:           w,
 		opts:            opts,
 		logger:          logger,
 		diskFreeSpaceFn: diskFreeSpaceFn,
 		deleteFn:        deleteFn,
-		notifyCh:        make(chan struct{}, 1),
+		notifyCh:        dst.MakeChan[struct{}](w, 1),
 	}
-	dp.mu.queuedHistory.Init(crtime.NowMono(), RecentRateWindow)
+	dp.mu.queuedHistory.Init(dstworld.NowMono(w), RecentRateWindow)
 	dp.mu.deletedCond.L = &dp.mu.Mutex
 	dp.waitGroup.Add(1)
-	go func() {
+	w.Go(func() {
 		pprof.Do(context.Background(), pprof.Labels("pebble", "gc"), func(context.Context) {
 			dp.mainLoop()
 		})
-	}()
+	})
+
 	return dp
 }
 
@@ -125,9 +129,18 @@ func (dp *DeletePacer) Close() {
 	dp.mu.Lock()
 	dp.mu.closed = true
 	dp.mu.Unlock()
-	select {
-	case dp.notifyCh <- struct{}{}:
-	default:
+	{
+		var sel1 int
+		dst.Select(dstworld.Or(dp.world),
+			dst.OnSend(dp.notifyCh, struct{}{}, func() { sel1 = 1 }),
+			dst.Default(func() { sel1 = 2 }),
+		)
+		switch sel1 {
+		case 1:
+		case 2:
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 	dp.waitGroup.Wait()
 }
@@ -148,10 +161,10 @@ func (dp *DeletePacer) Close() {
 func (dp *DeletePacer) mainLoop() {
 	defer dp.waitGroup.Done()
 
-	timer := time.NewTimer(time.Duration(0))
+	timer := dstworld.Or(dp.world).NewTimer(time.Duration(0))
 	defer timer.Stop()
 
-	rateCalc := makeRateCalculator(&dp.opts, dp.diskFreeSpaceFn, crtime.NowMono())
+	rateCalc := makeRateCalculator(&dp.opts, dp.diskFreeSpaceFn, dstworld.NowMono(dstworld.Or(dp.world)))
 
 	var lastMaxQueueLog crtime.Mono
 	dp.mu.Lock()
@@ -160,7 +173,7 @@ func (dp *DeletePacer) mainLoop() {
 		if dp.mu.closed && len(dp.mu.queue) == 0 {
 			return
 		}
-		now := crtime.NowMono()
+		now := dstworld.NowMono(dstworld.Or(dp.world))
 		disablePacing := dp.mu.closed
 		if len(dp.mu.queue) > maxQueueSize {
 			// The queue is getting out of hand; disable pacing.
@@ -181,7 +194,7 @@ func (dp *DeletePacer) mainLoop() {
 		case len(dp.mu.queue) == 0:
 			// Nothing to do.
 			dp.mu.Unlock()
-			<-dp.notifyCh
+			dp.notifyCh.Recv()
 			dp.mu.Lock()
 
 		case rateCalc.InDebt():
@@ -192,10 +205,19 @@ func (dp *DeletePacer) mainLoop() {
 			// rate (and check if we're running low on free space).
 			waitTime = min(waitTime, 10*time.Second)
 			timer.Reset(waitTime)
-			select {
-			case <-timer.C:
-			case <-dp.notifyCh:
-				timer.Stop()
+			{
+				var sel2 int
+				dst.Select(dstworld.Or(dp.world),
+					dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel2 = 1 }),
+					dst.OnRecv(dp.notifyCh, func(_ struct{}, _ bool) { sel2 = 2 }),
+				)
+				switch sel2 {
+				case 1:
+				case 2:
+					timer.Stop()
+				default:
+					panic("dstmigrate: no select case ran")
+				}
 			}
 			dp.mu.Lock()
 
@@ -229,7 +251,7 @@ func (dp *DeletePacer) Enqueue(jobID int, files ...ObsoleteFile) {
 		}
 		return
 	}
-	now := crtime.NowMono()
+	now := dstworld.NowMono(dstworld.Or(dp.world))
 	for _, file := range files {
 		if b := file.pacingBytes(); b > 0 {
 			dp.mu.queuedPacingBytes += b
@@ -246,9 +268,18 @@ func (dp *DeletePacer) Enqueue(jobID int, files ...ObsoleteFile) {
 			JobID:        jobID,
 		})
 	}
-	select {
-	case dp.notifyCh <- struct{}{}:
-	default:
+	{
+		var sel3 int
+		dst.Select(dstworld.Or(dp.world),
+			dst.OnSend(dp.notifyCh, struct{}{}, func() { sel3 = 1 }),
+			dst.Default(func() { sel3 = 2 }),
+		)
+		switch sel3 {
+		case 1:
+		case 2:
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 }
 

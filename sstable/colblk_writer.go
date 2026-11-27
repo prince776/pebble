@@ -8,9 +8,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"math"
 	"slices"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -25,6 +25,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/rowblk"
 	"github.com/cockroachdb/pebble/sstable/tieredmeta"
 	"github.com/cockroachdb/pebble/sstable/valblk"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // RawColumnWriter is a sstable RawWriter that writes sstables with
@@ -98,8 +99,8 @@ type RawColumnWriter struct {
 	}
 
 	writeQueue struct {
-		wg  sync.WaitGroup
-		ch  chan block.OwnedPhysicalBlock
+		wg  dst.WaitGroup
+		ch  dst.Chan[block.OwnedPhysicalBlock]
 		err error
 	}
 	layout layoutWriter
@@ -185,9 +186,9 @@ func newColumnarWriter(
 	w.props.KeySchemaName = o.KeySchema.Name
 	w.props.MergerName = o.MergerName
 
-	w.writeQueue.ch = make(chan block.OwnedPhysicalBlock)
+	w.writeQueue.ch = dst.MakeChan[block.OwnedPhysicalBlock](dstworld.Or(o.World), 0)
 	w.cpuMeasurer = cpuMeasurer
-	w.writeQueue.wg.Go(w.drainWriteQueue)
+	w.writeQueue.wg.Go(dstworld.Or(o.World), w.drainWriteQueue)
 
 	return w
 }
@@ -851,7 +852,7 @@ func (w *RawColumnWriter) enqueuePhysicalBlock(
 		Length: uint64(pb.Length().WithoutTrailer()),
 	}
 	w.queuedDataSize += dataBlockHandle.Length + block.TrailerLen
-	w.writeQueue.ch <- pb
+	w.writeQueue.ch.Send(pb)
 
 	var err error
 	w.blockPropsEncoder.resetProps()
@@ -1006,7 +1007,7 @@ func (w *RawColumnWriter) flushBufferedIndexBlocks() (rootIndex block.Handle, er
 func (w *RawColumnWriter) drainWriteQueue() {
 	// Call once to initialize the CPU measurer.
 	w.cpuMeasurer.MeasureCPU(base.CompactionGoroutineSSTableSecondary)
-	for pb := range w.writeQueue.ch {
+	for pb := range w.writeQueue.ch.All() {
 		if _, err := w.layout.WritePrecompressedDataBlock(pb); err != nil {
 			w.writeQueue.err = err
 		}
@@ -1047,7 +1048,7 @@ func (w *RawColumnWriter) Close() (err error) {
 	// writing data blocks to disk knows to exit. Any subsequent blocks (eg,
 	// index, metadata, range key, etc) will be written by the goroutine that
 	// called Close.
-	close(w.writeQueue.ch)
+	w.writeQueue.ch.Close()
 	w.writeQueue.wg.Wait()
 	// If the write queue encountered any errors while writing out data blocks,
 	// it's stored in w.writeQueue.err.

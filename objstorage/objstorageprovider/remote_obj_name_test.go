@@ -6,10 +6,10 @@ package objstorageprovider
 
 import (
 	"fmt"
-	"math/rand/v2"
 	"testing"
 
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/stretchr/testify/require"
 )
@@ -18,12 +18,12 @@ func TestSharedObjectNames(t *testing.T) {
 	t.Run("crosscheck", func(t *testing.T) {
 		for it := 0; it < 100; it++ {
 			var meta objstorage.ObjectMetadata
-			meta.DiskFileNum = base.DiskFileNum(rand.IntN(100000))
-			meta.FileType = supportedFileTypes[rand.Int()%len(supportedFileTypes)]
-			meta.Remote.CreatorID = objstorage.CreatorID(rand.Int64())
-			meta.Remote.CreatorFileNum = base.DiskFileNum(rand.IntN(100000))
-			if rand.IntN(4) == 0 {
-				meta.Remote.CustomObjectName = fmt.Sprintf("foo-%d.sst", rand.IntN(10000))
+			meta.DiskFileNum = base.DiskFileNum(dstworld.Real().Rand().IntN(100000))
+			meta.FileType = supportedFileTypes[dstworld.Real().Rand().Int()%len(supportedFileTypes)]
+			meta.Remote.CreatorID = objstorage.CreatorID(dstworld.Real().Rand().Int64())
+			meta.Remote.CreatorFileNum = base.DiskFileNum(dstworld.Real().Rand().IntN(100000))
+			if dstworld.Real().Rand().IntN(4) == 0 {
+				meta.Remote.CustomObjectName = fmt.Sprintf("foo-%d.sst", dstworld.Real().Rand().IntN(10000))
 			}
 
 			obj := remoteObjectName(meta)
@@ -36,7 +36,7 @@ func TestSharedObjectNames(t *testing.T) {
 
 			require.Equal(t, expObj+".ref.", sharedObjectRefPrefix(meta))
 
-			refCreatorID := objstorage.CreatorID(rand.Int64())
+			refCreatorID := objstorage.CreatorID(dstworld.Real().Rand().Int64())
 			refObj := sharedObjectRefName(meta, refCreatorID, meta.DiskFileNum)
 			expRefObj := fmt.Sprintf("%s.ref.%s.%s", expObj, refCreatorID, meta.DiskFileNum)
 			require.Equal(t, refObj, expRefObj)

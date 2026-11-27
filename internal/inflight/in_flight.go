@@ -14,12 +14,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/crlib/crsync"
 	"github.com/cockroachdb/crlib/crtime"
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/puzpuzpuz/xsync/v3"
 )
 
@@ -51,6 +52,7 @@ import (
 // function is called every 1 minute with a human‑readable dump that deduplicates
 // by Start() stack trace and shows the oldest occurrence per trace.
 type Tracker struct {
+	world *dst.World
 	// The tracker has a fixed number of shards to reduce contention on
 	// Start/Stop. The first byte of Handle identifies the shard that was used
 	// during Start().
@@ -61,10 +63,10 @@ type Tracker struct {
 	handleCounters []handleCounter
 
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		// timer is non-nil if this tracker was created with NewPollingTracker() and
 		// hasn't been closed yet.
-		timer *time.Timer
+		timer *dst.Timer
 	}
 }
 
@@ -98,13 +100,15 @@ func NewTracker() *Tracker {
 //
 // The tracker must be closed with Close() when no longer needed.
 func NewPollingTracker(
+	w *dst.World,
 	pollInterval time.Duration, maxAge time.Duration, reportFn ReportFn,
 ) *Tracker {
 	t := newTracker(crsync.NumShards())
+	t.world = w
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.mu.timer = time.AfterFunc(pollInterval, func() {
+	t.mu.timer = w.AfterFunc(pollInterval, func() {
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		if t.mu.timer == nil {
@@ -141,7 +145,7 @@ func (t *Tracker) Start() Handle {
 	// high byte, making Stop an O(1) operation on the right shard without a
 	// lookup.
 	var e entry
-	e.startTime = crtime.NowMono()
+	e.startTime = dstworld.NowMono(dstworld.Or(t.world))
 	runtime.Callers(2, e.stack[:])
 	shardIdx := crsync.CPUBiasedInt() % len(t.maps)
 	h := Handle(t.handleCounters[shardIdx].Add(1))
@@ -170,7 +174,7 @@ func (t *Tracker) Report(threshold time.Duration) string {
 		oldestStartTime crtime.Mono
 		occurrences     int
 	}
-	now := crtime.NowMono()
+	now := dstworld.NowMono(dstworld.Or(t.world))
 	cutoff := now - crtime.Mono(threshold)
 	// We deduplicate stack traces in the report. For each stack, we mention the
 	// number of long-running operations and the oldest operation time.

@@ -5,10 +5,11 @@
 package metricsutil
 
 import (
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/crlib/crtime"
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // NewWindow creates a new Window instance, which maintains a sliding window of
@@ -25,8 +26,8 @@ import (
 //	currentMetrics := retrieveCurrentMetrics()
 //	prevMetrics, prevTime := w.TenMinutesAgo()
 //	fmt.Printf("statistics over last %s: %s\n", prevTime.Elapsed(), currentMetrics.Subtract(prevMetrics))
-func NewWindow[M any](collectFn CollectFn[M]) *Window[M] {
-	return &Window[M]{collectFn: collectFn}
+func NewWindow[M any](w *dst.World, collectFn CollectFn[M]) *Window[M] {
+	return &Window[M]{world: dstworld.Or(w), collectFn: collectFn}
 }
 
 // CollectFn is a function used to collect the current metrics.
@@ -37,16 +38,17 @@ type CollectFn[M any] func() M
 // ago. These metrics can be used against the current metrics to get statistics
 // for these recent timeframes.
 type Window[M any] struct {
+	world     *dst.World
 	collectFn CollectFn[M]
 	mu        struct {
-		sync.Mutex
+		dst.Mutex
 		running   bool
 		startTime crtime.Mono
 		nextA     crtime.Mono
 		ringA     ring[M]
 		nextB     crtime.Mono
 		ringB     ring[M]
-		timer     *time.Timer
+		timer     *dst.Timer
 	}
 }
 
@@ -84,14 +86,14 @@ func (w *Window[M]) Start() {
 	w.mu.running = true
 	// Initialize both rings. We do this in a separate goroutine in case the
 	// caller is holding a lock that the collect function uses as well.
-	go func() {
+	dstworld.Or(w.world).Go(func() {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		if !w.mu.running {
 			// We were stopped before we got here.
 			return
 		}
-		w.mu.startTime = crtime.NowMono()
+		w.mu.startTime = dstworld.NowMono(dstworld.Or(w.world))
 		w.mu.nextA = w.mu.startTime + crtime.Mono(tickA)
 		w.mu.nextB = w.mu.startTime + crtime.Mono(tickB)
 		m := w.collectFn()
@@ -99,8 +101,9 @@ func (w *Window[M]) Start() {
 		w.mu.ringB.Add(m, w.mu.startTime)
 		// We prefer to use a timer instead of a ticker and goroutine to avoid yet
 		// another goroutine showing up in goroutine dumps.
-		w.mu.timer = time.AfterFunc(tickA, w.tick)
-	}()
+		w.mu.timer = dstworld.Or(w.world).AfterFunc(tickA, w.tick)
+	})
+
 }
 
 // Stop background collection of metrics and wait for any in-progress collection
@@ -124,7 +127,7 @@ func (w *Window[M]) tick() {
 		return
 	}
 	m := w.collectFn()
-	now := crtime.NowMono()
+	now := dstworld.NowMono(dstworld.Or(w.world))
 	for w.mu.nextA <= now {
 		w.mu.ringA.Add(m, now)
 		w.mu.nextA += crtime.Mono(tickA)

@@ -12,7 +12,6 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,10 +19,12 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -130,7 +131,7 @@ func TestFailoverWriter(t *testing.T) {
 				n := w.q.length()
 				require.LessOrEqual(t, qlen, n)
 				if qlen != n {
-					time.Sleep(10 * time.Millisecond)
+					dstworld.Real().Sleep(10 * time.Millisecond)
 				} else {
 					return
 				}
@@ -156,20 +157,29 @@ func TestFailoverWriter(t *testing.T) {
 		}
 		var nextWALNum NumWAL
 		queueSemChanCap := 100
-		queueSemChan := make(chan struct{}, queueSemChanCap)
+		queueSemChan := dst.MakeChan[struct{}](dstworld.Real(), queueSemChanCap)
 		countSem := func() int {
-			return queueSemChanCap - len(queueSemChan)
+			return queueSemChanCap - queueSemChan.Len()
 		}
 		var stopper *stopper
-		var logWriterCreated chan struct{}
+		var logWriterCreated dst.Chan[struct{}]
 		var syncs []SyncOptions
 		resetStateAfterClose := func(t *testing.T) {
 			done := false
 			for !done {
-				select {
-				case <-queueSemChan:
-				default:
-					done = true
+				{
+					var sel1 int
+					dst.Select(dstworld.Real(),
+						dst.OnRecv(queueSemChan, func(_ struct{}, _ bool) { sel1 = 1 }),
+						dst.Default(func() { sel1 = 2 }),
+					)
+					switch sel1 {
+					case 1:
+					case 2:
+						done = true
+					default:
+						panic("dstmigrate: no select case ran")
+					}
 				}
 			}
 			syncs = nil
@@ -180,7 +190,7 @@ func TestFailoverWriter(t *testing.T) {
 		var (
 			closeSemCount int
 			closeErr      error
-			closeWG       *sync.WaitGroup
+			closeWG       *dst.WaitGroup
 			closeOffset   int64
 		)
 		datadriven.RunTest(t, path,
@@ -206,12 +216,13 @@ func TestFailoverWriter(t *testing.T) {
 					if closeKind == waitForCloseToFinish {
 						closeWG.Wait()
 					} else if closeKind == closeAsync {
-						closeWG = &sync.WaitGroup{}
+						closeWG = &dst.WaitGroup{}
 						closeWG.Add(1)
-						go func() {
+						dstworld.Real().Go(func() {
 							closeOffset, closeErr = w.Close()
 							closeWG.Done()
-						}()
+						})
+
 						return ""
 					} else if closeKind == closeSync {
 						closeOffset, closeErr = w.Close()
@@ -263,7 +274,7 @@ func TestFailoverWriter(t *testing.T) {
 					wn := nextWALNum
 					nextWALNum++
 					var err error
-					stopper = newStopper()
+					stopper = newStopper(dstworld.Real())
 					numCreateCalls := 0
 					testLogCreator := simpleLogCreator
 					if firstCallInitialFileSize > 0 {
@@ -278,7 +289,7 @@ func TestFailoverWriter(t *testing.T) {
 							return f, initialFileSize, err
 						}
 					}
-					logWriterCreated = make(chan struct{}, 100)
+					logWriterCreated = dst.MakeChan[struct{}](dstworld.Real(), 100)
 					w, err = newFailoverWriter(failoverWriterOpts{
 						wn:                          wn,
 						timeSource:                  defaultTime{},
@@ -294,7 +305,7 @@ func TestFailoverWriter(t *testing.T) {
 					}, testDirs[dirIndex])
 					require.NoError(t, err)
 					if !noWaitForLogWriterCreation {
-						<-logWriterCreated
+						logWriterCreated.Recv()
 					}
 				}
 				switch td.Cmd {
@@ -352,13 +363,13 @@ func TestFailoverWriter(t *testing.T) {
 					var doSync bool
 					td.ScanArgs(t, "sync", &doSync)
 					if doSync {
-						wg := &sync.WaitGroup{}
+						wg := &dst.WaitGroup{}
 						wg.Add(1)
 						synco = SyncOptions{
 							Done: wg,
 							Err:  new(error),
 						}
-						queueSemChan <- struct{}{}
+						queueSemChan.Send(struct{}{})
 					}
 					syncs = append(syncs, synco)
 					var value string
@@ -387,7 +398,7 @@ func TestFailoverWriter(t *testing.T) {
 					err := w.switchToNewDir(testDirs[dirIndex])
 					if err == nil {
 						if !noWaitForLogWriterCreation {
-							<-logWriterCreated
+							logWriterCreated.Recv()
 						}
 						return "ok"
 					}
@@ -411,7 +422,7 @@ func TestFailoverWriter(t *testing.T) {
 					if td.HasArg("none") {
 						expectedOngoing = false
 					}
-					time.Sleep(5 * time.Millisecond)
+					dstworld.Real().Sleep(5 * time.Millisecond)
 					var d time.Duration
 					returnStr := func() string {
 						if d > 0 {
@@ -425,7 +436,7 @@ func TestFailoverWriter(t *testing.T) {
 						if (d > 0) == expectedOngoing {
 							return returnStr()
 						}
-						time.Sleep(5 * time.Millisecond)
+						dstworld.Real().Sleep(5 * time.Millisecond)
 					}
 					return returnStr()
 
@@ -468,7 +479,7 @@ func TestFailoverWriter(t *testing.T) {
 					return ""
 
 				case "sleep":
-					time.Sleep(time.Millisecond)
+					dstworld.Real().Sleep(time.Millisecond)
 					return ""
 
 				default:
@@ -481,7 +492,7 @@ func TestFailoverWriter(t *testing.T) {
 type blockingFS struct {
 	vfs.FS
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		conf map[string]confAndState
 	}
 }
@@ -490,7 +501,7 @@ type blockingConf uint32
 
 type confAndState struct {
 	blockingConf
-	block chan struct{}
+	block dst.Chan[struct{}]
 }
 
 const (
@@ -517,7 +528,7 @@ func (fs *blockingFS) setConf(baseFilename string, conf blockingConf) {
 	defer fs.mu.Unlock()
 	cs, ok := fs.mu.conf[baseFilename]
 	if ok {
-		close(cs.block)
+		cs.block.Close()
 	}
 	if conf == 0 {
 		delete(fs.mu.conf, baseFilename)
@@ -525,11 +536,11 @@ func (fs *blockingFS) setConf(baseFilename string, conf blockingConf) {
 	}
 	fs.mu.conf[baseFilename] = confAndState{
 		blockingConf: conf,
-		block:        make(chan struct{}),
+		block:        dst.MakeChan[struct{}](dstworld.Real(), 0),
 	}
 }
 
-func (fs *blockingFS) waitForBlockAndUnblock(baseFilename string) chan<- struct{} {
+func (fs *blockingFS) waitForBlockAndUnblock(baseFilename string) dst.Chan[struct{}] {
 	fs.mu.Lock()
 	cs, ok := fs.mu.conf[baseFilename]
 	if !ok {
@@ -544,7 +555,7 @@ func (fs *blockingFS) maybeBlock(baseFilename string, op blockingConf) {
 	cs, ok := fs.mu.conf[baseFilename]
 	fs.mu.Unlock()
 	if ok && cs.blockingConf&op != 0 {
-		<-cs.block
+		cs.block.Recv()
 	}
 }
 
@@ -605,7 +616,7 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 
 	seed := *seed
 	if seed == 0 {
-		seed = time.Now().UnixNano()
+		seed = dstworld.Real().Now().UnixNano()
 		t.Logf("seed: %d", seed)
 	}
 	rng := rand.New(rand.NewPCG(0, uint64(seed)))
@@ -643,9 +654,9 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 	for i := 0; i < numLogWriters; i++ {
 		bFS.setConf(makeLogFilename(0, LogNameIndex(i)), blockingWrite)
 	}
-	stopper := newStopper()
-	logWriterCreated := make(chan struct{}, 100)
-	queueSemChan := make(chan struct{}, len(records))
+	stopper := newStopper(dstworld.Real())
+	logWriterCreated := dst.MakeChan[struct{}](dstworld.Real(), 100)
+	queueSemChan := dst.MakeChan[struct{}](dstworld.Real(), len(records))
 	dirIndex := 0
 	ww, err := newFailoverWriter(failoverWriterOpts{
 		wn:                          0,
@@ -661,10 +672,10 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 		writeWALSyncOffsets:         func() bool { return false },
 	}, dirs[dirIndex])
 	require.NoError(t, err)
-	wg := &sync.WaitGroup{}
+	wg := &dst.WaitGroup{}
 	switchInterval := len(records) / 4
 	for i := 0; i < len(records); i++ {
-		queueSemChan <- struct{}{}
+		queueSemChan.Send(struct{}{})
 		wg.Add(1)
 		synco := SyncOptions{Done: wg, Err: new(error)}
 		_, err := ww.WriteRecord(records[i], synco, nil)
@@ -674,10 +685,10 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 			ww.switchToNewDir(dirs[dirIndex])
 			// switchToNewDir does not synchronously create the new writer, so wait
 			// until the writer is created.
-			<-logWriterCreated
+			logWriterCreated.Recv()
 		}
 	}
-	time.Sleep(5 * time.Millisecond)
+	dstworld.Real().Sleep(5 * time.Millisecond)
 	for i := range numLogWriters {
 		bFS.setConf(makeLogFilename(0, LogNameIndex(i)), 0)
 	}
@@ -686,12 +697,12 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 	wg.Wait()
 	func() {
 		for range 100 {
-			if len(queueSemChan) == 0 {
+			if queueSemChan.Len() == 0 {
 				return
 			}
-			time.Sleep(100 * time.Millisecond)
+			dstworld.Real().Sleep(100 * time.Millisecond)
 		}
-		require.Equal(t, 0, len(queueSemChan))
+		require.Equal(t, 0, queueSemChan.Len())
 	}()
 	type indexInterval struct {
 		first, last int
@@ -746,7 +757,7 @@ func randStr(fill []byte, rng *rand.Rand) {
 func TestFailoverWriterManyRecords(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	stopper := newStopper()
+	stopper := newStopper(dstworld.Real())
 	memFS := vfs.NewMem()
 	f, err := memFS.OpenDir("")
 	require.NoError(t, err)
@@ -768,7 +779,7 @@ func TestFailoverWriterManyRecords(t *testing.T) {
 	require.NoError(t, err)
 	var buf [1]byte
 	const count = 4 * initialBufferLen
-	wg := &sync.WaitGroup{}
+	wg := &dst.WaitGroup{}
 	wg.Add(count)
 	for range count {
 		_, err := w.WriteRecord(buf[:], SyncOptions{Done: wg, Err: new(error)}, nil)

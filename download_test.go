@@ -15,11 +15,13 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -100,16 +102,16 @@ func TestDownloadTask(t *testing.T) {
 			var buf strings.Builder
 			maxConcurrentDownloads := 1
 			td.MaybeScanArgs(t, "max-concurrent-downloads", &maxConcurrentDownloads)
-			task.testing.launchDownloadCompaction = func(f *manifest.TableMetadata) (chan error, bool) {
-				ch := make(chan error, 1)
+			task.testing.launchDownloadCompaction = func(f *manifest.TableMetadata) (dst.Chan[error], bool) {
+				ch := dst.MakeChan[error](dstworld.Real(), 1)
 				if td.HasArg("fail") {
 					fmt.Fprintf(&buf, "launching download for %s and cancelling it\n", f.TableNum)
-					ch <- ErrCancelledCompaction
+					ch.Send(ErrCancelledCompaction)
 				} else {
 					fmt.Fprintf(&buf, "downloading %s\n", f.TableNum)
 					f.Virtual = false
 					f.TableBacking.DiskFileNum = base.DiskFileNum(f.TableNum)
-					ch <- nil
+					ch.Send(nil)
 				}
 				return ch, true
 			}

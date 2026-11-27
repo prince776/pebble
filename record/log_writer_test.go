@@ -10,19 +10,19 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/rand/v2"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/cockroachdb/pebble/vfs/vfstest"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prometheus/client_golang/prometheus"
 	prometheusgo "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -41,23 +41,23 @@ func TestSyncQueue(t *testing.T) {
 	var q syncQueue
 	var closed atomic.Bool
 
-	var flusherWG sync.WaitGroup
-	flusherWG.Go(func() {
+	var flusherWG dst.WaitGroup
+	flusherWG.Go(dstworld.Real(), func() {
 		for {
 			if closed.Load() {
 				return
 			}
 			head, tail, _ := q.load()
-			q.pop(head, tail, nil, nil)
+			q.pop(head, tail, nil, dst.Chan[struct{}]{})
 		}
 	})
 
-	var commitMu sync.Mutex
-	var doneWG sync.WaitGroup
+	var commitMu dst.Mutex
+	var doneWG dst.WaitGroup
 	for range SyncConcurrency {
-		doneWG.Go(func() {
+		doneWG.Go(dstworld.Real(), func() {
 			for range 1000 {
-				wg := &sync.WaitGroup{}
+				wg := &dst.WaitGroup{}
 				wg.Add(1)
 				// syncQueue is a single-producer, single-consumer queue. We need to
 				// provide mutual exclusion on the producer side.
@@ -75,7 +75,7 @@ func TestSyncQueue(t *testing.T) {
 }
 
 func TestFlusherCond(t *testing.T) {
-	var mu sync.Mutex
+	var mu dst.Mutex
 	var c flusherCond
 	var closed bool
 
@@ -83,8 +83,8 @@ func TestFlusherCond(t *testing.T) {
 	c.init(&mu, psq)
 	q := &psq.syncQueue
 
-	var flusherWG sync.WaitGroup
-	flusherWG.Go(func() {
+	var flusherWG dst.WaitGroup
+	flusherWG.Go(dstworld.Real(), func() {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -100,20 +100,20 @@ func TestFlusherCond(t *testing.T) {
 			}
 
 			head, tail, _ := q.load()
-			q.pop(head, tail, nil, nil)
+			q.pop(head, tail, nil, dst.Chan[struct{}]{})
 		}
 	})
 
-	var commitMu sync.Mutex
+	var commitMu dst.Mutex
 	// NB: we're testing with low concurrency here, because what we want to
 	// stress is that signalling of the flusherCond works
 	// correctly. Specifically, we want to make sure that a signal is "lost",
 	// causing the test to wedge.
-	var doneWG sync.WaitGroup
+	var doneWG dst.WaitGroup
 	for range 2 {
-		doneWG.Go(func() {
+		doneWG.Go(dstworld.Real(), func() {
 			for range 10000 {
-				wg := &sync.WaitGroup{}
+				wg := &dst.WaitGroup{}
 				wg.Add(1)
 				// syncQueue is a single-producer, single-consumer queue. We need to
 				// provide mutual exclusion on the producer side.
@@ -146,7 +146,7 @@ func TestSyncError(t *testing.T) {
 
 	syncRecord := func() {
 		var syncErr error
-		var syncWG sync.WaitGroup
+		var syncWG dst.WaitGroup
 		syncWG.Add(1)
 		_, err = w.SyncRecord([]byte("hello"), &syncWG, &syncErr)
 		require.NoError(t, err)
@@ -188,7 +188,7 @@ func TestSyncRecord(t *testing.T) {
 
 	var syncErr error
 	for i := 0; i < 100000; i++ {
-		var syncWG sync.WaitGroup
+		var syncWG dst.WaitGroup
 		syncWG.Add(1)
 		offset, err := w.SyncRecord([]byte("hello"), &syncWG, &syncErr)
 		require.NoError(t, err)
@@ -205,18 +205,18 @@ func TestSyncRecord(t *testing.T) {
 
 func TestSyncRecordWithSignalChan(t *testing.T) {
 	f := &syncFile{}
-	semChan := make(chan struct{}, 5)
-	for i := 0; i < cap(semChan); i++ {
-		semChan <- struct{}{}
+	semChan := dst.MakeChan[struct{}](dstworld.Real(), 5)
+	for i := 0; i < semChan.Cap(); i++ {
+		semChan.Send(struct{}{})
 	}
 	w := NewLogWriter(f, 0, LogWriterConfig{
 		QueueSemChan:        semChan,
 		WriteWALSyncOffsets: func() bool { return false },
 	})
-	require.Equal(t, cap(semChan), len(semChan))
+	require.Equal(t, semChan.Cap(), semChan.Len())
 	var syncErr error
 	for i := 0; i < 5; i++ {
-		var syncWG sync.WaitGroup
+		var syncWG dst.WaitGroup
 		syncWG.Add(1)
 		_, err := w.SyncRecord([]byte("hello"), &syncWG, &syncErr)
 		require.NoError(t, err)
@@ -225,7 +225,7 @@ func TestSyncRecordWithSignalChan(t *testing.T) {
 		// The waitgroup is released before the channel is read, so wait if
 		// necessary.
 		require.Eventually(t, func() bool {
-			return cap(semChan)-(i+1) == len(semChan)
+			return semChan.Cap()-(i+1) == semChan.Len()
 		}, 10*time.Second, time.Millisecond)
 	}
 }
@@ -245,7 +245,7 @@ func (t *fakeTimer) Stop() bool {
 func try(initialSleep, maxTotalSleep time.Duration, f func() error) error {
 	totalSleep := time.Duration(0)
 	for d := initialSleep; ; d *= 2 {
-		time.Sleep(d)
+		dstworld.Real().Sleep(d)
 		totalSleep += d
 		if err := f(); err == nil || totalSleep >= maxTotalSleep {
 			return err
@@ -274,8 +274,8 @@ func TestMinSyncInterval(t *testing.T) {
 		return &timer
 	}
 
-	syncRecord := func(n int) *sync.WaitGroup {
-		wg := &sync.WaitGroup{}
+	syncRecord := func(n int) *dst.WaitGroup {
+		wg := &dst.WaitGroup{}
 		wg.Add(1)
 		_, err := w.SyncRecord(bytes.Repeat([]byte{'a'}, n), wg, new(error))
 		require.NoError(t, err)
@@ -291,7 +291,7 @@ func TestMinSyncInterval(t *testing.T) {
 	// Write a bunch of large records. The sync position should not change
 	// because we haven't triggered the timer. But note that the writes should
 	// not block either even though syncing isn't being done.
-	var wg *sync.WaitGroup
+	var wg *dst.WaitGroup
 	for i := 0; i < 100; i++ {
 		wg = syncRecord(10000)
 		if v := f.syncPos.Load(); startSyncPos != v {
@@ -346,8 +346,8 @@ func TestMinSyncIntervalClose(t *testing.T) {
 		return &timer
 	}
 
-	syncRecord := func(n int) *sync.WaitGroup {
-		wg := &sync.WaitGroup{}
+	syncRecord := func(n int) *dst.WaitGroup {
+		wg := &dst.WaitGroup{}
 		wg.Add(1)
 		_, err := w.SyncRecord(bytes.Repeat([]byte{'a'}, n), wg, new(error))
 		require.NoError(t, err)
@@ -366,8 +366,8 @@ func TestMinSyncIntervalClose(t *testing.T) {
 
 type syncFileWithWait struct {
 	f       syncFile
-	writeWG sync.WaitGroup
-	syncWG  sync.WaitGroup
+	writeWG dst.WaitGroup
+	syncWG  dst.WaitGroup
 }
 
 func (f *syncFileWithWait) Write(buf []byte) (int, error) {
@@ -432,7 +432,7 @@ func TestMetricsWithSync(t *testing.T) {
 		WriteWALSyncOffsets: func() bool { return false },
 		WALFileOpHistogram:  syncLatencyMicros,
 	})
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	wg.Add(100)
 	for i := 0; i < 100; i++ {
 		var syncErr error
@@ -441,13 +441,13 @@ func TestMetricsWithSync(t *testing.T) {
 	}
 
 	const syncLatency = 100 * time.Millisecond
-	go func() {
-		time.Sleep(syncLatency)
+	dstworld.Real().Go(func() {
+		dstworld.Real().Sleep(syncLatency)
 		// Unblock the flush loop. It may have run once or twice for these writes,
 		// plus may run one more time due to the Close, so up to 3 runs. So 100
 		// elements in the sync queue, spread over up to 3 runs.
 		f.syncWG.Done()
-	}()
+	})
 
 	// Close() will only return after flushing is finished.
 	require.NoError(t, w.Close())
@@ -527,10 +527,10 @@ func valueAtQuantileWindowed(histogram *prometheusgo.Histogram, q float64) float
 // TestQueueWALBlocks tests queueing many un-flushed WAL blocks when syncing is
 // blocked.
 func TestQueueWALBlocks(t *testing.T) {
-	blockWriteCh := make(chan struct{}, 1)
+	blockWriteCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
 	f := errorfs.WrapFile(vfstest.DiscardFile, errorfs.InjectorFunc(func(op errorfs.Op) error {
 		if op.Kind == errorfs.OpFileWrite {
-			<-blockWriteCh
+			blockWriteCh.Recv()
 		}
 		return nil
 	}))
@@ -547,7 +547,7 @@ func TestQueueWALBlocks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	close(blockWriteCh)
+	blockWriteCh.Close()
 	require.NoError(t, w.Close())
 
 	m := w.Metrics()
@@ -590,8 +590,8 @@ func TestPendingSyncsWithHighestSyncIndex(t *testing.T) {
 	const highestIndex = 100
 	testErr := errors.New("test error")
 	// Goroutine that pops.
-	var popDone sync.WaitGroup
-	popDone.Go(func() {
+	var popDone dst.WaitGroup
+	popDone.Go(dstworld.Real(), func() {
 		var poppedIndex int64
 		for poppedIndex != highestIndex {
 			if !q.empty() {
@@ -609,7 +609,7 @@ func TestPendingSyncsWithHighestSyncIndex(t *testing.T) {
 		}
 	})
 	// Goroutine that pushes.
-	go func() {
+	dstworld.Real().Go(func() {
 		// Already pushed 0, so start at index 1.
 		for i := 1; i <= highestIndex; i++ {
 			psi.Index = int64(i)
@@ -617,11 +617,12 @@ func TestPendingSyncsWithHighestSyncIndex(t *testing.T) {
 			// Randomly inject sleep, to allow pop to catch up, so that highestIndex
 			// doesn't overwrite everything. With this, we see some sparseness of
 			// indices in pops, but we get enough popped indices.
-			if rand.IntN(2) == 0 {
-				time.Sleep(time.Millisecond)
+			if dstworld.Real().Rand().IntN(2) == 0 {
+				dstworld.Real().Sleep(time.Millisecond)
 			}
 		}
-	}()
+	})
+
 	popDone.Wait()
 	latestValue := int64(NoSyncIndex)
 	for _, cbVal := range cbValues {
@@ -641,35 +642,44 @@ func TestSyncRecordGeneralized(t *testing.T) {
 	// Write two records, where the first one requests a sync. The callback
 	// should execute for both since the second is synced on close.
 	lastSync := int64(-1)
-	cbChan := make(chan struct{}, 2)
+	cbChan := dst.MakeChan[struct{}](dstworld.Real(), 2)
 	w := NewLogWriter(f, 0, LogWriterConfig{
 		ExternalSyncQueueCallback: func(doneSync PendingSyncIndex, err error) {
 			require.NoError(t, err)
 			require.Equal(t, lastSync+1, doneSync.Index)
 			lastSync++
-			cbChan <- struct{}{}
+			cbChan.Send(struct{}{})
 		},
 		WriteWALSyncOffsets: func() bool { return false },
 	})
 	offset, err := w.SyncRecordGeneralized([]byte("hello"), &PendingSyncIndex{})
 	require.NoError(t, err)
-	<-cbChan
+	cbChan.Recv()
 	require.Equal(t, offset, f.writePos.Load())
 	require.Equal(t, offset, f.syncPos.Load())
 
 	offset, err = w.SyncRecordGeneralized([]byte("world"), &PendingSyncIndex{Index: NoSyncIndex})
 	require.NoError(t, err)
-	time.Sleep(5 * time.Millisecond)
-	select {
-	case <-cbChan:
-		t.Fatalf("should not sync")
-	default:
+	dstworld.Real().Sleep(5 * time.Millisecond)
+	{
+		var sel1 int
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(cbChan, func(_ struct{}, _ bool) { sel1 = 1 }),
+			dst.Default(func() { sel1 = 2 }),
+		)
+		switch sel1 {
+		case 1:
+			t.Fatalf("should not sync")
+		case 2:
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 	if f.writePos.Load() == offset {
 		require.NotEqual(t, f.writePos.Load(), f.syncPos.Load())
 	}
 	require.NoError(t, w.CloseWithLastQueuedRecord(PendingSyncIndex{Index: 1}))
-	<-cbChan
+	cbChan.Recv()
 	require.Equal(t, int64(1), lastSync)
 	require.Equal(t, f.syncPos.Load(), f.writePos.Load())
 }
@@ -692,7 +702,7 @@ func TestSyncRecordGeneralizedWithCloseError(t *testing.T) {
 	// should execute for both since the second attempts to sync on close. The
 	// sync on close gets an error, so the callback has an error too.
 	lastSync := int64(-1)
-	cbChan := make(chan struct{}, 2)
+	cbChan := dst.MakeChan[struct{}](dstworld.Real(), 2)
 	w := NewLogWriter(f, 0, LogWriterConfig{
 		ExternalSyncQueueCallback: func(doneSync PendingSyncIndex, err error) {
 			if doneSync.Index == 1 {
@@ -702,13 +712,13 @@ func TestSyncRecordGeneralizedWithCloseError(t *testing.T) {
 			}
 			require.Equal(t, lastSync+1, doneSync.Index)
 			lastSync++
-			cbChan <- struct{}{}
+			cbChan.Send(struct{}{})
 		},
 		WriteWALSyncOffsets: func() bool { return false },
 	})
 	offset, err := w.SyncRecordGeneralized([]byte("hello"), &PendingSyncIndex{})
 	require.NoError(t, err)
-	<-cbChan
+	cbChan.Recv()
 	require.Equal(t, offset, f.writePos.Load())
 	require.Equal(t, offset, f.syncPos.Load())
 
@@ -716,17 +726,26 @@ func TestSyncRecordGeneralizedWithCloseError(t *testing.T) {
 	f.err = errorfs.ErrInjected
 	offset, err = w.SyncRecordGeneralized([]byte("world"), &PendingSyncIndex{Index: NoSyncIndex})
 	require.NoError(t, err)
-	time.Sleep(5 * time.Millisecond)
-	select {
-	case <-cbChan:
-		t.Fatalf("should not sync")
-	default:
+	dstworld.Real().Sleep(5 * time.Millisecond)
+	{
+		var sel2 int
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(cbChan, func(_ struct{}, _ bool) { sel2 = 1 }),
+			dst.Default(func() { sel2 = 2 }),
+		)
+		switch sel2 {
+		case 1:
+			t.Fatalf("should not sync")
+		case 2:
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 	if f.writePos.Load() == offset {
 		require.NotEqual(t, f.writePos.Load(), f.syncPos.Load())
 	}
 	require.Error(t, w.CloseWithLastQueuedRecord(PendingSyncIndex{Index: 1}))
-	<-cbChan
+	cbChan.Recv()
 	require.Equal(t, int64(1), lastSync)
 	require.Less(t, f.syncPos.Load(), f.writePos.Load())
 }
@@ -738,7 +757,7 @@ func writeWALSyncRecords(t *testing.T, numRecords int, recordSizes []int) *syncF
 	})
 	var syncErr error
 	for i := 0; i < numRecords; i++ {
-		var syncWG sync.WaitGroup
+		var syncWG dst.WaitGroup
 		syncWG.Add(1)
 		data := []byte(strings.Repeat(fmt.Sprintf("%d", i%10), recordSizes[i]))
 		offset, err := w.SyncRecord(data, &syncWG, &syncErr)
@@ -816,7 +835,7 @@ func TestWALSyncOffsetSimple(t *testing.T) {
 func TestWALSyncOffsetRandom(t *testing.T) {
 	recordSizes := []int{}
 	for i := 0; i < 1000; i++ {
-		recordSizes = append(recordSizes, 1+rand.IntN(blockSize-walSyncHeaderSize))
+		recordSizes = append(recordSizes, 1+dstworld.Real().Rand().IntN(blockSize-walSyncHeaderSize))
 	}
 	f := writeWALSyncRecords(t, len(recordSizes), recordSizes)
 	validateWALSyncRecords(t, &f.buffer)
@@ -834,10 +853,10 @@ func BenchmarkQueueWALBlocks(b *testing.B) {
 
 			for j := 0; j < b.N; j++ {
 				b.StopTimer()
-				blockWriteCh := make(chan struct{}, 1)
+				blockWriteCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
 				f := errorfs.WrapFile(vfstest.DiscardFile, errorfs.InjectorFunc(func(op errorfs.Op) error {
 					if op.Kind == errorfs.OpFileWrite {
-						<-blockWriteCh
+						blockWriteCh.Recv()
 					}
 					return nil
 				}))
@@ -854,7 +873,7 @@ func BenchmarkQueueWALBlocks(b *testing.B) {
 				b.StopTimer()
 
 				b.SetBytes(dataVolume)
-				close(blockWriteCh)
+				blockWriteCh.Close()
 				require.NoError(b, w.Close())
 			}
 		})

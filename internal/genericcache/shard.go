@@ -6,21 +6,23 @@ package genericcache
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 type shard[K Key, V any, InitOpts any] struct {
+	world  *dst.World
 	hits   atomic.Int64
 	misses atomic.Int64
 
 	capacity int
 
 	mu struct {
-		sync.RWMutex
+		dst.RWMutex
 		nodes map[K]*node[K, V]
 
 		handHot  *node[K, V]
@@ -32,17 +34,19 @@ type shard[K Key, V any, InitOpts any] struct {
 		sizeCold   int
 		sizeTest   int
 	}
-	releasingCh     chan *value[V]
-	releaseLoopExit sync.WaitGroup
+	releasingCh     dst.Chan[*value[V]]
+	releaseLoopExit dst.WaitGroup
 
 	initValueFn    InitValueFn[K, V, InitOpts]
 	releaseValueFn ReleaseValueFn[V]
 }
 
 func (s *shard[K, V, InitOpts]) Init(
+	w *dst.World,
 	capacity int, initValueFn InitValueFn[K, V, InitOpts], releaseValueFn ReleaseValueFn[V],
 ) {
 	*s = shard[K, V, InitOpts]{
+		world:          w,
 		capacity:       capacity,
 		initValueFn:    initValueFn,
 		releaseValueFn: releaseValueFn,
@@ -50,17 +54,17 @@ func (s *shard[K, V, InitOpts]) Init(
 
 	s.mu.nodes = make(map[K]*node[K, V])
 	s.mu.coldTarget = capacity
-	s.releasingCh = make(chan *value[V], 100)
+	s.releasingCh = dst.MakeChan[*value[V]](dstworld.Or(s.world), 100)
 	s.releaseLoopExit.Add(1)
-	go s.releaseLoop()
+	dstworld.Or(s.world).Go(func() { s.releaseLoop() })
 }
 
 // releaseLoop runs in the background for each shard, releasing values that are
 // pushed to releasingCh.
 func (s *shard[K, V, InitOpts]) releaseLoop() {
 	defer s.releaseLoopExit.Done()
-	for v := range s.releasingCh {
-		<-v.initialized
+	for v := range s.releasingCh.All() {
+		v.initialized.Recv()
 		if v.err == nil {
 			s.releaseValueFn(&v.v)
 		}
@@ -69,7 +73,7 @@ func (s *shard[K, V, InitOpts]) releaseLoop() {
 
 func (s *shard[K, V, InitOpts]) UnrefValue(v *value[V]) {
 	if v.refCount.Add(-1) == 0 {
-		s.releasingCh <- v
+		s.releasingCh.Send(v)
 	}
 }
 
@@ -143,24 +147,42 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 		// Fast path: check if already initialized without involving ctx.Done()
 		// to avoid the allocation overhead of reading ctx.Done() in the common
 		// case where the value is already ready.
-		select {
-		case <-v.initialized:
-			return v
-		default:
+		{
+			var sel1 int
+			dst.Select(dstworld.Or(s.world),
+				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel1 = 1 }),
+				dst.Default(func() { sel1 = 2 }),
+			)
+			switch sel1 {
+			case 1:
+				return v
+			case 2:
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 		// Slow path: value is still initializing; wait with cancellation.
-		select {
-		case <-v.initialized:
-			return v
-		case <-ctx.Done():
-			s.UnrefValue(v)
-			cancelled := &value[V]{
-				err:         ctx.Err(),
-				initialized: make(chan struct{}),
+		{
+			var sel2 int
+			dst.Select(dstworld.Or(s.world),
+				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel2 = 1 }),
+				dst.OnDone(ctx, func() { sel2 = 2 }),
+			)
+			switch sel2 {
+			case 1:
+				return v
+			case 2:
+				s.UnrefValue(v)
+				cancelled := &value[V]{
+					err:         ctx.Err(),
+					initialized: dst.MakeChan[struct{}](dstworld.Or(s.world), 0),
+				}
+				cancelled.refCount.Store(1)
+				cancelled.initialized.Close()
+				return cancelled
+			default:
+				panic("dstmigrate: no select case ran")
 			}
-			cancelled.refCount.Store(1)
-			close(cancelled.initialized)
-			return cancelled
 		}
 	}
 	s.mu.RUnlock()
@@ -185,23 +207,41 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 		s.hits.Add(1)
 		s.mu.Unlock()
 		// Same fast/slow path as the read-lock hit above.
-		select {
-		case <-v.initialized:
-			return v
-		default:
-		}
-		select {
-		case <-v.initialized:
-			return v
-		case <-ctx.Done():
-			s.UnrefValue(v)
-			cancelled := &value[V]{
-				err:         ctx.Err(),
-				initialized: make(chan struct{}),
+		{
+			var sel3 int
+			dst.Select(dstworld.Or(s.world),
+				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel3 = 1 }),
+				dst.Default(func() { sel3 = 2 }),
+			)
+			switch sel3 {
+			case 1:
+				return v
+			case 2:
+			default:
+				panic("dstmigrate: no select case ran")
 			}
-			cancelled.refCount.Store(1)
-			close(cancelled.initialized)
-			return cancelled
+		}
+		{
+			var sel4 int
+			dst.Select(dstworld.Or(s.world),
+				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel4 = 1 }),
+				dst.OnDone(ctx, func() { sel4 = 2 }),
+			)
+			switch sel4 {
+			case 1:
+				return v
+			case 2:
+				s.UnrefValue(v)
+				cancelled := &value[V]{
+					err:         ctx.Err(),
+					initialized: dst.MakeChan[struct{}](dstworld.Or(s.world), 0),
+				}
+				cancelled.refCount.Store(1)
+				cancelled.initialized.Close()
+				return cancelled
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 
 	default:
@@ -218,7 +258,7 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 	}
 
 	v := &value[V]{
-		initialized: make(chan struct{}),
+		initialized: dst.MakeChan[struct{}](dstworld.Or(s.world), 0),
 	}
 	// One ref count for the shard, one for the caller.
 	v.refCount.Store(2)
@@ -243,7 +283,7 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 			s.clearNode(n)
 		}
 	}
-	close(v.initialized)
+	v.initialized.Close()
 	return v
 }
 
@@ -365,7 +405,7 @@ func (s *shard[K, V, InitOpts]) Evict(key K) {
 		if v.refCount.Add(-1) != 0 {
 			panic(errors.AssertionFailedf("element has outstanding references"))
 		}
-		<-v.initialized
+		v.initialized.Recv()
 		if v.err == nil {
 			s.releaseValueFn(&v.v)
 		}
@@ -428,7 +468,7 @@ func (s *shard[K, V, InitOpts]) Close() {
 			if v.refCount.Add(-1) != 0 {
 				panic(errors.AssertionFailedf("element has outstanding references"))
 			}
-			s.releasingCh <- v
+			s.releasingCh.Send(v)
 		}
 		s.unlinkNode(n)
 	}
@@ -438,6 +478,6 @@ func (s *shard[K, V, InitOpts]) Close() {
 	s.mu.handCold = nil
 	s.mu.handTest = nil
 
-	close(s.releasingCh)
+	s.releasingCh.Close()
 	s.releaseLoopExit.Wait()
 }

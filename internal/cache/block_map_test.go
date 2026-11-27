@@ -10,9 +10,9 @@ import (
 	"math/rand/v2"
 	"runtime"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 )
 
 // The Pebble block cache can be configured with a capacity of GBs or 10s of
@@ -24,7 +24,7 @@ import (
 const benchSize = 32 * 1024
 
 func BenchmarkGoMapInsert(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	keys := make([]key, benchSize)
 	for i := range keys {
 		keys[i].fileNum = base.DiskFileNum(rng.Uint64N(1 << 20))
@@ -45,7 +45,7 @@ func BenchmarkGoMapInsert(b *testing.B) {
 }
 
 func BenchmarkSwissMapInsert(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	keys := make([]key, benchSize)
 	for i := range keys {
 		keys[i].fileNum = base.DiskFileNum(rng.Uint64N(1 << 20))
@@ -72,7 +72,7 @@ func BenchmarkSwissMapInsert(b *testing.B) {
 }
 
 func BenchmarkGoMapLookupHit(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	keys := make([]key, benchSize)
 	m := make(map[key]*entry, len(keys))
 	e := &entry{}
@@ -97,7 +97,7 @@ func BenchmarkGoMapLookupHit(b *testing.B) {
 }
 
 func BenchmarkSwissMapLookupHit(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	keys := make([]key, benchSize)
 	m := newBlockMap(len(keys))
 	e := &entry{}
@@ -125,7 +125,7 @@ func BenchmarkSwissMapLookupHit(b *testing.B) {
 }
 
 func BenchmarkGoMapLookupMiss(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	keys := make([]key, benchSize)
 	m := make(map[key]*entry, len(keys))
 	e := &entry{}
@@ -152,7 +152,7 @@ func BenchmarkGoMapLookupMiss(b *testing.B) {
 }
 
 func BenchmarkSwissMapLookupMiss(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	keys := make([]key, benchSize)
 	m := newBlockMap(len(keys))
 	e := &entry{}

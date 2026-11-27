@@ -7,13 +7,13 @@ package problemspans
 import (
 	"fmt"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/crlib/crtime"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // ByLevel maintains a set of spans (separated by LSM level) with expiration
@@ -25,7 +25,7 @@ import (
 // ByLevel is safe for concurrent use.
 type ByLevel struct {
 	empty  atomic.Bool
-	mu     sync.Mutex
+	mu     dst.Mutex
 	levels []Set
 }
 

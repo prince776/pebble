@@ -131,7 +131,7 @@ func (rc *rateCalculator) Update(
 	rc.currentRate += max(rc.backlogRate, rc.freeSpaceRate)
 	if debug {
 		fmt.Printf("%s current-rate=%v  backlog-rate=%v  free-space-rate=%v  debt-bytes=%v\n",
-			time.Now().Format(time.Stamp), rc.currentRate, rc.backlogRate, rc.freeSpaceRate, rc.debtBytes)
+			time.Duration(now), rc.currentRate, rc.backlogRate, rc.freeSpaceRate, rc.debtBytes)
 	}
 }
 

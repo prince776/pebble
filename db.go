@@ -22,6 +22,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/bytesprofile"
 	"github.com/cockroachdb/pebble/internal/cache"
 	"github.com/cockroachdb/pebble/internal/deletepacer"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/inflight"
 	"github.com/cockroachdb/pebble/internal/invalidating"
 	"github.com/cockroachdb/pebble/internal/invariants"
@@ -41,6 +42,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs/atomicfs"
 	"github.com/cockroachdb/pebble/wal"
 	"github.com/cockroachdb/tokenbucket"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -304,7 +306,7 @@ type DB struct {
 	// readState provides access to the state needed for reading without needing
 	// to acquire DB.mu.
 	readState struct {
-		sync.RWMutex
+		dst.RWMutex
 		val *readState
 	}
 
@@ -314,7 +316,7 @@ type DB struct {
 	// unblocked during Close().
 	bgCtx       context.Context
 	bgCtxCancel context.CancelFunc
-	closedCh    chan struct{}
+	closedCh    dst.Chan[struct{}]
 
 	deletePacer *deletepacer.DeletePacer
 
@@ -323,7 +325,7 @@ type DB struct {
 	// During an iterator close, we may asynchronously schedule read compactions.
 	// We want to wait for those goroutines to finish, before closing the DB.
 	// compactionShedulers.Wait() should not be called while the DB.mu is held.
-	compactionSchedulers sync.WaitGroup
+	compactionSchedulers dst.WaitGroup
 
 	// The main mutex protecting internal DB state. This mutex encompasses many
 	// fields because those fields need to be accessed and updated atomically. In
@@ -336,7 +338,7 @@ type DB struct {
 	// examples. This is a common pattern, so be careful about expectations that
 	// DB.mu will be held continuously across a set of calls.
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 
 		formatVers struct {
 			// vers is the database's current format major version.
@@ -415,7 +417,7 @@ type DB struct {
 			// Condition variable used to signal when a flush or compaction has
 			// completed. Used by the write-stall mechanism to wait for the stall
 			// condition to clear. See DB.makeRoomForWrite().
-			cond sync.Cond
+			cond dst.Cond
 			// True when a flush is in progress.
 			flushing bool
 			// The number of ongoing non-download compactions.
@@ -508,13 +510,13 @@ type DB struct {
 			// needed to coordinate with EventuallyFileOnlySnapshot creation.
 			ongoingExcises map[SeqNum]KeyRange
 			// Signalled when an ongoingExcise is removed.
-			ongoingExcisesRemovedCond *sync.Cond
+			ongoingExcisesRemovedCond *dst.Cond
 		}
 
 		tableStats struct {
 			// Condition variable used to signal the completion of a
 			// job to collect table stats.
-			cond sync.Cond
+			cond dst.Cond
 			// True when a stat collection operation is in progress.
 			loading bool
 			// True if stat collection has loaded statistics for all tables
@@ -532,7 +534,7 @@ type DB struct {
 		tableValidation struct {
 			// cond is a condition variable used to signal the completion of a
 			// job to validate one or more sstables.
-			cond sync.Cond
+			cond dst.Cond
 			// pending is a slice of metadata for sstables waiting to be
 			// validated. Only physical sstables should be added to the pending
 			// queue.
@@ -886,7 +888,7 @@ func (d *DB) commitApply(b *Batch, mem *memTable) error {
 	return nil
 }
 
-func (d *DB) commitWrite(b *Batch, syncWG *sync.WaitGroup, syncErr *error) (*memTable, error) {
+func (d *DB) commitWrite(b *Batch, syncWG *dst.WaitGroup, syncErr *error) (*memTable, error) {
 	var size int64
 	repr := b.Repr()
 
@@ -1568,7 +1570,7 @@ func (d *DB) Close() error {
 	invariants.SetFinalizer(d.closed, nil)
 
 	d.closed.Store(errors.WithStack(ErrClosed))
-	close(d.closedCh)
+	d.closedCh.Close()
 	d.bgCtxCancel()
 
 	defer d.cacheHandle.Close()
@@ -1751,10 +1753,19 @@ func (d *DB) Compact(ctx context.Context, start, end []byte, parallelize bool) e
 		return err
 	}
 	if mem != nil {
-		select {
-		case <-mem.flushed:
-		case <-ctx.Done():
-			return ctx.Err()
+		{
+			var sel1 int
+			dst.Select(d.opts.World,
+				dst.OnRecv(mem.flushed, func(_ struct{}, _ bool) { sel1 = 1 }),
+				dst.OnDone(ctx, func() { sel1 = 2 }),
+			)
+			switch sel1 {
+			case 1:
+			case 2:
+				return ctx.Err()
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 	}
 
@@ -1796,7 +1807,7 @@ func (d *DB) manualCompact(
 	} else {
 		compactions = append(compactions, &manualCompaction{
 			level: level,
-			done:  make(chan error, 1),
+			done:  dst.MakeChan[error](d.opts.World, 1),
 			start: start,
 			end:   end,
 		})
@@ -1855,14 +1866,25 @@ func (d *DB) manualCompact(
 	// necessary to read from each channel, and so we can exit early in the event
 	// of an error.
 	for _, compaction := range compactions {
-		select {
-		case <-ctx.Done():
-			cancelPendingCompactions()
-			return ctx.Err()
-		case err := <-compaction.done:
-			if err != nil {
+		{
+			var sel2 int
+			var sel2v2 error
+			dst.Select(d.opts.World,
+				dst.OnDone(ctx, func() { sel2 = 1 }),
+				dst.OnRecv(compaction.done, func(v error, _ bool) { sel2 = 2; sel2v2 = v }),
+			)
+			switch sel2 {
+			case 1:
 				cancelPendingCompactions()
-				return err
+				return ctx.Err()
+			case 2:
+				err := sel2v2
+				if err != nil {
+					cancelPendingCompactions()
+					return err
+				}
+			default:
+				panic("dstmigrate: no select case ran")
 			}
 		}
 	}
@@ -1884,7 +1906,7 @@ func (d *DB) splitManualCompaction(
 	for _, keyRange := range keyRanges {
 		splitCompactions = append(splitCompactions, &manualCompaction{
 			level: level,
-			done:  make(chan error, 1),
+			done:  dst.MakeChan[error](d.opts.World, 1),
 			start: keyRange.Start,
 			end:   keyRange.End.Key,
 			split: true,
@@ -1899,7 +1921,7 @@ func (d *DB) Flush() error {
 	if err != nil {
 		return err
 	}
-	<-flushDone
+	flushDone.Recv()
 	return nil
 }
 
@@ -1907,12 +1929,12 @@ func (d *DB) Flush() error {
 //
 // If no error is returned, the caller can receive from the returned channel in
 // order to wait for the flush to complete.
-func (d *DB) AsyncFlush() (<-chan struct{}, error) {
+func (d *DB) AsyncFlush() (dst.Chan[struct{}], error) {
 	if err := d.closed.Load(); err != nil {
 		panic(err)
 	}
 	if d.opts.ReadOnly {
-		return nil, ErrReadOnly
+		return (dst.Chan[struct{}]{}), ErrReadOnly
 	}
 
 	d.commit.mu.Lock()
@@ -1922,7 +1944,7 @@ func (d *DB) AsyncFlush() (<-chan struct{}, error) {
 	flushed := d.mu.mem.queue[len(d.mu.mem.queue)-1].flushed
 	err := d.makeRoomForWrite(nil)
 	if err != nil {
-		return nil, err
+		return (dst.Chan[struct{}]{}), err
 	}
 	return flushed, nil
 }
@@ -2388,7 +2410,7 @@ func (d *DB) newFlushableEntry(
 ) *flushableEntry {
 	fe := &flushableEntry{
 		flushable:      f,
-		flushed:        make(chan struct{}),
+		flushed:        dst.MakeChan[struct{}](d.opts.World, 0),
 		logNum:         logNum,
 		logSeqNum:      logSeqNum,
 		deleteFn:       d.mu.versions.addObsolete,
@@ -2418,7 +2440,7 @@ func (d *DB) maybeInduceWriteStall(b *Batch) {
 	// This function will call EventListener.WriteStallBegin at most once.  If
 	// it does call it, it will call EventListener.WriteStallEnd once before
 	// returning.
-	var timer *time.Timer
+	var timer *dst.Timer
 	for {
 		var size uint64
 		for i := range d.mu.mem.queue {
@@ -2434,21 +2456,21 @@ func (d *DB) maybeInduceWriteStall(b *Batch) {
 					Reason: "memtable count limit reached",
 				})
 			}
-			beforeWait := crtime.NowMono()
+			beforeWait := dstworld.NowMono(d.opts.World)
 			// NB: In a rare case, we can start a write stall, and then the system
 			// may detect WAL failover, resulting in
 			// ElevateWriteStallThresholdForFailover returning true. So we want to
 			// recheck the predicate periodically, which we do by signaling the
 			// condition variable.
 			if timer == nil {
-				timer = time.AfterFunc(time.Second, d.mu.compact.cond.Broadcast)
+				timer = d.opts.World.AfterFunc(time.Second, d.mu.compact.cond.Broadcast)
 			} else {
 				timer.Reset(time.Second)
 			}
 			d.mu.compact.cond.Wait()
 			timer.Stop()
 			if b != nil {
-				b.commitStats.MemTableWriteStallDuration += beforeWait.Elapsed()
+				b.commitStats.MemTableWriteStallDuration += dstworld.MonoElapsed(d.opts.World, beforeWait)
 			}
 			continue
 		}
@@ -2461,10 +2483,10 @@ func (d *DB) maybeInduceWriteStall(b *Batch) {
 					Reason: "L0 file count limit exceeded",
 				})
 			}
-			beforeWait := crtime.NowMono()
+			beforeWait := dstworld.NowMono(d.opts.World)
 			d.mu.compact.cond.Wait()
 			if b != nil {
-				b.commitStats.L0ReadAmpWriteStallDuration += beforeWait.Elapsed()
+				b.commitStats.L0ReadAmpWriteStallDuration += dstworld.MonoElapsed(d.opts.World, beforeWait)
 			}
 			continue
 		}
@@ -2498,10 +2520,10 @@ func (d *DB) makeRoomForWrite(b *Batch) error {
 	var newLogNum base.DiskFileNum
 	var prevLogSize uint64
 	if !d.opts.DisableWAL {
-		beforeRotate := crtime.NowMono()
+		beforeRotate := dstworld.NowMono(d.opts.World)
 		newLogNum, prevLogSize = d.rotateWAL()
 		if b != nil {
-			b.commitStats.WALRotationDuration += beforeRotate.Elapsed()
+			b.commitStats.WALRotationDuration += dstworld.MonoElapsed(d.opts.World, beforeRotate)
 		}
 	}
 	immMem := d.mu.mem.mutable

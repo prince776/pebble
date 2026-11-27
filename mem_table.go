@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -18,6 +17,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/manual"
 	"github.com/cockroachdb/pebble/internal/rangedel"
 	"github.com/cockroachdb/pebble/internal/rangekey"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 func memTableEntrySize(keyBytes, valueBytes int) uint64 {
@@ -344,7 +344,7 @@ func (m *memTable) computePossibleOverlaps(fn func(bounded) shouldContinue, boun
 // It's currently only used to contain fragmented range deletion tombstones.
 type keySpanFrags struct {
 	count uint32
-	once  sync.Once
+	once  dst.Once
 	spans []keyspan.Span
 }
 

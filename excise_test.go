@@ -7,10 +7,8 @@ package pebble
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +16,7 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -27,6 +26,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -362,7 +362,7 @@ func TestConcurrentExcise(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	var d, d1, d2 *DB
 	var efos map[string]*EventuallyFileOnlySnapshot
-	compactionErrs := make(chan error, 5)
+	compactionErrs := dst.MakeChan[error](dstworld.Real(), 5)
 	var compactions map[string]*blockedCompaction
 	defer func() {
 		for _, e := range efos {
@@ -378,12 +378,12 @@ func TestConcurrentExcise(t *testing.T) {
 	creatorIDCounter := uint64(1)
 	replicateCounter := 1
 
-	var wg sync.WaitGroup
+	var wg dst.WaitGroup
 	defer wg.Wait()
 	var blockNextCompaction bool
 	var blockedJobID int
 	var blockedCompactionName string
-	var blockedCompactionsMu sync.Mutex // protects the above three variables.
+	var blockedCompactionsMu dst.Mutex // protects the above three variables.
 
 	reset := func() {
 		wg.Wait()
@@ -398,7 +398,7 @@ func TestConcurrentExcise(t *testing.T) {
 		}
 		efos = make(map[string]*EventuallyFileOnlySnapshot)
 		compactions = make(map[string]*blockedCompaction)
-		compactionErrs = make(chan error, 5)
+		compactionErrs = dst.MakeChan[error](dstworld.Real(), 5)
 
 		var el EventListener
 		el.EnsureDefaults(testutils.Logger{T: t})
@@ -418,7 +418,7 @@ func TestConcurrentExcise(t *testing.T) {
 		}
 		el.CompactionEnd = func(info CompactionInfo) {
 			if info.Err != nil {
-				compactionErrs <- info.Err
+				compactionErrs.Send(info.Err)
 			}
 		}
 		el.TableCreated = func(info TableCreateInfo) {
@@ -431,8 +431,8 @@ func TestConcurrentExcise(t *testing.T) {
 			c := compactions[blockedCompactionName]
 			blockedCompactionName = ""
 			blockedCompactionsMu.Unlock()
-			c.startBlock <- struct{}{}
-			<-c.unblock
+			c.startBlock.Send(struct{}{})
+			c.unblock.Recv()
 		}
 
 		sstorage := remote.NewInMem()
@@ -736,7 +736,7 @@ func TestConcurrentExcise(t *testing.T) {
 			c := compactions[name]
 			delete(compactions, name)
 			blockedCompactionsMu.Unlock()
-			c.unblock <- struct{}{}
+			c.unblock.Send(struct{}{})
 			return "ok"
 
 		case "compact":
@@ -747,7 +747,7 @@ func TestConcurrentExcise(t *testing.T) {
 				switch td.CmdArgs[i].Key {
 				case "block":
 					name := td.CmdArgs[i].Vals[0]
-					bc = &blockedCompaction{startBlock: make(chan struct{}), unblock: make(chan struct{})}
+					bc = &blockedCompaction{startBlock: dst.MakeChan[struct{}](dstworld.Real(), 0), unblock: dst.MakeChan[struct{}](dstworld.Real(), 0)}
 					blockedCompactionsMu.Lock()
 					compactions[name] = bc
 					blockNextCompaction = true
@@ -767,15 +767,15 @@ func TestConcurrentExcise(t *testing.T) {
 					return err.Error()
 				}
 			} else {
-				wg.Go(func() {
+				wg.Go(dstworld.Real(), func() {
 					_ = runCompactCmd(t, &tdClone, d)
 				})
-				<-bc.startBlock
+				bc.startBlock.Recv()
 				return "spun off in separate goroutine"
 			}
 			return "ok"
 		case "wait-for-compaction-error":
-			err := <-compactionErrs
+			err, _ := compactionErrs.Recv()
 			return err.Error()
 		default:
 			return fmt.Sprintf("unknown command: %s", td.Cmd)
@@ -812,7 +812,7 @@ func TestExciseBounds(t *testing.T) {
 		case "build-sst":
 			fs = vfs.NewMem()
 			var writerOpts sstable.WriterOptions
-			writerOpts.TableFormat = sstable.TableFormat(rand.IntN(int(sstable.TableFormatMax)) + 1)
+			writerOpts.TableFormat = sstable.TableFormat(dstworld.Real().Rand().IntN(int(sstable.TableFormatMax)) + 1)
 			// We need at least v2 for tests with range keys.
 			writerOpts.TableFormat = max(writerOpts.TableFormat, sstable.TableFormatPebblev2)
 			sstMeta, err := runBuildSSTCmd(td.Input, td.CmdArgs, sstPath, fs, withDefaultWriterOpts(writerOpts))

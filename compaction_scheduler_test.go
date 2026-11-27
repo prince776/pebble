@@ -13,6 +13,8 @@ import (
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
+	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 type testTimeSource struct {
@@ -21,18 +23,18 @@ type testTimeSource struct {
 
 func (tts *testTimeSource) newTicker(duration time.Duration) schedulerTicker {
 	tts.tt = &testTicker{
-		channel: make(chan time.Time),
+		channel: dst.MakeChan[time.Time](dstworld.Real(), 0),
 	}
 	return tts.tt
 }
 
 type testTicker struct {
-	channel chan time.Time
+	channel dst.Chan[time.Time]
 }
 
 func (t *testTicker) stop() {}
 
-func (t *testTicker) ch() <-chan time.Time {
+func (t *testTicker) ch() dst.Chan[time.Time] {
 	return t.channel
 }
 
@@ -114,8 +116,8 @@ func TestConcurrencyLimitScheduler(t *testing.T) {
 		func(t *testing.T, td *datadriven.TestData) string {
 			switch td.Cmd {
 			case "init":
-				sched = newConcurrencyLimitScheduler(&tts)
-				sched.periodicGranterRanChForTesting = make(chan struct{})
+				sched = newConcurrencyLimitScheduler(dstworld.Real(), &tts)
+				sched.periodicGranterRanChForTesting = dst.MakeChan[struct{}](dstworld.Real(), 0)
 				db = &testDBForCompaction{t: t, b: &b, allowed: 1}
 				sched.Register(2, db)
 				return printAndReset()
@@ -127,7 +129,7 @@ func TestConcurrencyLimitScheduler(t *testing.T) {
 				if td.HasArg("inform-scheduler") {
 					sched.UpdateGetAllowedWithoutPermission()
 					if td.HasArg("wait-for-periodic-granter") {
-						<-sched.periodicGranterRanChForTesting
+						sched.periodicGranterRanChForTesting.Recv()
 					}
 				}
 				return printAndReset()
@@ -149,8 +151,8 @@ func TestConcurrencyLimitScheduler(t *testing.T) {
 				return printAndReset()
 
 			case "tick":
-				tts.tt.channel <- time.Time{}
-				<-sched.periodicGranterRanChForTesting
+				tts.tt.channel.Send(time.Time{})
+				sched.periodicGranterRanChForTesting.Recv()
 				return printAndReset()
 
 			case "compaction-done":

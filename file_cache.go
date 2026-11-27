@@ -8,9 +8,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"io"
 	"runtime/debug"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -32,6 +32,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/valblk"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/redact"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // FileCacheMetrics contains metrics for the file cache. Note that the file
@@ -126,7 +127,7 @@ type fileCacheHandle struct {
 
 	// This struct is only populated in race builds.
 	raceMu struct {
-		sync.Mutex
+		dst.Mutex
 		// nextRefID is the next ID to allocate for a new reference.
 		nextRefID uint64
 		// openRefs maps reference IDs to the stack trace recorded at creation
@@ -471,7 +472,11 @@ func optsFromBlockReadEnv(blockEnv block.ReadEnv) initFileOpts {
 // NewFileCache will create a new file cache with one outstanding reference. It
 // is the callers responsibility to call Unref if they will no longer hold a
 // reference to the file cache.
-func NewFileCache(numShards int, size int) *FileCache {
+func NewFileCache(numShards int, size int) *FileCache { return newFileCache(nil, numShards, size) }
+
+// newFileCache is NewFileCache for a cache whose goroutines and waits are
+// in w (nil: the real World).
+func newFileCache(w *dst.World, numShards int, size int) *FileCache {
 	if size == 0 {
 		panic(errors.AssertionFailedf("pebble: cannot create a file cache of size 0"))
 	} else if numShards == 0 {
@@ -524,7 +529,7 @@ func NewFileCache(numShards int, size int) *FileCache {
 		}
 	}
 
-	c.c.Init(size, numShards, initFn, releaseFn)
+	c.c.Init(dstworld.Or(w), size, numShards, initFn, releaseFn)
 
 	// Hold a ref to the cache here.
 	c.refs.Store(1)
@@ -819,14 +824,14 @@ func SetupBlobReaderProvider(
 
 	fileCacheSize := FileCacheSize(opts.MaxOpenFiles)
 	if opts.FileCache == nil {
-		fc = NewFileCache(opts.Experimental.FileCacheShards, fileCacheSize)
+		fc = newFileCache(opts.World, opts.Experimental.FileCacheShards, fileCacheSize)
 	} else {
 		fc = opts.FileCache
 		fc.Ref()
 	}
 
 	if opts.Cache == nil {
-		c = cache.New(opts.CacheSize)
+		c = cache.NewWithWorld(opts.World, opts.CacheSize)
 	} else {
 		c = opts.Cache
 		c.Ref()
@@ -915,7 +920,7 @@ type tableCacheShardReaderProvider struct {
 	key fileCacheKey
 
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		// r is the result of c.FindOrCreate(), only set iff refCount > 0.
 		r genericcache.ValueRef[fileCacheKey, fileCacheValue, initFileOpts]
 		// refCount is the number of GetReader() calls that have not received a

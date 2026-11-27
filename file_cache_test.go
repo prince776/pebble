@@ -11,7 +11,6 @@ import (
 	"math/rand/v2"
 	"path"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +18,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -28,6 +28,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/blob"
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,7 +50,7 @@ func (f *fileCacheTestFile) Close() error {
 type fileCacheTestFS struct {
 	vfs.FS
 
-	mu               sync.Mutex
+	mu               dst.Mutex
 	openCounts       map[string]int
 	closeCounts      map[string]int
 	openErrorEnabled bool
@@ -74,7 +75,7 @@ func (fs *fileCacheTestFS) Open(name string, opts ...vfs.OpenOption) (vfs.File, 
 	delay := fs.openDelay
 	fs.mu.Unlock()
 	if delay > 0 {
-		time.Sleep(delay)
+		dstworld.Real().Sleep(delay)
 	}
 	f, err := fs.FS.Open(name, opts...)
 	if len(opts) < 1 || opts[0] != vfs.RandomReadsOption {
@@ -365,7 +366,7 @@ func TestVirtualReadsWiring(t *testing.T) {
 
 	v1 := &manifest.TableMetadata{
 		TableNum:              f1,
-		CreationTime:          time.Now().Unix(),
+		CreationTime:          dstworld.Real().Now().Unix(),
 		Size:                  parentFile.Size / 2,
 		SeqNums:               parentFile.SeqNums,
 		LargestSeqNumAbsolute: parentFile.LargestSeqNumAbsolute,
@@ -379,7 +380,7 @@ func TestVirtualReadsWiring(t *testing.T) {
 
 	v2 := &manifest.TableMetadata{
 		TableNum:              f2,
-		CreationTime:          time.Now().Unix(),
+		CreationTime:          dstworld.Real().Now().Unix(),
 		Size:                  parentFile.Size / 2,
 		SeqNums:               parentFile.SeqNums,
 		LargestSeqNumAbsolute: parentFile.LargestSeqNumAbsolute,
@@ -642,70 +643,75 @@ func TestSharedTableConcurrent(t *testing.T) {
 		}
 	}
 
-	var wg sync.WaitGroup
-	wg.Go(func() { concFunc(db1) })
-	wg.Go(func() { concFunc(db2) })
+	var wg dst.WaitGroup
+	wg.Go(dstworld.Real(), func() { concFunc(db1) })
+	wg.Go(dstworld.Real(), func() { concFunc(db2) })
 	wg.Wait()
 }
 
 func testFileCacheRandomAccess(t *testing.T, concurrent bool) {
 	const N = 2000
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[rand.IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, fs := fct.newTestHandle()
 
-	rngMu := sync.Mutex{}
+	rngMu := dst.Mutex{}
 	rng := rand.New(rand.NewPCG(1, 1))
 
-	errc := make(chan error, N)
+	errc := dst.MakeChan[error](dstworld.Real(), N)
 	for i := 0; i < N; i++ {
-		go func(i int) {
-			rngMu.Lock()
-			tableNum, sleepTime := rng.IntN(fileCacheTestNumTables), rng.IntN(1000)
-			rngMu.Unlock()
-			m := &manifest.TableMetadata{TableNum: base.TableNum(tableNum)}
-			m.InitPhysicalBacking()
-			m.TableBacking.Ref()
-			defer m.TableBacking.Unref()
-			iters, err := h.newIters(context.Background(), m, nil, internalIterOpts{}, iterPointKeys)
-			if err != nil {
-				errc <- errors.Errorf("i=%d, fileNum=%d: find: %v", i, tableNum, err)
-				return
-			}
-			iter := iters.Point()
-			kv := iter.SeekGE([]byte("k"), base.SeekGEFlagsNone)
-			if concurrent {
-				time.Sleep(time.Duration(sleepTime) * time.Microsecond)
-			}
-			if kv == nil {
-				errc <- errors.Errorf("i=%d, fileNum=%d: valid.0: got false, want true", i, tableNum)
-				return
-			}
-			v, _, err := kv.Value(nil)
-			if err != nil {
-				errc <- errors.Errorf("i=%d, fileNum=%d: err extracting value: %v", err)
-			}
-			if got := len(v); got != tableNum {
-				errc <- errors.Errorf("i=%d, fileNum=%d: value: got %d bytes, want %d", i, tableNum, got, tableNum)
-				return
-			}
-			if kv := iter.Next(); kv != nil {
-				errc <- errors.Errorf("i=%d, fileNum=%d: next.1: got true, want false", i, tableNum)
-				return
-			}
-			if err := iter.Close(); err != nil {
-				errc <- errors.Wrapf(err, "close error i=%d, fileNum=%dv", i, tableNum)
-				return
-			}
-			errc <- nil
-		}(i)
+		dstworld.Real().Go(func() {
+			func(i int) {
+				rngMu.Lock()
+				tableNum, sleepTime := rng.IntN(fileCacheTestNumTables), rng.IntN(1000)
+				rngMu.Unlock()
+				m := &manifest.TableMetadata{TableNum: base.TableNum(tableNum)}
+				m.InitPhysicalBacking()
+				m.TableBacking.Ref()
+				defer m.TableBacking.Unref()
+				iters, err := h.newIters(context.Background(), m, nil, internalIterOpts{}, iterPointKeys)
+				if err != nil {
+					errc.Send(errors.Errorf("i=%d, fileNum=%d: find: %v", i, tableNum, err))
+					return
+				}
+				iter := iters.Point()
+				kv := iter.SeekGE([]byte("k"), base.SeekGEFlagsNone)
+				if concurrent {
+					dstworld.Real().Sleep(time.Duration(sleepTime) * time.Microsecond)
+				}
+				if kv == nil {
+					errc.Send(errors.Errorf("i=%d, fileNum=%d: valid.0: got false, want true", i, tableNum))
+					return
+				}
+				v, _, err := kv.Value(nil)
+				if err != nil {
+					errc.Send(errors.Errorf("i=%d, fileNum=%d: err extracting value: %v", err))
+				}
+				if got := len(v); got != tableNum {
+					errc.Send(errors.Errorf("i=%d, fileNum=%d: value: got %d bytes, want %d", i, tableNum, got, tableNum))
+					return
+				}
+				if kv := iter.Next(); kv != nil {
+					errc.Send(errors.Errorf("i=%d, fileNum=%d: next.1: got true, want false", i, tableNum))
+					return
+				}
+				if err := iter.Close(); err != nil {
+					errc.Send(errors.Wrapf(err, "close error i=%d, fileNum=%dv", i, tableNum))
+					return
+				}
+				errc.Send(nil)
+			}(
+
+				i)
+		})
+
 		if !concurrent {
-			require.NoError(t, <-errc)
+			require.NoError(t, dstRecv(errc))
 		}
 	}
 	if concurrent {
 		for i := 0; i < N; i++ {
-			require.NoError(t, <-errc)
+			require.NoError(t, dstRecv(errc))
 		}
 	}
 	fs.validateAndCloseHandle(t, h, nil)
@@ -726,7 +732,7 @@ func testFileCacheFrequentlyUsedInternal(t *testing.T, rangeIter bool) {
 		pinned0 = 7
 		pinned1 = 11
 	)
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[rand.IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, fs := fct.newTestHandle()
 
@@ -850,7 +856,7 @@ func testFileCacheEvictionsInternal(t *testing.T, rangeIter bool) {
 		N      = 1000
 		lo, hi = 10, 20
 	)
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[rand.IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, fs := fct.newTestHandle()
 
@@ -1018,7 +1024,7 @@ func TestSharedFileCacheEvictions(t *testing.T) {
 
 func TestFileCacheIterLeak(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[rand.IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, _ := fct.newTestHandle()
 
@@ -1043,7 +1049,7 @@ func TestSharedFileCacheIterLeak(t *testing.T) {
 	// TODO(radu): figure out how we could test this without leaking goroutines.
 	// defer leaktest.AfterTest(t)()
 
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[rand.IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
 	// We don't call the full fct.cleanup() method because we will unref the
 	// fileCache in the test.
 	defer fct.blockCacheHandle.Close()
@@ -1086,7 +1092,7 @@ func TestFileCacheRetryAfterFailure(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	ctx := context.Background()
 	// Test a retry can succeed after a failure, i.e., errors are not cached.
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[rand.IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
 	defer fct.cleanup()
 
 	t.Run("sstable", func(t *testing.T) {
@@ -1152,11 +1158,11 @@ func TestFileCacheContextCancellation(t *testing.T) {
 	isContextErr := func(err error) bool {
 		return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	}
-	errc := make(chan error, numGoroutines)
+	errc := dst.MakeChan[error](dstworld.Real(), numGoroutines)
 
 	for i := 0; i < numGoroutines; i++ {
-		go func() {
-			tableNum := rand.IntN(numFiles)
+		dstworld.Real().Go(func() {
+			tableNum := dstworld.Real().Rand().IntN(numFiles)
 			m := &manifest.TableMetadata{TableNum: base.TableNum(tableNum)}
 			m.InitPhysicalBacking()
 			m.TableBacking.Ref()
@@ -1166,16 +1172,16 @@ func TestFileCacheContextCancellation(t *testing.T) {
 			ctx := context.Background()
 			var cancel context.CancelFunc
 			canceled := false
-			switch rand.IntN(3) {
+			switch dstworld.Real().Rand().IntN(3) {
 			case 0:
 				// Pre-canceled context.
-				ctx, cancel = context.WithCancel(ctx)
+				ctx, cancel = dst.WithCancel(dstworld.Real(), ctx)
 				cancel()
 				canceled = true
 			case 1:
 				// Short timeout to race with initialization.
-				timeout := time.Duration(50+rand.IntN(450)) * time.Microsecond
-				ctx, cancel = context.WithTimeout(ctx, timeout)
+				timeout := time.Duration(50+dstworld.Real().Rand().IntN(450)) * time.Microsecond
+				ctx, cancel = dst.WithTimeout(dstworld.Real(), ctx, timeout)
 				defer cancel()
 				canceled = true
 			default:
@@ -1185,10 +1191,10 @@ func TestFileCacheContextCancellation(t *testing.T) {
 			iters, err := h.newIters(ctx, m, nil, internalIterOpts{}, iterPointKeys)
 			if err != nil {
 				if canceled && isContextErr(err) {
-					errc <- nil
+					errc.Send(nil)
 					return
 				}
-				errc <- errors.Errorf("fileNum=%d canceled=%t: newIters: %v", tableNum, canceled, err)
+				errc.Send(errors.Errorf("fileNum=%d canceled=%t: newIters: %v", tableNum, canceled, err))
 				return
 			}
 			// The context may expire between newIters and iterator
@@ -1201,44 +1207,45 @@ func TestFileCacheContextCancellation(t *testing.T) {
 				iterErr := iter.Error()
 				_ = iter.Close()
 				if canceled && isContextErr(iterErr) {
-					errc <- nil
+					errc.Send(nil)
 					return
 				}
-				errc <- errors.Errorf("fileNum=%d: SeekGE returned nil, iter err: %v", tableNum, iterErr)
+				errc.Send(errors.Errorf("fileNum=%d: SeekGE returned nil, iter err: %v", tableNum, iterErr))
 				return
 			}
 			v, _, err := kv.Value(nil)
 			if err != nil {
 				_ = iter.Close()
 				if canceled && isContextErr(err) {
-					errc <- nil
+					errc.Send(nil)
 					return
 				}
-				errc <- errors.Errorf("fileNum=%d: value error: %v", tableNum, err)
+				errc.Send(errors.Errorf("fileNum=%d: value error: %v", tableNum, err))
 				return
 			}
 			if got := len(v); got != tableNum {
 				_ = iter.Close()
-				errc <- errors.Errorf("fileNum=%d: got %d value bytes, want %d", tableNum, got, tableNum)
+				errc.Send(errors.Errorf("fileNum=%d: got %d value bytes, want %d", tableNum, got, tableNum))
 				return
 			}
 			if err := iter.Close(); err != nil {
 				if canceled && isContextErr(err) {
-					errc <- nil
+					errc.Send(nil)
 					return
 				}
-				errc <- errors.Wrapf(err, "fileNum=%d: close error", tableNum)
+				errc.Send(errors.Wrapf(err, "fileNum=%d: close error", tableNum))
 				return
 			}
-			errc <- nil
-		}()
+			errc.Send(nil)
+		})
+
 	}
 
 	// Collect all results before checking, to ensure all goroutines have
 	// finished before we potentially fail and run defers (which close the cache).
 	allErrs := make([]error, numGoroutines)
 	for i := 0; i < numGoroutines; i++ {
-		allErrs[i] = <-errc
+		allErrs[i], _ = errc.Recv()
 	}
 	for _, err := range allErrs {
 		if err != nil {
@@ -1270,7 +1277,7 @@ func TestFileCacheErrorBadMagicNumber(t *testing.T) {
 	w.Write(buf)
 	require.NoError(t, w.Finish())
 
-	fcs := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[rand.IntN(4)])
+	fcs := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
 	defer fcs.cleanup()
 	opts := &Options{
 		Cache:     fcs.blockCache,
@@ -1295,13 +1302,13 @@ func TestFileCacheErrorBadMagicNumber(t *testing.T) {
 
 func TestFileCacheEvictClose(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	errs := make(chan error, 10)
+	errs := dst.MakeChan[error](dstworld.Real(), 10)
 	db, err := Open("test",
 		&Options{
 			FS: vfs.NewMem(),
 			EventListener: &EventListener{
 				TableDeleted: func(info TableDeleteInfo) {
-					errs <- info.Err
+					errs.Send(info.Err)
 				},
 			},
 		})
@@ -1314,9 +1321,9 @@ func TestFileCacheEvictClose(t *testing.T) {
 	require.NoError(t, db.DeleteRange(start, end, nil))
 	require.NoError(t, db.Compact(context.Background(), start, end, false))
 	require.NoError(t, db.Close())
-	close(errs)
+	errs.Close()
 
-	for err := range errs {
+	for err := range errs.All() {
 		require.NoError(t, err)
 	}
 }

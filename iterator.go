@@ -2491,7 +2491,10 @@ func (i *Iterator) Close() error {
 				// In a read heavy workload, flushes may not happen frequently enough to
 				// schedule compactions.
 				i.readState.db.compactionSchedulers.Add(1)
-				go i.readState.db.maybeScheduleCompactionAsync()
+				{
+					goArg2 := i.readState.db
+					goArg2.opts.World.Go(func() { goArg2.maybeScheduleCompactionAsync() })
+				}
 			}
 		}
 

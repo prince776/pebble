@@ -7,10 +7,12 @@ package sstable
 import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/sstableinternal"
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/colblk"
 	"github.com/cockroachdb/pebble/sstable/rowblk"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -138,6 +140,9 @@ var (
 
 // WriterOptions holds the parameters used to control building an sstable.
 type WriterOptions struct {
+	// World runs the writer's background goroutines (nil: the real World).
+	World *dst.World
+
 	// BlockRestartInterval is the number of keys between restart points
 	// for delta encoding of keys.
 	//
@@ -336,6 +341,7 @@ func (o *WriterOptions) SetInternal(internalOpts sstableinternal.WriterOptions) 
 }
 
 func (o WriterOptions) ensureDefaults() WriterOptions {
+	o.World = dstworld.Or(o.World)
 	if o.BlockRestartInterval <= 0 {
 		o.BlockRestartInterval = base.DefaultBlockRestartInterval
 	}

@@ -7,10 +7,10 @@ package manifest_test
 import (
 	"math/rand/v2"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/pebble/cockroachkvs"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 )
 
@@ -18,13 +18,13 @@ func BenchmarkLevelIteratorSeekGE(b *testing.B) {
 	const countTables = 10_000
 	fileAlloc := make([]manifest.TableMetadata, countTables)
 	files := make([]*manifest.TableMetadata, countTables)
-	rng := rand.New(rand.NewPCG(0, uint64(time.Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
 	keys, _ := cockroachkvs.RandomKVs(rng, 2*countTables, cockroachkvs.KeyGenConfig{
 		PrefixAlphabetLen:  26,
 		PrefixLenShared:    2,
 		RoachKeyLen:        16,
 		AvgKeysPerPrefix:   1,
-		BaseWallTime:       uint64(time.Now().UnixNano()),
+		BaseWallTime:       uint64(dstworld.Real().Now().UnixNano()),
 		PercentLogical:     0,
 		PercentEmptySuffix: 0,
 		PercentLockSuffix:  0,

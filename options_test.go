@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"runtime"
 	"strings"
 	"testing"
@@ -19,6 +18,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/strparse"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
@@ -38,13 +38,13 @@ func (o *Options) randomizeForTesting(t testing.TB) {
 	if o.FormatMajorVersion == FormatDefault {
 		// Pick a random format major version from the range
 		// [FormatMinSupported, FormatNewest].
-		n := rand.IntN(int(internalFormatNewest - FormatMinSupported + 1))
+		n := dstworld.Real().Rand().IntN(int(internalFormatNewest - FormatMinSupported + 1))
 		o.FormatMajorVersion = FormatMinSupported + FormatMajorVersion(n)
 		t.Logf("Running %s with format major version %s", t.Name(), o.FormatMajorVersion.String())
 	}
 	// Randomize value separation if using a format major version that supports it.
 	if o.FormatMajorVersion >= FormatValueSeparation && o.Experimental.ValueSeparationPolicy == nil {
-		switch rand.IntN(4) {
+		switch dstworld.Real().Rand().IntN(4) {
 		case 0:
 			// 25% of the time, use defaults (leave nil for EnsureDefaults).
 		case 1:
@@ -54,21 +54,21 @@ func (o *Options) randomizeForTesting(t testing.TB) {
 			}
 		default:
 			// 50% of the time, enable with random parameters.
-			lowPri := 0.1 + rand.Float64()*0.9 // [0.1, 1.0)
+			lowPri := 0.1 + dstworld.Real().Rand().Float64()*0.9 // [0.1, 1.0)
 			policy := ValueSeparationPolicy{
 				Enabled:                true,
-				MinimumSize:            1 << rand.IntN(10), // [1, 512]
-				MinimumMVCCGarbageSize: 5 + rand.IntN(11),  // [5, 15]
-				MaxBlobReferenceDepth:  1 + rand.IntN(10),  // [1, 10]
+				MinimumSize:            1 << dstworld.Real().Rand().IntN(10), // [1, 512]
+				MinimumMVCCGarbageSize: 5 + dstworld.Real().Rand().IntN(11),  // [5, 15]
+				MaxBlobReferenceDepth:  1 + dstworld.Real().Rand().IntN(10),  // [1, 10]
 				// Constrain the rewrite minimum age to [0, 15s).
-				RewriteMinimumAge:        time.Duration(rand.IntN(15)) * time.Second,
+				RewriteMinimumAge:        time.Duration(dstworld.Real().Rand().IntN(15)) * time.Second,
 				GarbageRatioLowPriority:  lowPri,
-				GarbageRatioHighPriority: lowPri + rand.Float64()*(1.0-lowPri), // [lowPri, 1.0)
+				GarbageRatioHighPriority: lowPri + dstworld.Real().Rand().Float64()*(1.0-lowPri), // [lowPri, 1.0)
 			}
 			o.Experimental.ValueSeparationPolicy = func() ValueSeparationPolicy { return policy }
 		}
 	}
-	if rand.IntN(2) == 0 {
+	if dstworld.Real().Rand().IntN(2) == 0 {
 		o.Experimental.IteratorTracking.PollInterval = 100 * time.Millisecond
 		o.Experimental.IteratorTracking.MaxAge = 10 * time.Second
 	}

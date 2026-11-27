@@ -12,16 +12,17 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prometheus/client_golang/prometheus"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -53,7 +54,7 @@ func (m *failoverMonitor) printStateForTesting() string {
 // manualTime implements timeSource.
 type manualTime struct {
 	mu struct {
-		sync.Mutex
+		dst.Mutex
 		now time.Time
 		// tickers is a list with element type *manualTicker.
 		tickers list.List
@@ -82,7 +83,7 @@ func (m *manualTime) newTicker(duration time.Duration) tickerI {
 	t := &manualTicker{
 		m: m,
 		// We allocate a big buffer so that sending a tick never blocks.
-		channel: make(chan time.Time, 10000),
+		channel: dst.MakeChan[time.Time](dstworld.Real(), 10000),
 	}
 	return m.insertTicker(t, duration)
 }
@@ -109,10 +110,19 @@ func (m *manualTime) advance(duration time.Duration) {
 	for e := m.mu.tickers.Front(); e != nil; e = e.Next() {
 		t := e.Value.(*manualTicker)
 		for !t.nextTick.After(now) {
-			select {
-			case t.channel <- t.nextTick:
-			default:
-				panic("ticker channel full")
+			{
+				var sel1 int
+				dst.Select(dstworld.Real(),
+					dst.OnSend(t.channel, t.nextTick, func() { sel1 = 1 }),
+					dst.Default(func() { sel1 = 2 }),
+				)
+				switch sel1 {
+				case 1:
+				case 2:
+					panic("ticker channel full")
+				default:
+					panic("dstmigrate: no select case ran")
+				}
 			}
 			t.nextTick = t.nextTick.Add(t.duration)
 		}
@@ -135,17 +145,26 @@ type manualTicker struct {
 
 	duration time.Duration
 	nextTick time.Time
-	channel  chan time.Time
+	channel  dst.Chan[time.Time]
 }
 
 func (t *manualTicker) reset(duration time.Duration) {
 	t.m.removeTicker(t)
 loop:
 	for {
-		select {
-		case <-t.channel:
-		default:
-			break loop
+		{
+			var sel2 int
+			dst.Select(dstworld.Real(),
+				dst.OnRecv(t.channel, func(_ time.Time, _ bool) { sel2 = 1 }),
+				dst.Default(func() { sel2 = 2 }),
+			)
+			switch sel2 {
+			case 1:
+			case 2:
+				break loop
+			default:
+				panic("dstmigrate: no select case ran")
+			}
 		}
 	}
 	t.m.insertTicker(t, duration)
@@ -155,7 +174,7 @@ func (t *manualTicker) stop() {
 	t.m.removeTicker(t)
 }
 
-func (t *manualTicker) ch() <-chan time.Time {
+func (t *manualTicker) ch() dst.Chan[time.Time] {
 	return t.channel
 }
 
@@ -165,12 +184,12 @@ func TestDirProber(t *testing.T) {
 	var fs *blockingFS
 	var prober *dirProber
 	var stopper *stopper
-	var iterationForTesting chan struct{}
+	var iterationForTesting dst.Chan[struct{}]
 	datadriven.RunTest(t, "testdata/dir_prober",
 		func(t *testing.T, td *datadriven.TestData) string {
 			switch td.Cmd {
 			case "init":
-				stopper = newStopper()
+				stopper = newStopper(dstworld.Real())
 				ts = newManualTime(time.UnixMilli(0))
 				var injs []errorfs.Injector
 				var interval time.Duration
@@ -206,7 +225,7 @@ func TestDirProber(t *testing.T) {
 					fsToWrap = errorfs.Wrap(fsToWrap, errorfs.Any(injs...))
 				}
 				fs = newBlockingFS(fsToWrap)
-				iterationForTesting = make(chan struct{}, 50)
+				iterationForTesting = dst.MakeChan[struct{}](dstworld.Real(), 50)
 				prober = &dirProber{}
 				prober.init(fs, "foo", interval, stopper, ts, iterationForTesting)
 				return ""
@@ -284,18 +303,18 @@ func TestManagerFailover(t *testing.T) {
 			if r.error.Load() != nil {
 				return
 			}
-			time.Sleep(sleepDur)
+			dstworld.Real().Sleep(sleepDur)
 		}
 		t.Fatalf("waitForOngoingLatencyOrErr expired at %s", td.Pos)
 	}
-	var proberIterationForTesting chan struct{}
-	var monitorIterationForTesting chan struct{}
+	var proberIterationForTesting dst.Chan[struct{}]
+	var monitorIterationForTesting dst.Chan[struct{}]
 	var monitorStateBuf strings.Builder
 	monitorStateForTesting := func(numSwitches int, ongoingLatencyAtSwitch time.Duration) {
 		fmt.Fprintf(&monitorStateBuf, " num-switches: %d, ongoing-latency-at-switch: %s",
 			numSwitches, ongoingLatencyAtSwitch.String())
 	}
-	var logWriterCreatedForTesting chan struct{}
+	var logWriterCreatedForTesting dst.Chan[struct{}]
 	var ts *manualTime
 	var memFS *vfs.MemFS
 	var fs *blockingFS
@@ -312,10 +331,10 @@ func TestManagerFailover(t *testing.T) {
 					memFS = vfs.NewMem()
 				}
 				allowFailover = !td.HasArg("disable-failover")
-				proberIterationForTesting = make(chan struct{}, 50000)
-				monitorIterationForTesting = make(chan struct{}, 50000)
+				proberIterationForTesting = dst.MakeChan[struct{}](dstworld.Real(), 50000)
+				monitorIterationForTesting = dst.MakeChan[struct{}](dstworld.Real(), 50000)
 				monitorStateBuf.Reset()
-				logWriterCreatedForTesting = make(chan struct{}, 100)
+				logWriterCreatedForTesting = dst.MakeChan[struct{}](dstworld.Real(), 100)
 				var injs []errorfs.Injector
 				for _, cmdArg := range td.CmdArgs {
 					switch cmdArg.Key {
@@ -352,7 +371,7 @@ func TestManagerFailover(t *testing.T) {
 					BytesPerSync:                0,
 					PreallocateSize:             func() int { return 0 },
 					MinSyncInterval:             nil,
-					QueueSemChan:                nil,
+					QueueSemChan:                dst.Chan[struct{}]{},
 					Logger:                      nil,
 					EventListener:               nil,
 					FailoverWriteAndSyncLatency: prometheus.NewHistogram(prometheus.HistogramOpts{}),
@@ -458,7 +477,7 @@ func TestManagerFailover(t *testing.T) {
 				td.ScanArgs(t, "value", &value)
 				var so SyncOptions
 				if td.HasArg("sync") {
-					wg := &sync.WaitGroup{}
+					wg := &dst.WaitGroup{}
 					wg.Add(1)
 					so = SyncOptions{
 						Done: wg,
@@ -552,29 +571,47 @@ func TestManagerFailover(t *testing.T) {
 		})
 }
 
-func sendWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch chan<- struct{}) {
-	timer := time.NewTimer(20 * time.Second)
-	select {
-	case ch <- struct{}{}:
-		timer.Stop()
-	case <-timer.C:
-		t.Fatalf("send expired at %s %s", td.Pos, waitStr)
+func sendWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch dst.Chan[struct{}]) {
+	timer := dstworld.Real().NewTimer(20 * time.Second)
+	{
+		var sel3 int
+		dst.Select(dstworld.Real(),
+			dst.OnSend(ch, struct{}{}, func() { sel3 = 1 }),
+			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel3 = 2 }),
+		)
+		switch sel3 {
+		case 1:
+			timer.Stop()
+		case 2:
+			t.Fatalf("send expired at %s %s", td.Pos, waitStr)
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 }
 
-func recvWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch <-chan struct{}) {
-	timer := time.NewTimer(20 * time.Second)
-	select {
-	case <-ch:
-		timer.Stop()
-	case <-timer.C:
-		t.Fatalf("send expired at %s %s", td.Pos, waitStr)
+func recvWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch dst.Chan[struct{}]) {
+	timer := dstworld.Real().NewTimer(20 * time.Second)
+	{
+		var sel4 int
+		dst.Select(dstworld.Real(),
+			dst.OnRecv(ch, func(_ struct{}, _ bool) { sel4 = 1 }),
+			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel4 = 2 }),
+		)
+		switch sel4 {
+		case 1:
+			timer.Stop()
+		case 2:
+			t.Fatalf("send expired at %s %s", td.Pos, waitStr)
+		default:
+			panic("dstmigrate: no select case ran")
+		}
 	}
 }
 
 func TestFailoverManager_Quiesce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		seed := time.Now().UnixNano()
+		seed := dstworld.Real().Now().UnixNano()
 		memFS := vfs.NewMem()
 		require.NoError(t, memFS.MkdirAll("primary", os.ModePerm))
 		require.NoError(t, memFS.MkdirAll("secondary", os.ModePerm))
@@ -634,7 +671,7 @@ func TestFailoverManager_SecondaryIsWritable(t *testing.T) {
 func TestFailoverManager_AllFilesDeletable(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	seed := time.Now().UnixNano()
+	seed := dstworld.Real().Now().UnixNano()
 	memFS := vfs.NewMem()
 	require.NoError(t, memFS.MkdirAll("primary", os.ModePerm))
 	require.NoError(t, memFS.MkdirAll("secondary", os.ModePerm))

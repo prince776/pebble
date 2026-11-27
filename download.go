@@ -12,6 +12,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/objstorage"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // DownloadSpan is a key range passed to the Download method.
@@ -53,7 +54,7 @@ type DownloadSpan struct {
 // TODO(radu): consider passing a priority/impact knob to express how important
 // the download is (versus live traffic performance, LSM health).
 func (d *DB) Download(ctx context.Context, spans []DownloadSpan) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := dst.WithCancel(d.opts.World, ctx)
 	defer cancel()
 	if err := d.closed.Load(); err != nil {
 		panic(err)
@@ -122,15 +123,26 @@ func (d *DB) createDownloadTasks(spans []DownloadSpan) []*downloadSpanTask {
 // waitForDownloadTasks waits until all download tasks complete.
 func (d *DB) waitForDownloadTasks(ctx context.Context, tasks []*downloadSpanTask) error {
 	for i := range tasks {
-		select {
-		case <-ctx.Done():
-			d.removeDownloadTasks(tasks)
-			return ctx.Err()
-
-		case err := <-tasks[i].taskCompletedChan:
-			if err != nil {
+		{
+			var sel1 int
+			var sel1v2 error
+			dst.Select(d.opts.World,
+				dst.OnDone(ctx, func() { sel1 = 1 }),
+				dst.OnRecv(tasks[i].taskCompletedChan, func(v error, _ bool) { sel1 = 2; sel1v2 = v }),
+			)
+			switch sel1 {
+			case 1:
 				d.removeDownloadTasks(tasks)
-				return err
+				return ctx.Err()
+
+			case 2:
+				err := sel1v2
+				if err != nil {
+					d.removeDownloadTasks(tasks)
+					return err
+				}
+			default:
+				panic("dstmigrate: no select case ran")
 			}
 		}
 	}
@@ -210,7 +222,7 @@ type downloadSpanTask struct {
 	// taskCompletedChan is signaled when we have finished download compactions
 	// for all external files encountered within the bounds, or when one of these
 	// compactions reports an error (other than ErrCancelledCompaction).
-	taskCompletedChan chan error
+	taskCompletedChan dst.Chan[error]
 
 	numLaunchedDownloads int
 
@@ -225,7 +237,7 @@ type downloadSpanTask struct {
 
 	// Testing hooks.
 	testing struct {
-		launchDownloadCompaction func(f *manifest.TableMetadata) (chan error, bool)
+		launchDownloadCompaction func(f *manifest.TableMetadata) (dst.Chan[error], bool)
 	}
 }
 
@@ -237,7 +249,7 @@ type downloadBookmark struct {
 	// downloadDoneCh is set if this bookmark corresponds to a download we
 	// started; in this case the channel will report the status of that
 	// compaction.
-	downloadDoneCh chan error
+	downloadDoneCh dst.Chan[error]
 }
 
 func (d *DB) newDownloadSpanTask(
@@ -270,7 +282,7 @@ func (d *DB) newDownloadSpanTask(
 	return &downloadSpanTask{
 		downloadSpan:      sp,
 		bounds:            bounds,
-		taskCompletedChan: make(chan error, 1),
+		taskCompletedChan: dst.MakeChan[error](d.opts.World, 1),
 		cursor:            manifest.MakeScanCursor(f, level),
 	}, true
 }
@@ -285,9 +297,9 @@ func (d *DB) tryLaunchDownloadForFile(
 	download *downloadSpanTask,
 	level int,
 	f *manifest.TableMetadata,
-) (doneCh chan error, ok bool) {
+) (doneCh dst.Chan[error], ok bool) {
 	if f.IsCompacting() {
-		return nil, false
+		return (dst.Chan[error]{}), false
 	}
 	if download.testing.launchDownloadCompaction != nil {
 		return download.testing.launchDownloadCompaction(f)
@@ -299,17 +311,17 @@ func (d *DB) tryLaunchDownloadForFile(
 	pc := pickDownloadCompaction(vers, l0Organizer, d.opts, env, d.mu.versions.picker.getBaseLevel(), kind, level, f)
 	if pc == nil {
 		// We are not able to run this download compaction at this time.
-		return nil, false
+		return (dst.Chan[error]{}), false
 	}
 
 	download.numLaunchedDownloads++
-	doneCh = make(chan error, 1)
+	doneCh = dst.MakeChan[error](d.opts.World, 1)
 	c := newCompaction(d.bgCtx, pc, d.opts, d.opts.private.timeNow(), d.objProvider, noopGrantHandle{},
 		d.shouldCreateShared(pc.outputLevel.level), d.determineCompactionValueSeparation)
 	c.isDownload = true
 	d.mu.compact.downloadingCount++
 	c.AddInProgressLocked(d)
-	go d.compact(c, doneCh)
+	d.opts.World.Go(func() { d.compact(c, doneCh) })
 	return doneCh, true
 }
 
@@ -331,30 +343,41 @@ func (d *DB) tryLaunchDownloadCompaction(
 	// First, check the bookmarks.
 	for i := 0; i < len(download.bookmarks); i++ {
 		b := &download.bookmarks[i]
-		if b.downloadDoneCh != nil {
+		if b.downloadDoneCh != (dst.Chan[error]{}) {
 			// First check if the compaction we launched completed.
-			select {
-			case compactionErr := <-b.downloadDoneCh:
-				if compactionErr != nil && !errors.Is(compactionErr, ErrCancelledCompaction) {
-					download.taskCompletedChan <- compactionErr
-					return downloadTaskCompleted
+			{
+				var sel2 int
+				var sel2v1 error
+				dst.Select(d.opts.World,
+					dst.OnRecv(b.downloadDoneCh, func(v error, _ bool) { sel2 = 1; sel2v1 = v }),
+					dst.Default(func() { sel2 = 2 }),
+				)
+				switch sel2 {
+				case 1:
+					compactionErr := sel2v1
+					if compactionErr != nil && !errors.Is(compactionErr, ErrCancelledCompaction) {
+						download.taskCompletedChan.Send(compactionErr)
+						return downloadTaskCompleted
+					}
+					b.downloadDoneCh = (dst.Chan[error]{})
+
+					// Even if the compaction finished without an error, we still want to
+					// check the rest of the bookmark range for external files.
+					//
+					// For example, say that we encounter a file ["a", "f"] and start a
+					// download (creating a bookmark). Then that file gets excised into new
+					// files ["a", "b"] and ["e", "f"] and the excise causes the download
+					// compaction to be cancelled. We will start another download compaction
+					// for ["a", "c"]; once that is complete, we still need to look at the
+					// rest of the bookmark range (i.e. up to "f") to discover the
+					// ["e", "f"] file.
+
+				case 2:
+					// The compaction is still running, go to the next bookmark.
+					continue
+				default:
+					panic("dstmigrate: no select case ran")
 				}
-				b.downloadDoneCh = nil
-
-				// Even if the compaction finished without an error, we still want to
-				// check the rest of the bookmark range for external files.
-				//
-				// For example, say that we encounter a file ["a", "f"] and start a
-				// download (creating a bookmark). Then that file gets excised into new
-				// files ["a", "b"] and ["e", "f"] and the excise causes the download
-				// compaction to be cancelled. We will start another download compaction
-				// for ["a", "c"]; once that is complete, we still need to look at the
-				// rest of the bookmark range (i.e. up to "f") to discover the
-				// ["e", "f"] file.
-
-			default:
-				// The compaction is still running, go to the next bookmark.
-				continue
 			}
 		}
 
@@ -389,7 +412,7 @@ func (d *DB) tryLaunchDownloadCompaction(
 		if f == nil {
 			download.cursor = manifest.EndScanCursor
 			if len(download.bookmarks) == 0 {
-				download.taskCompletedChan <- nil
+				download.taskCompletedChan.Send(nil)
 				return downloadTaskCompleted
 			}
 			return didNotLaunchCompaction

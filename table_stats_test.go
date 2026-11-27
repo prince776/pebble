@@ -9,13 +9,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math/rand"
 	"testing"
 
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -307,18 +307,18 @@ func TestStatsAfterReopen(t *testing.T) {
 	d, err := Open("", opts)
 	require.NoError(t, err)
 	key := func() []byte {
-		return []byte(fmt.Sprintf("%03d", rand.Intn(1000)))
+		return []byte(fmt.Sprintf("%03d", dstworld.Real().Rand().IntN(1000)))
 	}
 	for i := 0; i < 100; i++ {
-		if rand.Intn(10) == 0 {
+		if dstworld.Real().Rand().IntN(10) == 0 {
 			a, b := key(), key()
 			for bytes.Compare(a, b) >= 0 {
 				a, b = key(), key()
 			}
 			require.NoError(t, d.Compact(context.Background(), a, b, false))
 		}
-		for range rand.Intn(10) {
-			require.NoError(t, d.Set(key(), bytes.Repeat([]byte("0123456789"), 1+rand.Intn(10)), &WriteOptions{}))
+		for range dstworld.Real().Rand().IntN(10) {
+			require.NoError(t, d.Set(key(), bytes.Repeat([]byte("0123456789"), 1+dstworld.Real().Rand().IntN(10)), &WriteOptions{}))
 		}
 		require.NoError(t, d.Flush())
 	}

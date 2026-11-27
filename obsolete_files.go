@@ -32,6 +32,7 @@ func openDeletePacer(
 	opts *Options, objProvider objstorage.Provider, diskFreeSpaceFn deletepacer.DiskFreeSpaceFn,
 ) *deletepacer.DeletePacer {
 	return deletepacer.Open(
+		opts.World,
 		opts.DeletionPacing,
 		opts.Logger,
 		diskFreeSpaceFn,

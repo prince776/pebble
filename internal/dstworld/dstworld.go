@@ -35,9 +35,9 @@ func Or(w *dst.World) *dst.World {
 var monoRef = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // NowMono is crtime.NowMono on w's clock (dstmigrate -map rewrites the
-// calls to it).
+// calls to it). A nil w is the real World (a zero-value struct's).
 func NowMono(w *dst.World) crtime.Mono {
-	if !w.Simulated() {
+	if w == nil || !w.Simulated() {
 		return crtime.NowMono()
 	}
 	return crtime.Mono(w.Now().Sub(monoRef))
@@ -50,7 +50,7 @@ func MonoElapsed(w *dst.World, m crtime.Mono) time.Duration {
 
 // MonoToUTC is m.ToUTC() on w's clock.
 func MonoToUTC(w *dst.World, m crtime.Mono) time.Time {
-	if !w.Simulated() {
+	if w == nil || !w.Simulated() {
 		return m.ToUTC()
 	}
 	return monoRef.Add(time.Duration(m)).UTC()

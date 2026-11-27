@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,9 +16,11 @@ import (
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -235,7 +236,7 @@ func TestProvider(t *testing.T) {
 				}
 				var rh objstorage.ReadHandle
 				// Test both ways of getting a handle.
-				if rand.IntN(2) == 0 {
+				if dstworld.Real().Rand().IntN(2) == 0 {
 					rh = r.NewReadHandle(objstorage.NoReadBefore)
 				} else {
 					var prealloc PreallocatedReadHandle
@@ -632,11 +633,11 @@ func TestParallelSync(t *testing.T) {
 
 			const numGoroutines = 32
 			const numOps = 100
-			var wg sync.WaitGroup
+			var wg dst.WaitGroup
 			wg.Add(numGoroutines + 1)
 
 			var mustExistMu struct {
-				sync.Mutex
+				dst.Mutex
 				m map[base.DiskFileNum]struct{}
 			}
 			mustExistMu.m = make(map[base.DiskFileNum]struct{})
@@ -652,51 +653,61 @@ func TestParallelSync(t *testing.T) {
 
 			var stop atomic.Bool
 			for n := 0; n < numGoroutines; n++ {
-				go func(startNum int, shared bool) {
-					defer wg.Done()
-					rng := rand.New(rand.NewPCG(0, uint64(startNum)))
-					for i := 0; i < numOps; i++ {
-						if stop.Load() {
-							return
-						}
-						num := base.DiskFileNum(startNum + i)
-						w, _, err := p.Create(context.Background(), base.FileTypeTable, num, objstorage.CreateOptions{
-							PreferSharedStorage: shared,
-						})
-						if err != nil {
-							panic(err)
-						}
-						if err := w.Finish(); err != nil {
-							panic(err)
-						}
-						if rng.IntN(2) == 0 {
-							if stop.Load() {
-								return
-							}
-							if err := p.Sync(); err != nil {
-								panic(err)
-							}
-							setMustExist(num, true)
-						}
+				{
+					goArg1 :=
 
-						if rng.IntN(4) == 0 {
-							setMustExist(num, false)
-							if err := p.Remove(base.FileTypeTable, num); err != nil {
-								panic(err)
-							}
-							if rng.IntN(2) == 0 {
-								if err := p.Sync(); err != nil {
+						numOps * (n + 1)
+					dstworld.Real().Go(func() {
+						func(startNum int, shared bool) {
+							defer wg.Done()
+							rng := rand.New(rand.NewPCG(0, uint64(startNum)))
+							for i := 0; i < numOps; i++ {
+								if stop.Load() {
+									return
+								}
+								num := base.DiskFileNum(startNum + i)
+								w, _, err := p.Create(context.Background(), base.FileTypeTable, num, objstorage.CreateOptions{
+									PreferSharedStorage: shared,
+								})
+								if err != nil {
 									panic(err)
 								}
+								if err := w.Finish(); err != nil {
+									panic(err)
+								}
+								if rng.IntN(2) == 0 {
+									if stop.Load() {
+										return
+									}
+									if err := p.Sync(); err != nil {
+										panic(err)
+									}
+									setMustExist(num, true)
+								}
+
+								if rng.IntN(4) == 0 {
+									setMustExist(num, false)
+									if err := p.Remove(base.FileTypeTable, num); err != nil {
+										panic(err)
+									}
+									if rng.IntN(2) == 0 {
+										if err := p.Sync(); err != nil {
+											panic(err)
+										}
+									}
+								}
 							}
-						}
-					}
-				}(numOps*(n+1), shared)
+						}(goArg1,
+
+							shared)
+					})
+				}
+
 			}
 			mustExist := make(map[base.DiskFileNum]struct{})
 			// "Crash" at a random time.
 			var crashFS *vfs.MemFS
-			time.AfterFunc(time.Duration(rand.Int64N(int64(10*time.Millisecond))), func() {
+			dstworld.Real().AfterFunc(time.Duration(dstworld.Real().Rand().Int64N(int64(10*time.Millisecond))), func() {
 				defer wg.Done()
 				if shared {
 					// TODO(radu): we cannot simulate a crash in shared mode because we

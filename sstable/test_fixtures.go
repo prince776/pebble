@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -20,6 +19,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // testKVs is a key-value map holding test data.
@@ -37,7 +37,7 @@ func (m testKVs) SortedKeys() []string {
 
 // These variable should not be used directly, only via hamletWordCount().
 var hamletWordCountState struct {
-	once sync.Once
+	once dst.Once
 	data testKVs
 }
 
