@@ -13,3 +13,7 @@ meta.*.test
 BUILD.bazel
 
 
+
+# local development against go-dst-kit checkouts
+go.work
+go.work.sum

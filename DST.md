@@ -7,7 +7,8 @@ lock, timer, clock read, random draw and file operation Pebble makes goes
 through a `*dst.World`, real in production and simulated in tests, so a
 run is decided by its seed and any failure replays exactly.
 
-Status (2026-11-28): **checkpoint 1, proposal; nothing built.** Blind
+Status (2026-11-28): **checkpoint 1 reviewed** (section 9); building
+what doesn't depend on the open library decisions. Blind
 rule: Pebble's history after the base, its issues and its PRs are not
 read until the benchmark list is released.
 
@@ -309,3 +310,21 @@ Not proposed: disk stalls in the library (the adapter does them with
 3. W2 (metamorphic under simulation) after W1, or not at all?
 4. Stage B (WAL failover, disk-health and disk-full wrappers) in the
    first round, or after the first baseline?
+
+## 9. Decisions (coordinator, 2026-11-28)
+
+1. Library additions 1-4 and the randomness question (5): with Prince,
+   pending. No go-dst-kit change until then.
+2. NoSync: the recovered state is a prefix of the commit order by
+   seqnum, with no gaps (as rosedb).
+3. A clean Close is not a sync in the checks (as rosedb). Note: the
+   implementation does sync (`LogWriter.Close` syncs the WAL). A
+   stronger check that NoSync writes survive a clean Close may come
+   later, once it is part of the contract.
+4. W2 (metamorphic ops under simulation): yes, after W1 and its baseline.
+5. Stage B (WAL failover, disk-health and disk-full wrappers): after the
+   first baseline.
+6. Start now: `Options.World`, the dstvfs adapter (no Link yet),
+   manual.py and the stage-A dstmigrate run with the Gosched sites left
+   as TODO; go directive lowered to 1.25.0. Pebble's own suite and long
+   sweeps wait until the spin loops are handled.
