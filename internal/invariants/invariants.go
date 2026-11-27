@@ -5,6 +5,7 @@
 package invariants
 
 import (
+	"github.com/prince776/go-dst-kit/dst"
 	"runtime"
 
 	"github.com/cockroachdb/pebble/internal/buildtags"
@@ -37,8 +38,15 @@ const UseFinalizers = !buildtags.Race && (buildtags.Invariants || buildtags.Trac
 // This function is a no-op if UseFinalizers is false and it should inline to
 // nothing. However, note that it might not inline so in very hot paths it's
 // best to check UseFinalizers first.
+//
+// Inside a simulation, setting a finalizer does nothing: a simulated crash
+// abandons objects that were never closed, and finalizers would run
+// outside the simulation's schedule.
 func SetFinalizer(obj, finalizer interface{}) {
 	if UseFinalizers {
+		if finalizer != nil && dst.Current().Simulated() { //dst:ok no World reaches invariants (as Sometimes)
+			return
+		}
 		runtime.SetFinalizer(obj, finalizer)
 	}
 }

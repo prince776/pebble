@@ -7,7 +7,7 @@
 package invariants
 
 import (
-	"math/rand/v2"
+	"github.com/prince776/go-dst-kit/dst"
 	"slices"
 
 	"github.com/cockroachdb/errors"
@@ -17,7 +17,7 @@ import (
 // we were built with the "invariants" or "race" build tags). Otherwise, always
 // returns false.
 func Sometimes(percent int) bool {
-	return rand.Uint32N(100) < uint32(percent)
+	return dst.Current().Rand().IntN(100) < percent //dst:ok no World reaches invariants (Prince, checkpoint 1)
 }
 
 // CloseChecker is used to check that objects are closed exactly once. It is
@@ -101,7 +101,7 @@ func (bm *BufMangler) MaybeMangleLater(buf []byte) []byte {
 		}
 		bm.lastReturnedBuf = nil
 	}
-	if rand.Uint32N(2) == 0 {
+	if dst.Current().Rand().IntN(2) == 0 { //dst:ok as Sometimes
 		bm.lastReturnedBuf = slices.Clone(buf)
 		return bm.lastReturnedBuf
 	}

@@ -162,6 +162,12 @@ func (m *memTable) init(opts memTableOptions) {
 	m.skl.Reset(arena, m.cmp)
 	m.rangeDelSkl.Reset(arena, m.cmp)
 	m.rangeKeySkl.Reset(arena, m.cmp)
+	if w := opts.World; w != nil && w.Simulated() {
+		r := w.Rand()
+		m.skl.SetRand(r.Uint32)
+		m.rangeDelSkl.SetRand(r.Uint32)
+		m.rangeKeySkl.SetRand(r.Uint32)
+	}
 	m.reserved = arena.Size()
 }
 

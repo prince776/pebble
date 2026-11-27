@@ -372,3 +372,53 @@ Not proposed: disk stalls in the library (the adapter does them with
   the tests of record, wal, internal/cache, genericcache, deletepacer,
   inflight, metricsutil, problemspans, ackseq and vfs pass. The full
   suite against the base, test by test, is next (announced first).
+
+### 10.1 Randomness and finalizers
+
+Randomness that decides what Pebble does now comes from a World:
+
+- memtable skiplist heights, which decide how much arena an entry takes,
+  so when a memtable fills (`arenaskl.Skiplist.SetRand`, set by
+  `memTable.init` when the World is simulated);
+- read sampling, which decides read-triggered compactions (the DB's World);
+- the adaptive compressors' sampling seeds, which decide each block's
+  algorithm and so file bytes and sizes (`block.MakeCompressorWithRand`,
+  `PhysicalBlockMaker.InitWithRand`, called by the sstable writer and the
+  blob writer with their World's generator);
+- `invariants.Sometimes` (Pebble's buggify) and `BufMangler`'s coin flip
+  (which buffers it mangles after release), through `dst.Current()`, the
+  use approved at checkpoint 1.
+
+`invariants.SetFinalizer` does nothing inside a simulation, through
+`dst.Current()` as Sometimes does. A simulated crash abandons a machine's
+DB with everything in it open, and the finalizers would `os.Exit` from
+the runtime's goroutine, outside the schedule.
+
+`sstable/blob` joined the migrated packages. Its writer runs a queue
+goroutine; `FileWriterOptions.World` now carries the World, set by
+`DB.makeBlobWriterOptions`.
+
+Left as they are:
+
+- batch index heights (`batchskl`), which shape only an in-memory index;
+- process-wide choices made at init (Go or manual allocation of cache
+  values and memtables), which are fixed when built with
+  `CGO_ENABLED=0`, as simulations are;
+- `base.CheckComparer`, a test helper.
+
+Tests, each hand-broken once and failing:
+
+| Test | What it checks | Build |
+|------|----------------|-------|
+| `TestDSTMemtableHeightsFromWorld` | the same seed fills the arena alike; seeds differ | both |
+| `TestDSTInitWithRand` | the exact number of seeds drawn per profile | both |
+| `TestDSTCompressorSeedFromWorld` (sstable) and `TestDSTBlobWriterOnWorld` | a Balanced writer draws from its World and a Snappy one doesn't | without `invariants`, where Sometimes draws from the same World |
+| `TestDSTSometimesFromWorld` | Sometimes draws from the World | `invariants` |
+| `TestDSTSetFinalizer` | finalizers run on the real World and not in a simulation | `invariants` |
+
+Read sampling has no test of its own yet. The W1 harness's determinism
+check (each seed run twice) covers it.
+
+`run.sh` now sets aside every added `dst_*.go`, in any package, while
+dstmigrate type-checks the base, and restores them however the run ends.
+Two consecutive runs give the same tree.

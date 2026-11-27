@@ -2801,6 +2801,7 @@ func (d *DB) makeBlobWriterOptions(level int) blob.FileWriterOptions {
 		Compression:         lo.Compression(),
 		CompressionCounters: d.compressionCounters.Compressed.ForLevel(base.MakeLevel(level)),
 		ChecksumType:        block.ChecksumTypeCRC32c,
+		World:               d.opts.World,
 		FlushGovernor: block.MakeFlushGovernor(
 			lo.BlockSize,
 			lo.BlockSizeThreshold,

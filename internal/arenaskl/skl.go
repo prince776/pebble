@@ -84,7 +84,15 @@ type Skiplist struct {
 	// If set to true by tests, then extra delays are added to make it easier to
 	// detect unusual race conditions.
 	testing bool
+
+	// rnd draws node heights (nil: the global generator). See SetRand.
+	rnd func() uint32
 }
+
+// SetRand makes the skiplist draw node heights from fn instead of the
+// global generator, until the next Reset (a simulation's memtables draw
+// from their World, so a run is decided by its seed).
+func (s *Skiplist) SetRand(fn func() uint32) { s.rnd = fn }
 
 // An Inserter holds state between consecutive insertions into a skiplist.
 //
@@ -344,7 +352,12 @@ func (s *Skiplist) newNode(
 }
 
 func (s *Skiplist) randomHeight() uint32 {
-	rnd := rand.Uint32()
+	var rnd uint32
+	if s.rnd != nil {
+		rnd = s.rnd()
+	} else {
+		rnd = rand.Uint32()
+	}
 	h := uint32(1)
 	for h < maxHeight && rnd <= probabilities[h] {
 		h++

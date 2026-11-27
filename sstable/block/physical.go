@@ -134,7 +134,22 @@ func (p *PhysicalBlockMaker) Init(
 	checksumType ChecksumType,
 	compressionCounters *ByKind[LogicalBytesCompressed],
 ) {
-	p.Compressor = MakeCompressor(profile)
+	p.InitWithRand(profile, checksumType, compressionCounters, nil)
+}
+
+// InitWithRand is Init drawing the compressor's seeds from seed (nil: the
+// global generator).
+func (p *PhysicalBlockMaker) InitWithRand(
+	profile *CompressionProfile,
+	checksumType ChecksumType,
+	compressionCounters *ByKind[LogicalBytesCompressed],
+	seed func() uint64,
+) {
+	if seed == nil {
+		p.Compressor = MakeCompressor(profile)
+	} else {
+		p.Compressor = MakeCompressorWithRand(profile, seed)
+	}
 	p.Checksummer.Init(checksumType)
 	p.CompressionCounters = compressionCounters
 }

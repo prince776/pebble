@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"testing"
-	"time"
 
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/crlib/testutils/leaktest"
@@ -18,6 +17,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/sstableinternal"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage"
@@ -179,7 +179,7 @@ func writeValueFetcherState(w *bytes.Buffer, f *ValueFetcher) {
 
 func TestValueFetcherRetrieveRandomized(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := uint64(time.Now().UnixNano())
+	seed := uint64(dstworld.Real().Now().UnixNano())
 	t.Logf("seed: %d", seed)
 
 	ctx := context.Background()

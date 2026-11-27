@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"io"
 	"maps"
 	"slices"
@@ -860,7 +861,7 @@ func (w *layoutWriter) Init(writable objstorage.Writable, opts WriterOptions) {
 	w.writable = writable
 	w.cacheOpts = opts.internal.CacheOpts
 	w.tableFormat = opts.TableFormat
-	w.physBlockMaker.Init(opts.Compression, opts.Checksum, opts.CompressionCounters)
+	w.physBlockMaker.InitWithRand(opts.Compression, opts.Checksum, opts.CompressionCounters, dstworld.Or(opts.World).Rand().Uint64)
 }
 
 type metaIndexHandle struct {

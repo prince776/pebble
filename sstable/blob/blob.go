@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"sync"
 
 	"github.com/cockroachdb/crlib/crhumanize"
@@ -21,6 +22,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/block/blockkind"
 	"github.com/cockroachdb/pebble/sstable/colblk"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 var (
@@ -95,6 +97,8 @@ type FileWriterOptions struct {
 	FlushGovernor       block.FlushGovernor
 	// Only CPUMeasurer.MeasureCPUBlobFileSecondary is used.
 	CpuMeasurer base.CPUMeasurer
+	// World runs the writer's queue goroutine (nil: the real World).
+	World *dst.World
 }
 
 func (o *FileWriterOptions) ensureDefaults() {
@@ -154,9 +158,10 @@ type FileWriter struct {
 	flushGov       block.FlushGovernor
 	physBlockMaker block.PhysicalBlockMaker
 	cpuMeasurer    base.CPUMeasurer
+	world          *dst.World
 	writeQueue     struct {
-		wg  sync.WaitGroup
-		ch  chan compressedBlock
+		wg  dst.WaitGroup
+		ch  dst.Chan[compressedBlock]
 		err error
 	}
 }
@@ -176,10 +181,11 @@ func NewFileWriter(fn base.DiskFileNum, w objstorage.Writable, opts FileWriterOp
 	fw.valuesEncoder.Init()
 	fw.flushGov = opts.FlushGovernor
 	fw.indexEncoder.Init()
-	fw.physBlockMaker.Init(opts.Compression, opts.ChecksumType, opts.CompressionCounters)
+	fw.world = opts.World
+	fw.physBlockMaker.InitWithRand(opts.Compression, opts.ChecksumType, opts.CompressionCounters, dstworld.Or(opts.World).Rand().Uint64)
 	fw.cpuMeasurer = opts.CpuMeasurer
-	fw.writeQueue.ch = make(chan compressedBlock)
-	fw.writeQueue.wg.Go(fw.drainWriteQueue)
+	fw.writeQueue.ch = dst.MakeChan[compressedBlock](dstworld.Or(fw.world), 0)
+	fw.writeQueue.wg.Go(dstworld.Or(fw.world), fw.drainWriteQueue)
 	return fw
 }
 
@@ -271,7 +277,7 @@ func (w *FileWriter) flush() {
 	w.stats.BlockCount++
 	off := w.stats.FileLen
 	w.stats.FileLen += compressedLen + block.TrailerLen
-	w.writeQueue.ch <- compressedBlock{pb: pb, off: off}
+	w.writeQueue.ch.Send(compressedBlock{pb: pb, off: off})
 	w.valuesEncoder.Reset()
 }
 
@@ -281,7 +287,7 @@ func (w *FileWriter) flush() {
 func (w *FileWriter) drainWriteQueue() {
 	// Call once to initialize the CPU measurer.
 	w.cpuMeasurer.MeasureCPU(base.CompactionGoroutineBlobFileSecondary)
-	for cb := range w.writeQueue.ch {
+	for cb := range w.writeQueue.ch.All() {
 		length, err := block.WriteAndReleasePhysicalBlock(cb.pb.Take(), w.w)
 		// Report to the CPU measurer immediately after writing (note that there
 		// may be a time lag until the next block is available to write).
@@ -308,7 +314,7 @@ func (w *FileWriter) Close() (FileWriterStats, error) {
 	}
 	// Inform the write queue we're finished by closing the channel and wait
 	// for it to complete.
-	close(w.writeQueue.ch)
+	w.writeQueue.ch.Close()
 	w.writeQueue.wg.Wait()
 
 	err := func() error {
@@ -377,7 +383,7 @@ func (w *FileWriter) Close() (FileWriterStats, error) {
 	w.w = nil
 	w.stats = FileWriterStats{}
 	w.err = errClosed
-	w.writeQueue.ch = nil
+	w.writeQueue.ch = (dst.Chan[compressedBlock]{})
 	w.writeQueue.err = nil
 	writerPool.Put(w)
 	return stats, nil

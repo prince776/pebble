@@ -33,18 +33,24 @@ type Compressor struct {
 // MakeCompressor returns a Compressor that applies the given compression
 // profile. Close must be called when the compressor is no longer needed.
 func MakeCompressor(profile *CompressionProfile) Compressor {
+	return MakeCompressorWithRand(profile, rand.Uint64)
+}
+
+// MakeCompressorWithRand is MakeCompressor drawing the adaptive
+// compressors' sampling seeds from seed (a simulation's World).
+func MakeCompressorWithRand(profile *CompressionProfile, seed func() uint64) Compressor {
 	c := Compressor{
 		minReductionPercent: profile.MinReductionPercent,
 	}
 
-	c.compressors.DataBlocks = maybeAdaptiveCompressor(profile, profile.DataBlocks)
-	c.compressors.ValueBlocks = maybeAdaptiveCompressor(profile, profile.ValueBlocks)
+	c.compressors.DataBlocks = maybeAdaptiveCompressor(profile, profile.DataBlocks, seed)
+	c.compressors.ValueBlocks = maybeAdaptiveCompressor(profile, profile.ValueBlocks, seed)
 	c.compressors.OtherBlocks = compression.GetCompressor(profile.OtherBlocks)
 	return c
 }
 
 func maybeAdaptiveCompressor(
-	profile *CompressionProfile, setting CompressionSetting,
+	profile *CompressionProfile, setting CompressionSetting, seed func() uint64,
 ) compression.Compressor {
 	if setting.AdaptiveReductionCutoffPercent != 0 && setting.Setting != profile.OtherBlocks {
 		params := compression.AdaptiveCompressorParams{
@@ -53,7 +59,7 @@ func maybeAdaptiveCompressor(
 			ReductionCutoff: float64(setting.AdaptiveReductionCutoffPercent) * 0.01,
 			SampleEvery:     10,
 			SampleHalfLife:  256 * 1024, // 256 KB
-			SamplingSeed:    rand.Uint64(),
+			SamplingSeed:    seed(),
 		}
 		return compression.NewAdaptiveCompressor(params)
 	}

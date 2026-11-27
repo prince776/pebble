@@ -9,7 +9,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"sync"
 	"unsafe"
 
@@ -846,7 +845,7 @@ func (i *Iterator) maybeSampleRead() {
 	}
 	bytesRead := uint64(len(i.key) + i.value.Len())
 	for i.readSampling.bytesUntilReadSampling < bytesRead {
-		i.readSampling.bytesUntilReadSampling += uint64(rand.Uint32N(2 * uint32(samplingPeriod)))
+		i.readSampling.bytesUntilReadSampling += uint64(i.readState.db.opts.World.Rand().Int64N(int64(2 * uint32(samplingPeriod))))
 		// The block below tries to adjust for the case where this is the
 		// first read in a newly-opened iterator. As bytesUntilReadSampling
 		// starts off at zero, we don't want to sample the first read of
@@ -854,7 +853,7 @@ func (i *Iterator) maybeSampleRead() {
 		if !i.readSampling.initialSamplePassed {
 			i.readSampling.initialSamplePassed = true
 			if i.readSampling.bytesUntilReadSampling > bytesRead {
-				if rand.Uint64N(i.readSampling.bytesUntilReadSampling) > bytesRead {
+				if uint64(i.readState.db.opts.World.Rand().Int64N(int64(i.readSampling.bytesUntilReadSampling))) > bytesRead {
 					continue
 				}
 			}

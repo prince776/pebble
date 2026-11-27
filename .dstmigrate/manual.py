@@ -446,5 +446,135 @@ for root, dirs, files in os.walk('.'):
             if 'dstworld.' in open(p).read():
                 imports(p, DW)
 
+# ---- randomness that decides behaviour ----
+# Skiplist heights decide how much of a memtable's arena an entry takes,
+# so when it fills and flushes: a simulated memtable draws them from its
+# World.
+sub('internal/arenaskl/skl.go', '''	// If set to true by tests, then extra delays are added to make it easier to
+	// detect unusual race conditions.
+	testing bool
+}''', '''	// If set to true by tests, then extra delays are added to make it easier to
+	// detect unusual race conditions.
+	testing bool
+
+	// rnd draws node heights (nil: the global generator). See SetRand.
+	rnd func() uint32
+}
+
+// SetRand makes the skiplist draw node heights from fn instead of the
+// global generator, until the next Reset (a simulation's memtables draw
+// from their World, so a run is decided by its seed).
+func (s *Skiplist) SetRand(fn func() uint32) { s.rnd = fn }''')
+sub('internal/arenaskl/skl.go', '''	rnd := rand.Uint32()
+	h := uint32(1)''', '''	var rnd uint32
+	if s.rnd != nil {
+		rnd = s.rnd()
+	} else {
+		rnd = rand.Uint32()
+	}
+	h := uint32(1)''')
+sub('mem_table.go', '''	m.rangeKeySkl.Reset(arena, m.cmp)
+	m.reserved = arena.Size()''', '''	m.rangeKeySkl.Reset(arena, m.cmp)
+	if w := opts.World; w != nil && w.Simulated() {
+		r := w.Rand()
+		m.skl.SetRand(r.Uint32)
+		m.rangeDelSkl.SetRand(r.Uint32)
+		m.rangeKeySkl.SetRand(r.Uint32)
+	}
+	m.reserved = arena.Size()''')
+# Read sampling decides read-triggered compactions.
+sub('iterator.go', 'i.readSampling.bytesUntilReadSampling += uint64(rand.Uint32N(2 * uint32(samplingPeriod)))',
+    'i.readSampling.bytesUntilReadSampling += uint64(i.readState.db.opts.World.Rand().Int64N(int64(2 * uint32(samplingPeriod))))')
+sub('iterator.go', 'if rand.Uint64N(i.readSampling.bytesUntilReadSampling) > bytesRead {',
+    'if uint64(i.readState.db.opts.World.Rand().Int64N(int64(i.readSampling.bytesUntilReadSampling))) > bytesRead {')
+# invariants.Sometimes is Pebble's buggify: no World reaches it (44 call
+# sites, no owner), so it is dst.Current's one use (approved).
+sub('internal/invariants/on.go', '''	return rand.Uint32N(100) < uint32(percent)''', '''	return dst.Current().Rand().IntN(100) < percent //dst:ok no World reaches invariants (Prince, checkpoint 1)''')
+sub('internal/invariants/on.go', '''	if rand.Uint32N(2) == 0 {''', '''	if dst.Current().Rand().IntN(2) == 0 { //dst:ok as Sometimes''')
+sub('internal/invariants/on.go', '''	"math/rand/v2"
+''', '')
+imports('internal/invariants/on.go', DST)
+
+sub('iterator.go', '''	"math/rand/v2"
+''', '')
+# The adaptive compressor's sampling seed decides which algorithm each
+# block gets, so file bytes and sizes: writers draw it from their World.
+sub('sstable/block/compressor.go', '''func MakeCompressor(profile *CompressionProfile) Compressor {
+	c := Compressor{''', '''func MakeCompressor(profile *CompressionProfile) Compressor {
+	return MakeCompressorWithRand(profile, rand.Uint64)
+}
+
+// MakeCompressorWithRand is MakeCompressor drawing the adaptive
+// compressors' sampling seeds from seed (a simulation's World).
+func MakeCompressorWithRand(profile *CompressionProfile, seed func() uint64) Compressor {
+	c := Compressor{''')
+sub('sstable/block/compressor.go', '''maybeAdaptiveCompressor(profile, profile.DataBlocks)''', '''maybeAdaptiveCompressor(profile, profile.DataBlocks, seed)''')
+sub('sstable/block/compressor.go', '''maybeAdaptiveCompressor(profile, profile.ValueBlocks)''', '''maybeAdaptiveCompressor(profile, profile.ValueBlocks, seed)''')
+sub('sstable/block/compressor.go', '''	profile *CompressionProfile, setting CompressionSetting,
+) compression.Compressor {''', '''	profile *CompressionProfile, setting CompressionSetting, seed func() uint64,
+) compression.Compressor {''')
+sub('sstable/block/compressor.go', '''			SamplingSeed:    rand.Uint64(),''', '''			SamplingSeed:    seed(),''')
+sub('sstable/block/physical.go', '''	compressionCounters *ByKind[LogicalBytesCompressed],
+) {
+	p.Compressor = MakeCompressor(profile)''', '''	compressionCounters *ByKind[LogicalBytesCompressed],
+) {
+	p.InitWithRand(profile, checksumType, compressionCounters, nil)
+}
+
+// InitWithRand is Init drawing the compressor's seeds from seed (nil: the
+// global generator).
+func (p *PhysicalBlockMaker) InitWithRand(
+	profile *CompressionProfile,
+	checksumType ChecksumType,
+	compressionCounters *ByKind[LogicalBytesCompressed],
+	seed func() uint64,
+) {
+	if seed == nil {
+		p.Compressor = MakeCompressor(profile)
+	} else {
+		p.Compressor = MakeCompressorWithRand(profile, seed)
+	}''')
+sub('sstable/layout.go', '''	w.physBlockMaker.Init(opts.Compression, opts.Checksum, opts.CompressionCounters)''',
+    '''	w.physBlockMaker.InitWithRand(opts.Compression, opts.Checksum, opts.CompressionCounters, dstworld.Or(opts.World).Rand().Uint64)''')
+# Blob files: the writer's queue goroutine and compressor follow a World.
+sub('sstable/blob/blob.go', '''	// Only CPUMeasurer.MeasureCPUBlobFileSecondary is used.
+	CpuMeasurer base.CPUMeasurer
+}''', '''	// Only CPUMeasurer.MeasureCPUBlobFileSecondary is used.
+	CpuMeasurer base.CPUMeasurer
+	// World runs the writer's queue goroutine (nil: the real World).
+	World *dst.World
+}''')
+sub('sstable/blob/blob.go', '''	cpuMeasurer    base.CPUMeasurer
+	writeQueue     struct {''', '''	cpuMeasurer    base.CPUMeasurer
+	world          *dst.World
+	writeQueue     struct {''')
+sub('sstable/blob/blob.go', '''	fw.physBlockMaker.Init(opts.Compression, opts.ChecksumType, opts.CompressionCounters)''',
+    '''	fw.world = opts.World
+	fw.physBlockMaker.InitWithRand(opts.Compression, opts.ChecksumType, opts.CompressionCounters, dstworld.Or(opts.World).Rand().Uint64)''')
+sub('sstable/blob/blob.go', 'dst.MakeChan[compressedBlock](__w, 0)', 'dst.MakeChan[compressedBlock](dstworld.Or(fw.world), 0)')
+sub('sstable/blob/blob.go', 'fw.writeQueue.wg.Go(__w, fw.drainWriteQueue)', 'fw.writeQueue.wg.Go(dstworld.Or(fw.world), fw.drainWriteQueue)')
+imports("sstable/blob/blob.go", DST, DW)
+imports("sstable/layout.go", DW)
+sub('options.go', '''		ChecksumType:        block.ChecksumTypeCRC32c,
+		FlushGovernor: block.MakeFlushGovernor(''', '''		ChecksumType:        block.ChecksumTypeCRC32c,
+		World:               d.opts.World,
+		FlushGovernor: block.MakeFlushGovernor(''')
+
+# Invariants finalizers assert that objects were closed, and os.Exit when
+# one wasn't. A simulated crash abandons a machine's DB with everything in
+# it open, and finalizers run on the runtime's goroutine, outside any
+# World: a simulated object gets none (dst.Current, as Sometimes).
+sub('internal/invariants/invariants.go', '''func SetFinalizer(obj, finalizer interface{}) {
+	if UseFinalizers {''', '''//
+// Inside a simulation, setting a finalizer does nothing: a simulated crash
+// abandons objects that were never closed, and finalizers would run
+// outside the simulation's schedule.
+func SetFinalizer(obj, finalizer interface{}) {
+	if UseFinalizers {
+		if finalizer != nil && dst.Current().Simulated() { //dst:ok no World reaches invariants (as Sometimes)
+			return
+		}''')
+imports('internal/invariants/invariants.go', DST)
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
