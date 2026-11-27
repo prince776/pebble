@@ -1395,7 +1395,7 @@ func (r *lowDiskSpaceReporter) Report(w *dst.World, availBytes, totalBytes uint6
 		// Normal path.
 		return
 	}
-	if r.shouldReport(threshold, dstworld.NowMono(w)) {
+	if r.shouldReport(threshold, dstworld.NowMono(dstworld.Or(w))) {
 		el.LowDiskSpace(LowDiskSpaceInfo{
 			AvailBytes:       availBytes,
 			TotalBytes:       totalBytes,

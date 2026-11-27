@@ -2491,8 +2491,8 @@ func (i *Iterator) Close() error {
 				// schedule compactions.
 				i.readState.db.compactionSchedulers.Add(1)
 				{
-					goArg2 := i.readState.db
-					goArg2.opts.World.Go(func() { goArg2.maybeScheduleCompactionAsync() })
+					goArg3 := i.readState.db
+					i.readState.db.opts.World.Go(func() { goArg3.maybeScheduleCompactionAsync() })
 				}
 			}
 		}

@@ -182,18 +182,21 @@ func TestCommitPipelineAllocateSeqNum(t *testing.T) {
 	var prepareCount atomic.Uint64
 	var applyCount atomic.Uint64
 	for i := 1; i <= n; i++ {
-		dstworld.Real().Go(func() {
-			func(i int) {
-				defer wg.Done()
-				p.AllocateSeqNum(i, func(_ base.SeqNum) {
-					prepareCount.Add(1)
-				}, func(_ base.SeqNum) {
-					applyCount.Add(1)
-				})
-			}(
+		{
+			goArg4 :=
 
-				i)
-		})
+				i
+			dstworld.Real().Go(func() {
+				func(i int) {
+					defer wg.Done()
+					p.AllocateSeqNum(i, func(_ base.SeqNum) {
+						prepareCount.Add(1)
+					}, func(_ base.SeqNum) {
+						applyCount.Add(1)
+					})
+				}(goArg4)
+			})
+		}
 
 	}
 	wg.Wait()
@@ -270,18 +273,22 @@ func TestCommitPipelineWALClose(t *testing.T) {
 	errCh := dst.MakeChan[error](dstworld.Real(), p.commitQueueSem.Cap())
 	walDone.Add(errCh.Cap())
 	for i := 0; i < errCh.Cap(); i++ {
-		dstworld.Real().Go(func() {
-			func(i int) {
-				b := &Batch{}
-				if err := b.LogData([]byte("foo"), nil); err != nil {
-					errCh.Send(err)
-					return
-				}
-				errCh.Send(p.Commit(b, true /* sync */, false))
-			}(
+		{
+			goArg5 :=
 
-				i)
-		})
+				/* sync */
+				i
+			dstworld.Real().Go(func() {
+				func(i int) {
+					b := &Batch{}
+					if err := b.LogData([]byte("foo"), nil); err != nil {
+						errCh.Send(err)
+						return
+					}
+					errCh.Send(p.Commit(b, true, false))
+				}(goArg5)
+			})
+		}
 
 	}
 

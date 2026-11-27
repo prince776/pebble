@@ -112,14 +112,14 @@ in_func('version_set.go', 'func (vs *versionSet) UpdateVersionLocked(', '__w', '
 sub('table_stats.go', 'sanityCheckStats(c.TableMetadata, &c.TableStats, d.opts.Logger, "collected stats")',
     'sanityCheckStats(d.opts.World, c.TableMetadata, &c.TableStats, d.opts.Logger, "collected stats")')
 sub('table_stats.go', 'func sanityCheckStats(\n', 'func sanityCheckStats(\n\tw *dst.World,\n')
-in_func('table_stats.go', 'func sanityCheckStats(', '__w', 'w')
+in_func('table_stats.go', 'func sanityCheckStats(', '__w', 'dstworld.Or(w)')
 sub('event.go', 'func (r *lowDiskSpaceReporter) Report(availBytes, totalBytes uint64, el *EventListener) {',
     'func (r *lowDiskSpaceReporter) Report(w *dst.World, availBytes, totalBytes uint64, el *EventListener) {')
-in_func('event.go', 'func (r *lowDiskSpaceReporter) Report(', '__w', 'w')
+in_func('event.go', 'func (r *lowDiskSpaceReporter) Report(', '__w', 'dstworld.Or(w)')
 sub('compaction.go', 'd.lowDiskSpaceReporter.Report(space.AvailBytes', 'd.lowDiskSpaceReporter.Report(d.opts.World, space.AvailBytes')
 for f in ['func ingestLoad1(', 'func ingestLoad1External(', 'func ingestSynthesizeShared(']:
-    in_func('ingest.go', f, '__w', 'opts.World')
-in_func('iterator.go', 'func (i *Iterator) Close() error', '__w.Go(', 'goArg2.opts.World.Go(')
+    in_func('ingest.go', f, '__w', 'dstworld.Or(opts.World)')
+in_func('iterator.go', 'func (i *Iterator) Close() error', '__w.Go(', 'i.readState.db.opts.World.Go(')
 
 # ---- compaction_scheduler.go ----
 sub('compaction_scheduler.go', 'func newConcurrencyLimitScheduler(ts schedulerTimeSource) *ConcurrencyLimitScheduler {',
@@ -628,6 +628,17 @@ for _f in _sp.run(['grep', '-rl', '--include=*.go', 'panic("dstmigrate: no selec
     _s = open(_f).read().replace('panic("dstmigrate: no select case ran")', 'panic(errors.AssertionFailedf("dstmigrate: no select case ran"))')
     open(_f, 'w').write(_s)
     imports(_f, 'github.com/cockroachdb/errors')
+
+# Tests that build a bare DB: the migrated code reads d.opts.World.
+sub('download_test.go', '''	d := DB{
+		cmp:         cmp,
+		objProvider: objProvider,
+	}''', '''	d := DB{
+		cmp:         cmp,
+		objProvider: objProvider,
+		opts:        &Options{World: dstworld.Real()},
+	}''')
+imports('download_test.go', DW)
 
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

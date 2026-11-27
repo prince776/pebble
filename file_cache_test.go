@@ -660,50 +660,53 @@ func testFileCacheRandomAccess(t *testing.T, concurrent bool) {
 
 	errc := dst.MakeChan[error](dstworld.Real(), N)
 	for i := 0; i < N; i++ {
-		dstworld.Real().Go(func() {
-			func(i int) {
-				rngMu.Lock()
-				tableNum, sleepTime := rng.IntN(fileCacheTestNumTables), rng.IntN(1000)
-				rngMu.Unlock()
-				m := &manifest.TableMetadata{TableNum: base.TableNum(tableNum)}
-				m.InitPhysicalBacking()
-				m.TableBacking.Ref()
-				defer m.TableBacking.Unref()
-				iters, err := h.newIters(context.Background(), m, nil, internalIterOpts{}, iterPointKeys)
-				if err != nil {
-					errc.Send(errors.Errorf("i=%d, fileNum=%d: find: %v", i, tableNum, err))
-					return
-				}
-				iter := iters.Point()
-				kv := iter.SeekGE([]byte("k"), base.SeekGEFlagsNone)
-				if concurrent {
-					dstworld.Real().Sleep(time.Duration(sleepTime) * time.Microsecond)
-				}
-				if kv == nil {
-					errc.Send(errors.Errorf("i=%d, fileNum=%d: valid.0: got false, want true", i, tableNum))
-					return
-				}
-				v, _, err := kv.Value(nil)
-				if err != nil {
-					errc.Send(errors.Errorf("i=%d, fileNum=%d: err extracting value: %v", err))
-				}
-				if got := len(v); got != tableNum {
-					errc.Send(errors.Errorf("i=%d, fileNum=%d: value: got %d bytes, want %d", i, tableNum, got, tableNum))
-					return
-				}
-				if kv := iter.Next(); kv != nil {
-					errc.Send(errors.Errorf("i=%d, fileNum=%d: next.1: got true, want false", i, tableNum))
-					return
-				}
-				if err := iter.Close(); err != nil {
-					errc.Send(errors.Wrapf(err, "close error i=%d, fileNum=%dv", i, tableNum))
-					return
-				}
-				errc.Send(nil)
-			}(
+		{
+			goArg6 :=
 
-				i)
-		})
+				i
+			dstworld.Real().Go(func() {
+				func(i int) {
+					rngMu.Lock()
+					tableNum, sleepTime := rng.IntN(fileCacheTestNumTables), rng.IntN(1000)
+					rngMu.Unlock()
+					m := &manifest.TableMetadata{TableNum: base.TableNum(tableNum)}
+					m.InitPhysicalBacking()
+					m.TableBacking.Ref()
+					defer m.TableBacking.Unref()
+					iters, err := h.newIters(context.Background(), m, nil, internalIterOpts{}, iterPointKeys)
+					if err != nil {
+						errc.Send(errors.Errorf("i=%d, fileNum=%d: find: %v", i, tableNum, err))
+						return
+					}
+					iter := iters.Point()
+					kv := iter.SeekGE([]byte("k"), base.SeekGEFlagsNone)
+					if concurrent {
+						dstworld.Real().Sleep(time.Duration(sleepTime) * time.Microsecond)
+					}
+					if kv == nil {
+						errc.Send(errors.Errorf("i=%d, fileNum=%d: valid.0: got false, want true", i, tableNum))
+						return
+					}
+					v, _, err := kv.Value(nil)
+					if err != nil {
+						errc.Send(errors.Errorf("i=%d, fileNum=%d: err extracting value: %v", err))
+					}
+					if got := len(v); got != tableNum {
+						errc.Send(errors.Errorf("i=%d, fileNum=%d: value: got %d bytes, want %d", i, tableNum, got, tableNum))
+						return
+					}
+					if kv := iter.Next(); kv != nil {
+						errc.Send(errors.Errorf("i=%d, fileNum=%d: next.1: got true, want false", i, tableNum))
+						return
+					}
+					if err := iter.Close(); err != nil {
+						errc.Send(errors.Wrapf(err, "close error i=%d, fileNum=%dv", i, tableNum))
+						return
+					}
+					errc.Send(nil)
+				}(goArg6)
+			})
+		}
 
 		if !concurrent {
 			require.NoError(t, dstRecv(errc))

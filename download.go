@@ -321,7 +321,10 @@ func (d *DB) tryLaunchDownloadForFile(
 	c.isDownload = true
 	d.mu.compact.downloadingCount++
 	c.AddInProgressLocked(d)
-	d.opts.World.Go(func() { d.compact(c, doneCh) })
+	{
+		goArg2 := doneCh
+		d.opts.World.Go(func() { d.compact(c, goArg2) })
+	}
 	return doneCh, true
 }
 

@@ -32,6 +32,7 @@ func TestDownloadTask(t *testing.T) {
 	d := DB{
 		cmp:         cmp,
 		objProvider: objProvider,
+		opts:        &Options{World: dstworld.Real()},
 	}
 
 	var vers *manifest.Version

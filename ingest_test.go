@@ -2573,19 +2573,22 @@ func TestConcurrentIngest(t *testing.T) {
 
 	// Perform N ingestions concurrently.
 	for i := 0; i < errCh.Cap(); i++ {
-		dstworld.Real().Go(func() {
-			func(i int) {
-				err := d.Ingest(context.Background(), []string{src(i)})
-				if err == nil {
-					if _, err = d.opts.FS.Stat(src(i)); oserror.IsNotExist(err) {
-						err = nil
-					}
-				}
-				errCh.Send(err)
-			}(
+		{
+			goArg7 :=
 
-				i)
-		})
+				i
+			dstworld.Real().Go(func() {
+				func(i int) {
+					err := d.Ingest(context.Background(), []string{src(i)})
+					if err == nil {
+						if _, err = d.opts.FS.Stat(src(i)); oserror.IsNotExist(err) {
+							err = nil
+						}
+					}
+					errCh.Send(err)
+				}(goArg7)
+			})
+		}
 
 	}
 	for i := 0; i < errCh.Cap(); i++ {

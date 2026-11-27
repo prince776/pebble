@@ -2040,7 +2040,10 @@ func runRandomizedCrashTest(t *testing.T, opts randomizedCrashTestOptions) {
 			}
 			wg.Add(1)
 			{
-				goArg3 :=
+				goArg8 :=
+
+					n
+				goArg9 :=
 
 					uint64(count)
 				dstworld.Real().Go(func() {
@@ -2051,9 +2054,7 @@ func runRandomizedCrashTest(t *testing.T, opts randomizedCrashTestOptions) {
 						if maybeSync == Sync {
 							transitionState(n, count, kvSet)
 						}
-					}(
-
-						n, goArg3)
+					}(goArg8, goArg9)
 				})
 			}
 

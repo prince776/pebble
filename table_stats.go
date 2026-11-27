@@ -794,13 +794,13 @@ func sanityCheckStats(
 				redact.Safe(stats.PointDeletionsBytesEstimate),
 				redact.Safe(stats.RangeDeletionsBytesEstimate)))
 		}
-		if v := lastSanityCheckStatsLog.Load(); v == 0 || dstworld.MonoElapsed(w, v) > 30*time.Second {
+		if v := lastSanityCheckStatsLog.Load(); v == 0 || dstworld.MonoElapsed(dstworld.Or(w), v) > 30*time.Second {
 			logger.Errorf("%s: table %s has extreme deletion bytes estimates: point=%d range=%d",
 				info, meta.TableNum,
 				redact.Safe(stats.PointDeletionsBytesEstimate),
 				redact.Safe(stats.RangeDeletionsBytesEstimate),
 			)
-			lastSanityCheckStatsLog.Store(dstworld.NowMono(w))
+			lastSanityCheckStatsLog.Store(dstworld.NowMono(dstworld.Or(w)))
 		}
 	}
 }

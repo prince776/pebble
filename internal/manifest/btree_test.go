@@ -446,9 +446,10 @@ func TestBTreeCloneConcurrentOperations(t *testing.T) {
 				wg.Add(1)
 				c := tr.Clone()
 				{
-					goArg1 := &c
-					goArg2 := i + 1
-					dstworld.Real().Go(func() { populate(goArg1, goArg2) })
+					goArg1 := populate
+					goArg2 := &c
+					goArg3 := i + 1
+					dstworld.Real().Go(func() { goArg1(goArg2, goArg3) })
 				}
 			}
 		}
@@ -459,8 +460,9 @@ func TestBTreeCloneConcurrentOperations(t *testing.T) {
 	var tr btree[*TableMetadata]
 	tr.bcmp = cmp
 	{
-		goArg3 := &tr
-		dstworld.Real().Go(func() { populate(goArg3, 0) })
+		goArg4 := populate
+		goArg5 := &tr
+		dstworld.Real().Go(func() { goArg4(goArg5, 0) })
 	}
 	wg.Wait()
 	treeC.Close()

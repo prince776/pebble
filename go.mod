@@ -24,7 +24,7 @@ require (
 	github.com/olekukonko/tablewriter v0.0.5
 	github.com/pkg/errors v0.9.1
 	github.com/pmezard/go-difflib v1.0.0
-	github.com/prince776/go-dst-kit v0.2.1-0.20261127230655-4c95f12585bb
+	github.com/prince776/go-dst-kit v0.2.1-0.20261127233302-cc88308a6fbd
 	github.com/prometheus/client_golang v1.16.0
 	github.com/prometheus/client_model v0.3.0
 	github.com/puzpuzpuz/xsync/v3 v3.5.1

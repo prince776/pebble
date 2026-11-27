@@ -288,33 +288,38 @@ func TestReadShardConcurrent(t *testing.T) {
 	}
 	for _, r := range differentReaders {
 		for j := 0; j < r.numReaders; j++ {
-			dstworld.Real().Go(func() {
-				func(r *testSyncReaders, index int) {
-					v, rh, _, _, _, err := r.handle.GetWithReadHandle(context.Background(), r.fileNum, r.offset, base.MakeLevel(0), CategorySSTableData)
-					require.NoError(t, err)
-					if v != nil {
-						require.Equal(t, r.val, v.RawBuffer())
+			{
+				goArg1 :=
+
+					j
+				dstworld.Real().Go(func() {
+					func(r *testSyncReaders, index int) {
+						v, rh, _, _, _, err := r.handle.GetWithReadHandle(context.Background(), r.fileNum, r.offset, base.MakeLevel(0), CategorySSTableData)
+						require.NoError(t, err)
+						if v != nil {
+							require.Equal(t, r.val, v.RawBuffer())
+							v.Release()
+							r.wg.Done()
+							return
+						}
+						if r.sleepDuration > 0 {
+							dstworld.Real().Sleep(r.sleepDuration)
+						}
+						if r.readerWithErrIndex == index {
+							rh.SetReadError(errors.Errorf("error"))
+							r.wg.Done()
+							return
+						}
+						v = Alloc(len(r.val))
+						copy(v.RawBuffer(), r.val)
+						rh.SetReadValue(v)
 						v.Release()
 						r.wg.Done()
-						return
-					}
-					if r.sleepDuration > 0 {
-						dstworld.Real().Sleep(r.sleepDuration)
-					}
-					if r.readerWithErrIndex == index {
-						rh.SetReadError(errors.Errorf("error"))
-						r.wg.Done()
-						return
-					}
-					v = Alloc(len(r.val))
-					copy(v.RawBuffer(), r.val)
-					rh.SetReadValue(v)
-					v.Release()
-					r.wg.Done()
-				}(
+					}(
 
-					r, j)
-			})
+						r, goArg1)
+				})
+			}
 
 		}
 	}
