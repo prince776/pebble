@@ -576,5 +576,10 @@ func SetFinalizer(obj, finalizer interface{}) {
 		}''')
 imports('internal/invariants/invariants.go', DST)
 
+# Escapes dstlint reports in library code, excused.
+sub('internal/cache/value.go', '''var valueEntryGoAllocated = !buildtags.Cgo || (invariants.UseFinalizers && rand.IntN(2) == 0)''',
+    '''var valueEntryGoAllocated = !buildtags.Cgo || (invariants.UseFinalizers && rand.IntN(2) == 0) //dst:ok once per process; constant without cgo, as simulations build''')
+sub('sstable/test_fixtures.go', '''		f, err := os.Open(filepath.FromSlash("testdata/h.txt"))''', '''		f, err := os.Open(filepath.FromSlash("testdata/h.txt")) //dst:ok fixtures for Pebble's own tests, on the real disk''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

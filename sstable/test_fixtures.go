@@ -46,7 +46,7 @@ var hamletWordCountState struct {
 func hamletWordCount() testKVs {
 	hamletWordCountState.once.Do(func() {
 		wordCount := make(map[string]string)
-		f, err := os.Open(filepath.FromSlash("testdata/h.txt"))
+		f, err := os.Open(filepath.FromSlash("testdata/h.txt")) //dst:ok fixtures for Pebble's own tests, on the real disk
 		if err != nil {
 			panic(err)
 		}

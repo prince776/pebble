@@ -46,7 +46,7 @@ type Value struct {
 // code blocks.
 const valueEntryCanBeGoAllocated = !buildtags.Cgo || invariants.UseFinalizers
 
-var valueEntryGoAllocated = !buildtags.Cgo || (invariants.UseFinalizers && rand.IntN(2) == 0)
+var valueEntryGoAllocated = !buildtags.Cgo || (invariants.UseFinalizers && rand.IntN(2) == 0) //dst:ok once per process; constant without cgo, as simulations build
 
 // Alloc allocates a byte slice of the specified size, possibly reusing
 // previously allocated but unused memory. The memory backing the value is

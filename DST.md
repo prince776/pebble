@@ -422,3 +422,16 @@ check (each seed run twice) covers it.
 `run.sh` now sets aside every added `dst_*.go`, in any package, while
 dstmigrate type-checks the base, and restores them however the run ends.
 Two consecutive runs give the same tree.
+
+### 10.2 dstlint
+
+The 14 migrated packages opt in with a `dst_simulated.go` holding
+`//dst:simulated`. dstlint over them and `internal/invariants` reports
+nothing in library code. Two lines are excused with `//dst:ok`: the
+once-per-process allocation choice in `internal/cache/value.go`, and the
+Hamlet fixture `sstable/test_fixtures.go` reads from the real disk for
+Pebble's own tests. Before those excuses, dstlint reported exactly those
+two lines.
+
+What it still reports is in `_test.go` files: Pebble's own tests on
+the real World (`-real-fs '*'`), which never run in a simulation.
