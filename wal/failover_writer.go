@@ -670,6 +670,7 @@ func (ww *failoverWriter) switchToNewDir(dir dirAndFileHandle) error {
 
 		w := record.NewLogWriter(recorderAndWriter, base.DiskFileNum(ww.opts.wn),
 			record.LogWriterConfig{
+				World:                     ww.opts.world,
 				WALMinSyncInterval:        ww.opts.minSyncInterval,
 				WALFileOpHistogram:        histogram,
 				QueueSemChan:              ww.opts.queueSemChan,

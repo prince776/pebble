@@ -390,7 +390,8 @@ Randomness that decides what Pebble does now comes from a World:
   use approved at checkpoint 1.
 
 `invariants.SetFinalizer` does nothing inside a simulation, through
-`dst.Current()` as Sometimes does. A simulated crash abandons a machine's
+`dst.Current()` as Sometimes does: its second use, and so far its last
+(approved; a third needs asking first). A simulated crash abandons a machine's
 DB with everything in it open, and the finalizers would `os.Exit` from
 the runtime's goroutine, outside the schedule.
 
@@ -435,3 +436,33 @@ two lines.
 
 What it still reports is in `_test.go` files: Pebble's own tests on
 the real World (`-real-fs '*'`), which never run in a simulation.
+
+### 10.3 First run of a DB in a simulation
+
+`TestDSTSmoke` (root package): open, 200 synced sets, flush, close,
+reopen, read back, with no faults. 50 seeds pass, with the
+determinism check. Getting there found five places where the World
+wasn't passed. Each silently fell back to the real World:
+
+- `cache.NewWithWorld` started the cache's metrics goroutine on the real
+  World before setting the World. It now builds the shards itself, four
+  of them in a simulation, so evictions don't depend on GOMAXPROCS.
+  `FileCacheShards` defaults to 4 in a simulation for the same reason.
+- `wal.Options` in `Open`, the standalone manager's and the failover
+  writer's `LogWriterConfig`, and the checkpoint's WAL copy.
+- `Options.MakeWriterOptions`: flush and compaction tables ran their
+  write queue on the real World, and the flush hung.
+
+The last one hung without a report, which was a hole in go-dst-kit. A
+`WaitGroup.Done` from a goroutine outside the World that should wake
+simulated waiters skipped the wake-up. It is now reported as misuse
+(go-dst-kit 9e4dd5b). A second library fix (1b2185e): a killed
+goroutine's deferred `Unlock` of a mutex it had already released (the
+delete pacer's "defer Unlock; Unlock; wait; Lock") crashed the process
+when Shutdown unwound it. Both are on `adopt/pebble`, after main
+23a5a36. `go.mod` pins main; the go.work picks up the fixes until they
+merge.
+
+Constraint for the harness: binary-fuse table filters wait on a
+process-wide semaphore outside the World. Simulations use bloom filters
+(the default) or none.

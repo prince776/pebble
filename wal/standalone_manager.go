@@ -223,6 +223,7 @@ func (m *StandaloneManager) Create(wn NumWAL, jobID int) (Writer, error) {
 		PreallocateSize: m.o.PreallocateSize(),
 	})
 	w := record.NewLogWriter(newLogFile, newLogNum, record.LogWriterConfig{
+		World:               m.o.World,
 		WALMinSyncInterval:  m.o.MinSyncInterval,
 		WALFileOpHistogram:  m.o.PrimaryFileOpHistogram,
 		QueueSemChan:        m.o.QueueSemChan,

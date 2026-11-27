@@ -121,9 +121,13 @@ func New(size int64) *Cache {
 // shards.
 func NewWithShards(size int64, shards int) *Cache { return newWithShards(nil, size, shards) }
 
-// NewWithWorld is New for a cache whose readers wait in w (nil: the real
-// World).
+// NewWithWorld is New for a cache whose readers wait, and whose metrics
+// goroutine runs, in w (nil: the real World). A simulated cache has a
+// fixed number of shards, so its evictions don't depend on GOMAXPROCS.
 func NewWithWorld(w *dst.World, size int64) *Cache {
+	if w != nil && w.Simulated() {
+		return newWithShards(w, size, 4)
+	}
 	c := New(size)
 	c.setWorld(w)
 	return c

@@ -448,6 +448,7 @@ func (d *DB) Checkpoint(
 	// WALs to aid corruption postmortem debugging should we need them.
 	for _, log := range allLogicalLogs {
 		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{
+			World:               d.opts.World,
 			WriteWALSyncOffsets: func() bool { return formatVers > FormatWALSyncChunks },
 		})
 		if ckErr != nil {

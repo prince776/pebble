@@ -292,6 +292,7 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 	d.mu.log.metrics = WALMetrics{}
 
 	walOpts := wal.Options{
+		World:                opts.World,
 		Primary:              rs.dirs.WALPrimary,
 		Secondary:            rs.dirs.WALSecondary,
 		MinUnflushedWALNum:   wal.NumWAL(d.mu.versions.minUnflushedLogNum),

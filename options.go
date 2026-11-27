@@ -1752,6 +1752,10 @@ func (o *Options) EnsureDefaults() {
 	}
 	if o.Experimental.FileCacheShards <= 0 {
 		o.Experimental.FileCacheShards = runtime.GOMAXPROCS(0)
+		if o.World != nil && o.World.Simulated() {
+			// Evictions must not depend on the process running the seed.
+			o.Experimental.FileCacheShards = 4
+		}
 	}
 	if o.Experimental.MultiLevelCompactionHeuristic == nil {
 		o.Experimental.MultiLevelCompactionHeuristic = OptionWriteAmpHeuristic
@@ -2751,6 +2755,7 @@ func (o *Options) MakeReaderOptions() sstable.ReaderOptions {
 // from the corresponding options in the receiver.
 func (o *Options) MakeWriterOptions(level int, format sstable.TableFormat) sstable.WriterOptions {
 	writerOpts := sstable.WriterOptions{
+		World:                      o.World,
 		TableFormat:                format,
 		Comparer:                   o.Comparer,
 		BlockPropertyCollectors:    o.BlockPropertyCollectors,
