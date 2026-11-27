@@ -233,7 +233,7 @@ func (p *dirProber) probeLoop() {
 					ticker.reset(p.interval)
 				}
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 		if p.iterationForTesting != (dst.Chan[struct{}]{}) {
@@ -514,7 +514,7 @@ func (m *failoverMonitor) monitorLoop(shouldQuiesce dst.Chan[struct{}]) {
 					m.mu.Unlock()
 				}
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 		if m.opts.monitorStateForTesting != nil {

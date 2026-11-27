@@ -363,7 +363,7 @@ func (es *EventuallyFileOnlySnapshot) transitionToFileOnlySnapshot(vers *manifes
 			return ErrClosed
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 	if es.mu.snap == nil {
@@ -400,7 +400,7 @@ func (es *EventuallyFileOnlySnapshot) isClosed() bool {
 		case 2:
 			return false
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 }
@@ -430,7 +430,7 @@ func (es *EventuallyFileOnlySnapshot) waitForFlush(ctx context.Context, dur time
 				return ctx.Err()
 			case 3:
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 		// Check if the current mutable memtable contains keys less than seqNum.
@@ -545,7 +545,7 @@ func (es *EventuallyFileOnlySnapshot) NewIterWithContext(
 			panic(ErrClosed)
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 

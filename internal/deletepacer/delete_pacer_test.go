@@ -8,6 +8,7 @@ package deletepacer
 
 import (
 	"fmt"
+	"github.com/cockroachdb/errors"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -221,7 +222,7 @@ func TestCloseWithPacing(t *testing.T) {
 		case 2:
 			t.Fatalf("timed out waiting for cleanupManager.Close() to return")
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 }

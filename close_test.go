@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"context"
+	"github.com/cockroachdb/errors"
 	"io"
 	"testing"
 	"time"
@@ -91,7 +92,7 @@ func TestCloseWithBlockedRemoteIO(t *testing.T) {
 		case 2:
 			t.Fatal("DB.Close() hung; background operations likely blocked on remote I/O")
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 }

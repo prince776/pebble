@@ -370,7 +370,7 @@ func (s *ConcurrencyLimitScheduler) UpdateGetAllowedWithoutPermission() {
 			case 1:
 			case 2:
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}
@@ -442,7 +442,7 @@ func (s *ConcurrencyLimitScheduler) periodicGranter() {
 				ticker.stop()
 				return
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 		if s.periodicGranterRanChForTesting != (dst.Chan[struct{}]{}) {

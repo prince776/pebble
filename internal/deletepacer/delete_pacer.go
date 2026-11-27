@@ -139,7 +139,7 @@ func (dp *DeletePacer) Close() {
 		case 1:
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 	dp.waitGroup.Wait()
@@ -216,7 +216,7 @@ func (dp *DeletePacer) mainLoop() {
 				case 2:
 					timer.Stop()
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 			dp.mu.Lock()
@@ -278,7 +278,7 @@ func (dp *DeletePacer) Enqueue(jobID int, files ...ObsoleteFile) {
 		case 1:
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 }

@@ -81,7 +81,7 @@ func TestTry(t *testing.T) {
 			case 2:
 				return nil
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	})
@@ -1742,7 +1742,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 				require.NoError(t, d.Flush())
 				dstworld.Real().Sleep(100 * time.Millisecond)
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}
@@ -1849,7 +1849,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 		case 2:
 			t.Fatal("did not get blocked on a flush")
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 	// Add one memtable to flush queue, and finish it off.
@@ -1988,7 +1988,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 		case 2:
 			t.Fatal("did not get blocked on an intra L0 compaction")
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 
@@ -2378,7 +2378,7 @@ func TestElevateThresholdAfterWriteStallUnblocksStall(t *testing.T) {
 			t.Fatalf("write stall did not terminate")
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 	require.True(t, testWALManager.elevateWriteStallThreshold.Load())

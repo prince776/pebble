@@ -672,7 +672,7 @@ func TestSyncRecordGeneralized(t *testing.T) {
 			t.Fatalf("should not sync")
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 	if f.writePos.Load() == offset {
@@ -738,7 +738,7 @@ func TestSyncRecordGeneralizedWithCloseError(t *testing.T) {
 			t.Fatalf("should not sync")
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 	if f.writePos.Load() == offset {

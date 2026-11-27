@@ -217,7 +217,7 @@ func (e *readEntry) waitForReadPermissionOrHandle(
 				case 1:
 				case 2:
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 		}
@@ -281,7 +281,7 @@ func (e *readEntry) waitForReadPermissionOrHandle(
 				// e.mu, and take the turn. So try to actually get the turn by trying
 				// again in the loop.
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}
@@ -364,7 +364,7 @@ func (e *readEntry) setReadError(err error) {
 			case 2:
 				panic(errors.AssertionFailedf("channel is not empty"))
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}

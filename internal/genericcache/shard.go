@@ -158,7 +158,7 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 				return v
 			case 2:
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 		// Slow path: value is still initializing; wait with cancellation.
@@ -181,7 +181,7 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 				cancelled.initialized.Close()
 				return cancelled
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}
@@ -218,7 +218,7 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 				return v
 			case 2:
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 		{
@@ -240,7 +240,7 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 				cancelled.initialized.Close()
 				return cancelled
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 

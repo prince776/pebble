@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/errors"
 	"io"
 	"runtime"
 	"sort"
@@ -339,7 +340,7 @@ func TestCheckpointCompaction(t *testing.T) {
 					return
 				case 2:
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 		}

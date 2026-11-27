@@ -620,5 +620,14 @@ sub('options.go', '''	writerOpts := sstable.WriterOptions{
 		World:                      o.World,
 		TableFormat:                format,''')
 
+# Pebble's lint wants assertion panics: dstmigrate's unreachable select
+# fallthrough becomes errors.AssertionFailedf.
+import subprocess as _sp
+for _f in _sp.run(['grep', '-rl', '--include=*.go', 'panic("dstmigrate: no select case ran")', '.'], capture_output=True, text=True).stdout.split():
+    _f = _f.removeprefix('./')
+    _s = open(_f).read().replace('panic("dstmigrate: no select case ran")', 'panic(errors.AssertionFailedf("dstmigrate: no select case ran"))')
+    open(_f, 'w').write(_s)
+    imports(_f, 'github.com/cockroachdb/errors')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

@@ -1425,7 +1425,7 @@ func TestBatchCommitStats(t *testing.T) {
 					case 2:
 						done = true
 					default:
-						panic("dstmigrate: no select case ran")
+						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 					}
 				}
 				if done {

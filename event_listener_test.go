@@ -291,7 +291,7 @@ func TestWriteStallEvents(t *testing.T) {
 						case 1:
 						case 2:
 						default:
-							panic("dstmigrate: no select case ran")
+							panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 						}
 					}
 				},

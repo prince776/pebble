@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/errors"
 	"math/rand/v2"
 	"runtime"
 	"strconv"
@@ -700,7 +701,7 @@ func TestMetricsWALBytesWrittenMonotonicity(t *testing.T) {
 						return
 					case 2:
 					default:
-						panic("dstmigrate: no select case ran")
+						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 					}
 				}
 				n := testkeys.WriteKey(buf, ks, uint64(i)%ks.Count())
@@ -725,7 +726,7 @@ func TestMetricsWALBytesWrittenMonotonicity(t *testing.T) {
 					return
 				case 2:
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 

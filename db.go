@@ -1764,7 +1764,7 @@ func (d *DB) Compact(ctx context.Context, start, end []byte, parallelize bool) e
 			case 2:
 				return ctx.Err()
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}
@@ -1884,7 +1884,7 @@ func (d *DB) manualCompact(
 					return err
 				}
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}

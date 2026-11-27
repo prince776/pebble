@@ -142,7 +142,7 @@ func (d *DB) waitForDownloadTasks(ctx context.Context, tasks []*downloadSpanTask
 					return err
 				}
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}
@@ -376,7 +376,7 @@ func (d *DB) tryLaunchDownloadCompaction(
 					// The compaction is still running, go to the next bookmark.
 					continue
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 		}

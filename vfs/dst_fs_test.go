@@ -5,8 +5,7 @@
 package vfs
 
 import (
-	"errors"
-	"fmt"
+	"github.com/cockroachdb/errors"
 	"io"
 	"os"
 	"slices"
@@ -53,7 +52,7 @@ func checkDSTFS(fs FS) error {
 	expect := func(name, want string) error {
 		got, err := read(name)
 		if err != nil || got != want {
-			return fmt.Errorf("%s reads %q (%v), want %q", name, got, err, want)
+			return errors.Errorf("%s reads %q (%v), want %q", name, got, err, want)
 		}
 		return nil
 	}
@@ -75,10 +74,10 @@ func checkDSTFS(fs FS) error {
 		return err
 	}
 	if err := expect("db/foo", "foo"); err != nil {
-		return fmt.Errorf("after Create over a link: %w", err)
+		return errors.Errorf("after Create over a link: %w", err)
 	}
 	if err := fs.Link("db/foo", "db/bar"); !oserror.IsExist(err) {
-		return fmt.Errorf("Link onto an existing name: %v, want an exist error", err)
+		return errors.Errorf("Link onto an existing name: %v, want an exist error", err)
 	}
 	// ReuseForWrite keeps the old bytes it doesn't overwrite.
 	if err := write("db/wal/000001.log", "old-old-old"); err != nil {
@@ -95,10 +94,10 @@ func checkDSTFS(fs FS) error {
 		return err
 	}
 	if err := expect("db/wal/000002.log", "new-old-old"); err != nil {
-		return fmt.Errorf("after ReuseForWrite: %w", err)
+		return errors.Errorf("after ReuseForWrite: %w", err)
 	}
 	if _, err := fs.Stat("db/wal/000001.log"); !oserror.IsNotExist(err) {
-		return fmt.Errorf("the reused file's old name: %v, want not-exist", err)
+		return errors.Errorf("the reused file's old name: %v, want not-exist", err)
 	}
 	// List, Stat, a directory sync, Remove.
 	names, err := fs.List("db")
@@ -107,24 +106,24 @@ func checkDSTFS(fs FS) error {
 	}
 	slices.Sort(names)
 	if !slices.Equal(names, []string{"bar", "foo", "wal"}) {
-		return fmt.Errorf("List(db) = %v", names)
+		return errors.Errorf("List(db) = %v", names)
 	}
 	if fi, err := fs.Stat("db/foo"); err != nil || fi.Size() != 3 || fi.IsDir() {
-		return fmt.Errorf("Stat(db/foo) = %v, %v", fi, err)
+		return errors.Errorf("Stat(db/foo) = %v, %v", fi, err)
 	}
 	d, err := fs.OpenDir("db")
 	if err != nil {
 		return err
 	}
 	if err := d.Sync(); err != nil {
-		return fmt.Errorf("directory sync: %w", err)
+		return errors.Errorf("directory sync: %w", err)
 	}
 	d.Close()
 	if err := fs.Remove("db/bar"); err != nil {
 		return err
 	}
 	if _, err := fs.Open("db/bar"); !oserror.IsNotExist(err) {
-		return fmt.Errorf("Open of a removed file: %v, want not-exist", err)
+		return errors.Errorf("Open of a removed file: %v, want not-exist", err)
 	}
 	// Locks are exclusive until released.
 	l, err := fs.Lock("db/LOCK")
@@ -139,7 +138,7 @@ func checkDSTFS(fs FS) error {
 	}
 	l, err = fs.Lock("db/LOCK")
 	if err != nil {
-		return fmt.Errorf("Lock after release: %w", err)
+		return errors.Errorf("Lock after release: %w", err)
 	}
 	return l.Close()
 }

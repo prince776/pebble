@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"container/list"
 	"fmt"
+	"github.com/cockroachdb/errors"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -121,7 +122,7 @@ func (m *manualTime) advance(duration time.Duration) {
 				case 2:
 					panic("ticker channel full")
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 			t.nextTick = t.nextTick.Add(t.duration)
@@ -163,7 +164,7 @@ loop:
 			case 2:
 				break loop
 			default:
-				panic("dstmigrate: no select case ran")
+				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
 		}
 	}
@@ -585,7 +586,7 @@ func sendWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch 
 		case 2:
 			t.Fatalf("send expired at %s %s", td.Pos, waitStr)
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 }
@@ -604,7 +605,7 @@ func recvWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch 
 		case 2:
 			t.Fatalf("send expired at %s %s", td.Pos, waitStr)
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 }

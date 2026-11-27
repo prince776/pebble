@@ -1310,7 +1310,7 @@ func runCompactionTest(
 						td.Fatalf(t, "manual compaction did not block for ongoing\n%s", s)
 					case 2:
 					default:
-						panic("dstmigrate: no select case ran")
+						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 					}
 				}
 
@@ -1337,7 +1337,7 @@ func runCompactionTest(
 					td.Fatalf(t, "manual compaction did not block for ongoing\n%s", s)
 				case 2:
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 
@@ -1400,7 +1400,7 @@ func runCompactionTest(
 						return nil
 					case 2:
 					default:
-						panic("dstmigrate: no select case ran")
+						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 					}
 				}
 				if cancelFunc.Load() == nil {
@@ -2888,7 +2888,7 @@ func TestCompaction_UpdateVersionFails(t *testing.T) {
 				case 1:
 				case 2:
 				default:
-					panic("dstmigrate: no select case ran")
+					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 				}
 			}
 		})
@@ -3040,7 +3040,7 @@ func TestSharedObjectDeletePacing(t *testing.T) {
 			t.Fatalf("compaction timed out, possibly due to incorrect deletion pacing")
 		case 2:
 		default:
-			panic("dstmigrate: no select case ran")
+			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 		}
 	}
 	require.NoError(t, err)
