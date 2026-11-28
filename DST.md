@@ -712,6 +712,65 @@ F4 fix, only seed 93 fails.
     rotates it. With the fix, the test passes, seed 2863 passes, and
     Pebble's own Checkpoint tests pass.
 
+- **F7 `background-backoff` (#6139, open upstream).** DB.flush retries a
+  failed flush at once, with no backoff (its TODO). A full disk then
+  makes a hot loop: under the honest cost model (ENOSPC fails in about
+  10 µs), 50 failed flushes land within 0.5 ms (C12).
+  - Candidate fix: wait before the next attempt, 1 ms doubling to 1 s,
+    with `flushing` still set; a success resets the count.
+  - In 200 seeds it is seeds 43, 60, 85 and others, about 1.5–5% of
+    seeds: those whose disk fills while a memtable waits to flush.
+  - The 1 ms flat cost of checkpoint 4 had hidden it (13, #6139).
+- **F8 `excise-blob-refs-within-original` (#5064, open upstream, the
+  benchmark's "negative unreferenced value size").** An excise splits a
+  table into virtual tables either side of the excised span. Each blob
+  reference is scaled by the virtual table's share of the original
+  table's size, but the two sizes are estimated separately and can add
+  up to more than the whole. The live tables then reference more blob
+  values than the live blob files hold: BlobFiles.ReferencedValueSize >
+  ValueSize, so the unreferenced size, their difference, is negative
+  (C14).
+  - `TestExciseKeepsReferencedValueSizeBelowValueSize` (dst_f8_test.go,
+    real filesystem) shows it. 2,000 keys with separated values are
+    flushed, then one IngestAndExcise of ten keys in the middle runs.
+    The referenced size is then 218,807 against a value size of
+    200,000.
+  - The same scaling is on upstream master f546ea14.
+  - Candidate fix: when the two sizes add up to more than the
+    original's, scale both references by their sum.
+- **F9 `checkpoint-flush-wal-after-capture` (#6255, open upstream).**
+  Checkpoint captures the version and the visible sequence number, then
+  copies the WAL from its file. A NoSync batch below that number can
+  still be in the LogWriter's buffer, so the copy leaves it out while a
+  later ingest (in the MANIFEST) stays.
+  - Strict C6 catches it in seed 6: an ingest at 711 is present while
+    batches from 699 are missing.
+  - It needs an ingest that overlaps no memtable, which W1 makes only
+    since the ingest band (15.2).
+  - Candidate fix: after the capture, sync the WAL (an empty LogData,
+    as WithFlushedWAL does before it).
+  - Strict C6 is the contract from checkpoint.go's doc comment. Any
+    upstream draft says so.
+- **F10 `syncing-close-always-closes` (no upstream issue found).**
+  vfs.syncingFile.Close syncs any dirty data first and, if that sync
+  fails, returns without closing the file. A flush or compaction output
+  that hits ENOSPC or EIO is aborted through Close, so its file
+  descriptor leaks (C13, seed 66).
+  - `TestFailedFlushLeaksNoFile` (dst_f10_test.go, errorfs on the real
+    filesystem): an sstable's first write gets through, later writes and
+    syncs fail, and after Close the sstable is still open.
+  - The code is the same on master.
+  - Candidate fix: close the file whatever the sync returned.
+- **F11 `checkpoint-options-close-on-error` (#6197, open upstream).**
+  copyCheckpointOptions returns io.Copy's error without closing the
+  checkpoint's new OPTIONS file (C13, seed 226).
+  - `TestFailedCheckpointLeaksNoFile` (dst_f10_test.go).
+  - Candidate fix: close it on that path too.
+
+F7, F8, F9 and F11 come from checks designed after the benchmark and
+the open issues were released (C12, C14, strict C6, C13). F10 was found
+by the same check, but nobody had reported it.
+
 ## 12. Checkpoint 4: baseline sweeps, every failure classified
 
 All sweeps ran at GOMAXPROCS=4, one at a time. The other heavy job on
