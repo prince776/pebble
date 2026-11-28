@@ -227,16 +227,9 @@ sub('internal/cache/cache.go', '''func NewWithShards(size int64, shards int) *Ca
 ''', '''func NewWithShards(size int64, shards int) *Cache { return newWithShards(nil, size, shards) }
 
 // NewWithWorld is New for a cache whose readers wait, and whose metrics
-// goroutine runs, in w (nil: the real World). A simulated cache has a
-// fixed number of shards, so its evictions don't depend on GOMAXPROCS.
-func NewWithWorld(w *dst.World, size int64) *Cache {
-	if w != nil && w.Simulated() {
-		return newWithShards(w, size, 4)
-	}
-	c := New(size)
-	c.setWorld(w)
-	return c
-}
+// goroutine runs, in w (nil: the real World). Its shards follow w's
+// GOMAXPROCS (a simulation's is drawn per seed).
+func NewWithWorld(w *dst.World, size int64) *Cache { return newCache(w, size) }
 
 // setWorld gives the cache and its shards w.
 func (c *Cache) setWorld(w *dst.World) {
@@ -249,6 +242,18 @@ func (c *Cache) setWorld(w *dst.World) {
 func newWithShards(w *dst.World, size int64, shards int) *Cache {
 	c := &Cache{
 ''')
+sub('internal/cache/cache.go', '''func New(size int64) *Cache {
+''', '''func New(size int64) *Cache { return newCache(nil, size) }
+
+// newCache is New in w (nil: the real World).
+func newCache(w *dst.World, size int64) *Cache {
+''')
+sub('internal/cache/cache.go', '''	m := 4 * __w.GOMAXPROCS()''', '''	m := 4 * dstworld.Or(w).GOMAXPROCS()''')
+sub('internal/cache/cache.go', '''		m = 4
+	}
+	return NewWithShards(size, m)''', '''		m = 4
+	}
+	return newWithShards(w, size, m)''')
 sub('internal/cache/cache.go', '''		c.shards[i].init(size / int64(len(c.shards)))
 	}''', '''		c.shards[i].init(size / int64(len(c.shards)))
 	}
@@ -574,16 +579,10 @@ sub('internal/cache/value.go', '''var valueEntryGoAllocated = !buildtags.Cgo || 
     '''var valueEntryGoAllocated = !buildtags.Cgo || (invariants.UseFinalizers && rand.IntN(2) == 0) //dst:ok once per process; constant without cgo, as simulations build''')
 sub('sstable/test_fixtures.go', '''		f, err := os.Open(filepath.FromSlash("testdata/h.txt"))''', '''		f, err := os.Open(filepath.FromSlash("testdata/h.txt")) //dst:ok fixtures for Pebble's own tests, on the real disk''')
 
-# Shard counts from GOMAXPROCS decide evictions; a simulation fixes them.
-sub('options.go', '''	if o.Experimental.FileCacheShards <= 0 {
-		o.Experimental.FileCacheShards = runtime.GOMAXPROCS(0)
-	}''', '''	if o.Experimental.FileCacheShards <= 0 {
-		o.Experimental.FileCacheShards = runtime.GOMAXPROCS(0)
-		if o.World != nil && o.World.Simulated() {
-			// Evictions must not depend on the process running the seed.
-			o.Experimental.FileCacheShards = 4
-		}
-	}''')
+# Shard counts from GOMAXPROCS decide evictions: the World's count, which a
+# simulation draws per seed (dstmigrate writes w.GOMAXPROCS()).
+sub('options.go', '''		o.Experimental.FileCacheShards = __w.GOMAXPROCS()''', '''		o.Experimental.FileCacheShards = dstworld.Or(o.World).GOMAXPROCS()''')
+imports('options.go', DW)
 
 # Every WAL writer runs its flush loop on the DB's World.
 sub('open.go', '''	walOpts := wal.Options{
