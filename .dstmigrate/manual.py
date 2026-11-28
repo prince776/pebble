@@ -922,9 +922,31 @@ imports('compaction.go', DW, 'time')
 # crash's state (synced batches plus ingests), not a prefix.
 sub('record/log_writer.go', '''// WriteRecord writes a complete record. Returns the offset just past the end''', '''// DSTSyncedOffset is the offset synced so far (the plant
 // checkpoint-wal-unflushed).
-func (w *LogWriter) DSTSyncedOffset() int64 { return int64(w.syncedOffset.Load()) }
+func (w *LogWriter) DSTSyncedOffset() int64 { return w.dstSynced.Load() }
 
 // WriteRecord writes a complete record. Returns the offset just past the end''')
+# syncedOffset is stored after the sync's waiters are acknowledged, so it
+# can lag what they were told is synced: the plant keeps its own, stored
+# before the acknowledgement.
+sub('record/log_writer.go', '''	syncedOffset atomic.Uint64
+''', '''	syncedOffset atomic.Uint64
+	// dstWritten and dstSynced: the offset written and synced, the latter
+	// stored before the sync's waiters hear of it (the plant
+	// checkpoint-wal-unflushed; only with it on).
+	dstWritten uint64
+	dstSynced  atomic.Int64
+''')
+sub('record/log_writer.go', '''		writtenOffset += uint64(len(data))
+		synced, syncLatency, bytesWritten, err := w.flushPending(data, pending, snap)''', '''		writtenOffset += uint64(len(data))
+		w.dstWritten = writtenOffset
+		synced, syncLatency, bytesWritten, err := w.flushPending(data, pending, snap)''')
+sub('record/log_writer.go', '''		f := &w.flusher
+		if popErr := f.pendingSyncs.pop(snap, err); popErr != nil {''', '''		if synced && err == nil && dstbugs.Bug("checkpoint-wal-unflushed") {
+			w.dstSynced.Store(int64(w.dstWritten))
+		}
+		f := &w.flusher
+		if popErr := f.pendingSyncs.pop(snap, err); popErr != nil {''')
+imports('record/log_writer.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 sub('wal/standalone_manager.go', '''var _ Writer = &standaloneWriter{}
 ''', '''var _ Writer = &standaloneWriter{}
 
