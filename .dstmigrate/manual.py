@@ -1393,6 +1393,9 @@ sub('open.go', '''		if r := recover(); db == nil {
 				d.compactionScheduler.Unregister()
 				compactionSchedulerRegistered = false
 				d.mu.Lock()
+				// Open sets these late; the table stats loader may already run.
+				d.mu.tableStats.cond.L = &d.mu.Mutex
+				d.mu.tableValidation.cond.L = &d.mu.Mutex
 				d.closed.Store(errors.WithStack(ErrClosed))
 				d.closedCh.Close()
 				d.bgCtxCancel()
