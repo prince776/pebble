@@ -3,7 +3,7 @@
 // the LICENSE file.
 
 // Finding F21 (DST.md): it fails on Pebble as it is, and passes with the
-// candidate fix (DSTFIX=failover-retries-errored-primary), so it builds only
+// candidate fix (DSTFIX=failover-fail-stops-when-stuck), so it builds only
 // with the dstbugs tag.
 
 //go:build dstbugs

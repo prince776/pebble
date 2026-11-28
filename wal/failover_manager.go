@@ -489,6 +489,17 @@ func (m *failoverMonitor) monitorLoop(shouldQuiesce dst.Chan[struct{}]) {
 						}
 					}
 				}
+				if !switchDir && writerErr != nil && failoverEnabled && dirIndex == primaryDirIndex &&
+					dstbugs.Fix("failover-retries-errored-primary") {
+					// Not switching to the secondary, which failed too often,
+					// but the primary's writer failed: retry the primary.
+					lastWriter.errorCounts[primaryDirIndex]++
+					m.mu.Lock()
+					if m.mu.writer != nil {
+						_ = m.mu.writer.switchToNewDir(m.opts.dirs[primaryDirIndex])
+					}
+					m.mu.Unlock()
+				}
 				if switchDir {
 					lastWriter.numSwitches++
 					if dirIndex == secondaryDirIndex {

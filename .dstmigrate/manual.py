@@ -1571,27 +1571,53 @@ sub('wal/failover_manager.go', '''		wm.initialObsolete, err = appendDeletableLog
 		}''')
 imports('wal/failover_manager.go', DB_)
 
-# F21 (no upstream issue found; the same on master): the failover monitor
+# F21 (no upstream issue found; the same on master): a failover WAL whose
+# writer fails and can't switch stays failed: commits block forever, with no
+# error, even after the disks work again. Two ways in: (1) the monitor
 # doesn't consider a switch while on the primary once the secondary has
-# failed twice for the current writer (a misconfigured secondary). If the
-# primary's writer then fails too (both disks full), nothing ever creates a
-# new file: a writer with an error never writes again, and commits block
-# forever, even after both disks work again. Candidate fix (ours): in that
-# case, retry the primary with a new file at each sample.
+# failed twice for the current writer (a misconfigured secondary); (2) a
+# logical WAL switches at most maxPhysicalLogs (10) times, and an error
+# forces a switch at every sample, so failures on both disks use them up in
+# a few samples. A writer with an error never writes again. The standalone
+# WAL fail-stops on a write error. Candidate fix (ours): fail-stop the same
+# way when the writer has an error and doesn't switch, or its switch fails.
+sub('wal/failover_manager.go', '''	FailoverOptions
+	stopper *stopper
+}''', '''	FailoverOptions
+	stopper *stopper
+	logger  base.Logger // for F21's fail-stop (nil: none)
+}''')
+sub('wal/failover_manager.go', '''	fmOpts := failoverMonitorOptions{
+		dirs:            dirs,
+		FailoverOptions: o.FailoverOptions,
+		stopper:         stopper,
+	}''', '''	fmOpts := failoverMonitorOptions{
+		dirs:            dirs,
+		FailoverOptions: o.FailoverOptions,
+		stopper:         stopper,
+		logger:          o.Logger,
+	}''')
 sub('wal/failover_manager.go', '''				if switchDir {
-					lastWriter.numSwitches++''', '''				if !switchDir && writerErr != nil && failoverEnabled && dirIndex == primaryDirIndex &&
-					dstbugs.Fix("failover-retries-errored-primary") {
-					// Not switching to the secondary, which failed too often,
-					// but the primary's writer failed: retry the primary.
-					lastWriter.errorCounts[primaryDirIndex]++
-					m.mu.Lock()
-					if m.mu.writer != nil {
-						_ = m.mu.writer.switchToNewDir(m.opts.dirs[primaryDirIndex])
-					}
-					m.mu.Unlock()
+					lastWriter.numSwitches++''', '''				if !switchDir && writerErr != nil && m.opts.logger != nil && dstbugs.Fix("failover-fail-stops-when-stuck") {
+					// A writer with an error never writes again, and there
+					// is no switch: fail-stop, as the standalone WAL does on a
+					// write error, rather than block every commit forever.
+					m.opts.logger.Fatalf("pebble: WAL %s failed and failover won't switch: %v", m.opts.dirs[dirIndex].Dirname, writerErr)
 				}
 				if switchDir {
 					lastWriter.numSwitches++''')
+sub('wal/failover_manager.go', '''					if m.mu.writer != nil {
+						_ = m.mu.writer.switchToNewDir(dir)
+					}
+					m.mu.Unlock()''', '''					if m.mu.writer != nil {
+						if err := m.mu.writer.switchToNewDir(dir); err != nil && writerErr != nil && m.opts.logger != nil &&
+							dstbugs.Fix("failover-fail-stops-when-stuck") {
+							m.mu.Unlock()
+							m.opts.logger.Fatalf("pebble: WAL %s failed and failover can't switch: %v (%v)", m.opts.dirs[1-dirIndex].Dirname, writerErr, err)
+							continue
+						}
+					}
+					m.mu.Unlock()''')
 
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

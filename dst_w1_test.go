@@ -243,6 +243,9 @@ var fatalSites = []string{
 	"MANIFEST flush failed",
 	"MANIFEST sync failed",
 	"MANIFEST set current failed",
+	// F21's candidate fix: a failover WAL whose writer failed and that
+	// doesn't, or can't, switch.
+	"pebble: WAL ",
 }
 
 // failStop reports whether a panic is Pebble stopping on purpose, caused
