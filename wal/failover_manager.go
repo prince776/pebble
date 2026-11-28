@@ -604,7 +604,7 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 	}
 	if _, err := io.WriteString(f, fmt.Sprintf("primary: %s\nprocess start: %s\n",
 		o.Primary.Dirname,
-		dstworld.Or(wm.opts.World).Now(),
+		dstworld.Or(o.World).Now(),
 	)); err != nil {
 		if dstbugs.Fix("failover-init-closes-on-error") {
 			_ = f.Close()
@@ -621,7 +621,7 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 		dirs[i].Dir = dir
 
 		// measure directory open operation
-		openStart := dstworld.NowMono(dstworld.Or(wm.opts.World))
+		openStart := dstworld.NowMono(dstworld.Or(o.World))
 		f, err := dir.FS.OpenDir(dir.Dirname)
 		if err != nil {
 			if dstbugs.Fix("failover-init-closes-on-error") {
@@ -631,7 +631,7 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 			}
 			return err
 		}
-		openLatency := dstworld.MonoElapsed(dstworld.Or(wm.opts.World), openStart)
+		openLatency := dstworld.MonoElapsed(dstworld.Or(o.World), openStart)
 		if dirIndex(i) == primaryDirIndex && o.PrimaryFileOpHistogram != nil {
 			o.PrimaryFileOpHistogram.Observe(float64(openLatency))
 		} else if dirIndex(i) == secondaryDirIndex && o.SecondaryFileOpHistogram != nil {

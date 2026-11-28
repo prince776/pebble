@@ -1547,3 +1547,14 @@ some 3.5ms into a 3s phase.
   the failover secondary. 35 of 300 seeds caught it in its sweep.
 - Findings: F19, F20 and F21 (11.1). A 300-seed sweep with all fixes is
   clean.
+- **A migration bug: nondeterminism under failover.** In
+  failoverManager.init, the rewrite turned time.Now into
+  dstworld.Or(wm.opts.World).Now(). But init assigns wm only at its end,
+  so wm.opts.World was nil there and the real clock was read.
+  - The failover_source file's timestamp then varied in length, the disk
+    usage varied by a byte, and so did when a full disk filled. Two runs
+    of seed 4 in one process diverged about 1 time in 5.
+  - The plant run reported seeds 10, 48 and 98 as nondeterministic.
+  - Fixed in manual.py (in_func: o.World). A scan for other World reads
+    through a receiver before it is assigned found none.
+  - The dstmigrate rewriter has no guard against this.
