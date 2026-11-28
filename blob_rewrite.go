@@ -8,7 +8,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"iter"
 	"runtime/pprof"
 	"slices"

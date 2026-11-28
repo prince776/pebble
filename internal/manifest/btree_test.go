@@ -15,8 +15,8 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/buildtags"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -341,7 +341,7 @@ func TestIterCmpRand(t *testing.T) {
 		require.NoError(t, tr.Insert(newItem(key(i))))
 	}
 
-	seed := uint64(dstworld.Real().Now().UnixNano())
+	seed := uint64(realworld.Default().Now().UnixNano())
 	rng := rand.New(rand.NewPCG(0, seed))
 	iters1 := make([]*LevelIterator, iterCount)
 	iters2 := make([]*LevelIterator, iterCount)
@@ -427,8 +427,8 @@ func TestBTreeCloneConcurrentOperations(t *testing.T) {
 	p := perm(cloneTestSize)
 
 	var trees []*btree[*TableMetadata]
-	treeC, treeDone := dst.MakeChan[*btree[*TableMetadata]](dstworld.Real(), 0), dst.MakeChan[struct{}](dstworld.Real(), 0)
-	dstworld.Real().Go(func() {
+	treeC, treeDone := dst.MakeChan[*btree[*TableMetadata]](realworld.Default(), 0), dst.MakeChan[struct{}](realworld.Default(), 0)
+	realworld.Default().Go(func() {
 		for b := range treeC.All() {
 			trees = append(trees, b)
 		}
@@ -449,7 +449,7 @@ func TestBTreeCloneConcurrentOperations(t *testing.T) {
 					goArg1 := populate
 					goArg2 := &c
 					goArg3 := i + 1
-					dstworld.Real().Go(func() { goArg1(goArg2, goArg3) })
+					realworld.Default().Go(func() { goArg1(goArg2, goArg3) })
 				}
 			}
 		}
@@ -462,7 +462,7 @@ func TestBTreeCloneConcurrentOperations(t *testing.T) {
 	{
 		goArg4 := populate
 		goArg5 := &tr
-		dstworld.Real().Go(func() { goArg4(goArg5, 0) })
+		realworld.Default().Go(func() { goArg4(goArg5, 0) })
 	}
 	wg.Wait()
 	treeC.Close()
@@ -481,7 +481,7 @@ func TestBTreeCloneConcurrentOperations(t *testing.T) {
 	toRemove := want[cloneTestSize/2:]
 	for i := 0; i < len(trees)/2; i++ {
 		tree := trees[i]
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			for _, item := range toRemove {
 				tree.Delete(item, ignoreObsoleteFiles{})
 			}
@@ -556,7 +556,7 @@ func TestIterEndSentinel(t *testing.T) {
 func TestRandomizedBTree(t *testing.T) {
 	const maxFileNum = 50_000
 
-	seed := uint64(dstworld.Real().Now().UnixNano())
+	seed := uint64(realworld.Default().Now().UnixNano())
 	t.Log("seed", seed)
 	rng := rand.New(rand.NewPCG(0, seed))
 
@@ -653,7 +653,7 @@ func TestRandomizedBTree(t *testing.T) {
 
 // perm returns a random permutation of items with keys in the range [0, n).
 func perm(n int) (out []*TableMetadata) {
-	for _, i := range dstworld.Real().Rand().Perm(n) {
+	for _, i := range realworld.Default().Rand().Perm(n) {
 		out = append(out, newItem(key(i)))
 	}
 	return out
@@ -825,7 +825,7 @@ func BenchmarkBTreeIter(b *testing.B) {
 // BenchmarkBTreeIterSeekGE measures the cost of seeking a btree iterator
 // forward.
 func BenchmarkBTreeIterSeekGE(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, dstworld.Real().Rand().Uint64()))
+	rng := rand.New(rand.NewPCG(0, realworld.Default().Rand().Uint64()))
 	forBenchmarkSizes(b, func(b *testing.B, count int) {
 		var keys []InternalKey
 		var tr btree[*TableMetadata]
@@ -859,7 +859,7 @@ func BenchmarkBTreeIterSeekGE(b *testing.B) {
 // BenchmarkBTreeIterSeekLT measures the cost of seeking a btree iterator
 // backward.
 func BenchmarkBTreeIterSeekLT(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 	forBenchmarkSizes(b, func(b *testing.B, count int) {
 		var keys []InternalKey
 		var tr btree[*TableMetadata]

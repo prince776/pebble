@@ -15,12 +15,12 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/blobtest"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -118,7 +118,7 @@ type flakyFile struct {
 }
 
 func (ff *flakyFile) ReadAt(p []byte, off int64) (n int, err error) {
-	if dstworld.Real().Rand().IntN(10) == 0 {
+	if realworld.Default().Rand().IntN(10) == 0 {
 		return 0, errors.New("flaky file")
 	}
 	return ff.ReadableFile.ReadAt(p, off)

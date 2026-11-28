@@ -30,7 +30,6 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/buildtags"
 	"github.com/cockroachdb/pebble/internal/compact"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
@@ -43,6 +42,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -545,7 +545,7 @@ func TestPickCompaction(t *testing.T) {
 		pc, got := vs.picker.pickAutoScore(compactionEnv{diskAvailBytes: math.MaxUint64}), ""
 		if pc != nil {
 			tableCompaction := pc.(*pickedTableCompaction)
-			c := newCompaction(context.TODO(), tableCompaction, opts, dstworld.Real().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+			c := newCompaction(context.TODO(), tableCompaction, opts, realworld.Default().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 
 			gotStart := fileNums(c.startLevel.files)
 			gotML := ""
@@ -901,7 +901,7 @@ func runCompactionTest(
 		}
 	}()
 
-	seed := uint64(dstworld.Real().Now().UnixNano())
+	seed := uint64(realworld.Default().Now().UnixNano())
 	rng := rand.New(rand.NewPCG(0, seed))
 	t.Logf("seed: %d", seed)
 
@@ -1284,8 +1284,8 @@ func runCompactionTest(
 
 		case "async-compact":
 			var s string
-			ch := dst.MakeChan[error](dstworld.Real(), 1)
-			dstworld.Real().Go(func() {
+			ch := dst.MakeChan[error](realworld.Default(), 1)
+			realworld.Default().Go(func() {
 				if err := runCompactCmd(t, td, d); err != nil {
 					ch.Send(err)
 					ch.Close()
@@ -1301,7 +1301,7 @@ func runCompactionTest(
 			err := try(100*time.Microsecond, 20*time.Second, func() error {
 				{
 					var sel1 int
-					dst.Select(dstworld.Real(),
+					dst.Select(realworld.Default(),
 						dst.OnRecv(ch, func(_ error, _ bool) { sel1 = 1 }),
 						dst.Default(func() { sel1 = 2 }),
 					)
@@ -1328,9 +1328,9 @@ func runCompactionTest(
 			// Make sure the manual compaction doesn't complete.
 			{
 				var sel2 int
-				dst.Select(dstworld.Real(),
+				dst.Select(realworld.Default(),
 					dst.OnRecv(ch, func(_ error, _ bool) { sel2 = 1 }),
-					dst.OnRecv(dstworld.Real().After(10*time.Millisecond), func(_ time.Time, _ bool) { sel2 = 2 }),
+					dst.OnRecv(realworld.Default().After(10*time.Millisecond), func(_ time.Time, _ bool) { sel2 = 2 }),
 				)
 				switch sel2 {
 				case 1:
@@ -1362,13 +1362,13 @@ func runCompactionTest(
 			// compaction. There can be multiple manual compactions created when
 			// parallel is specified.
 			var s string
-			ch := dst.MakeChan[error](dstworld.Real(), 1)
+			ch := dst.MakeChan[error](realworld.Default(), 1)
 			// Number of blocked manual compactions.
 			var numBlocked int
 			td.ScanArgs(t, "num-blocked", &numBlocked)
 			var cancelFunc atomic.Pointer[context.CancelFunc]
-			dstworld.Real().Go(func() {
-				ctx, cf := dst.WithCancel(dstworld.Real(), context.Background())
+			realworld.Default().Go(func() {
+				ctx, cf := dst.WithCancel(realworld.Default(), context.Background())
 				compactFunc := runCompactCmdFn(ctx, t, td, d)
 				cancelFunc.Store(&cf)
 				if err := compactFunc(); err != nil {
@@ -1388,7 +1388,7 @@ func runCompactionTest(
 				{
 					var sel3 int
 					var sel3v1 error
-					dst.Select(dstworld.Real(),
+					dst.Select(realworld.Default(),
 						dst.OnRecv(ch, func(v error, _ bool) { sel3 = 1; sel3v1 = v }),
 						dst.Default(func() { sel3 = 2 }),
 					)
@@ -1737,7 +1737,7 @@ func TestCompactionOutputLevel(t *testing.T) {
 				d.ScanArgs(t, "start", &start)
 				d.ScanArgs(t, "base", &base)
 				pc := newPickedTableCompaction(opts, version, l0Organizer, start, defaultOutputLevel(start, base), base)
-				c := newCompaction(context.TODO(), pc, opts, dstworld.Real().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+				c := newCompaction(context.TODO(), pc, opts, realworld.Default().Now(), nil /* provider */, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 				return fmt.Sprintf("output=%d", c.outputLevel.level)
 
 			default:
@@ -2527,11 +2527,11 @@ func TestCompactFlushQueuedMemTableAndFlushMetrics(t *testing.T) {
 		// random value to the "b" key to limit overwriting of the same key, which
 		// would get collapsed at flush time since there are no open snapshots.
 		value := make([]byte, 50)
-		_, err = dstworld.Real().Rand().CryptoRead(value)
+		_, err = realworld.Default().Rand().CryptoRead(value)
 		require.NoError(t, err)
 		require.NoError(t, d.Set([]byte("a"), value, nil))
 		for {
-			_, err = dstworld.Real().Rand().CryptoRead(value)
+			_, err = realworld.Default().Rand().CryptoRead(value)
 			require.NoError(t, err)
 			require.NoError(t, d.Set(append([]byte("b"), value...), value, nil))
 			d.mu.Lock()
@@ -2548,7 +2548,7 @@ func TestCompactFlushQueuedMemTableAndFlushMetrics(t *testing.T) {
 		d.mu.Unlock()
 		// Flush metrics are updated after and non-atomically with the memtable
 		// being removed from the queue.
-		for begin := dstworld.Real().Now(); ; {
+		for begin := realworld.Default().Now(); ; {
 			metrics := d.Metrics()
 			require.NotNil(t, metrics)
 			if metrics.Flush.WriteThroughput.Bytes >= 50*1024 {
@@ -2560,10 +2560,10 @@ func TestCompactFlushQueuedMemTableAndFlushMetrics(t *testing.T) {
 				testutils.DurationIsAtLeast(t, metrics.Flush.WriteThroughput.IdleDuration, tinyInterval)
 				break
 			}
-			if dstworld.Real().Since(begin) > 2*time.Second {
+			if realworld.Default().Since(begin) > 2*time.Second {
 				t.Fatal("flush did not happen")
 			}
-			dstworld.Real().Sleep(time.Millisecond)
+			realworld.Default().Sleep(time.Millisecond)
 		}
 		require.NoError(t, d.Close())
 	})
@@ -2747,7 +2747,7 @@ func TestMarkedForCompaction(t *testing.T) {
 				EventListener:               &eventListener,
 				Logger:                      testutils.Logger{T: t},
 			}
-			t := dstworld.Real().Now()
+			t := realworld.Default().Now()
 			opts.private.timeNow = func() time.Time {
 				t = t.Add(time.Second)
 				return t
@@ -2860,12 +2860,12 @@ var _ errorfs.Injector = &createManifestErrorInjector{}
 func TestCompaction_UpdateVersionFails(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	stopCh := dst.MakeChan[struct{}](dstworld.Real(), 0)
+	stopCh := dst.MakeChan[struct{}](realworld.Default(), 0)
 	defer stopCh.Close()
 
 	// flushKeys writes the given keys to the DB, flushing the resulting memtable.
 	var key = []byte("foo")
-	flushErrC := dst.MakeChan[error](dstworld.Real(), 0)
+	flushErrC := dst.MakeChan[error](realworld.Default(), 0)
 	flushKeys := func(db *DB) error {
 		b := db.NewBatch()
 		err := b.Set(key, nil, nil)
@@ -2873,14 +2873,14 @@ func TestCompaction_UpdateVersionFails(t *testing.T) {
 		err = b.Commit(nil)
 		require.NoError(t, err)
 		// An error from a failing flush is returned asynchronously.
-		dstworld.Real().Go(func() {
+		realworld.Default().Go(func() {
 			flushDone, err := db.AsyncFlush()
 			if err != nil {
 				panic(err)
 			}
 			{
 				var sel4 int
-				dst.Select(dstworld.Real(),
+				dst.Select(realworld.Default(),
 					dst.OnRecv(flushDone, func(_ struct{}, _ bool) { sel4 = 1 }),
 					dst.OnRecv(stopCh, func(_ struct{}, _ bool) { sel4 = 2 }),
 				)
@@ -2996,7 +2996,7 @@ func TestSharedObjectDeletePacing(t *testing.T) {
 
 	randVal := func() []byte {
 		res := make([]byte, 1024)
-		_, err := dstworld.Real().Rand().CryptoRead(res)
+		_, err := realworld.Default().Rand().CryptoRead(res)
 		require.NoError(t, err)
 		return res
 	}
@@ -3012,15 +3012,15 @@ func TestSharedObjectDeletePacing(t *testing.T) {
 		require.NoError(t, d.Compact(context.Background(), []byte(key(i)), []byte(key(i)+"1"), false))
 	}
 
-	done := dst.MakeChan[struct{}](dstworld.Real(), 0)
-	dstworld.Real().Go(func() {
+	done := dst.MakeChan[struct{}](realworld.Default(), 0)
+	realworld.Default().Go(func() {
 		err = d.DeleteRange([]byte(key(5)), []byte(key(9)), nil)
 		if err == nil {
 			err = d.Compact(context.Background(), []byte(key(5)), []byte(key(9)), false)
 		}
 		// Wait for objects to be deleted.
 		for {
-			dstworld.Real().Sleep(10 * time.Millisecond)
+			realworld.Default().Sleep(10 * time.Millisecond)
 			if len(d.objProvider.List()) < numKeys-2 {
 				break
 			}
@@ -3030,8 +3030,8 @@ func TestSharedObjectDeletePacing(t *testing.T) {
 
 	{
 		var sel5 int
-		dst.Select(dstworld.Real(),
-			dst.OnRecv(dstworld.Real().After(60*time.Second), func(_ time.Time, _ bool) { sel5 = 1 }),
+		dst.Select(realworld.Default(),
+			dst.OnRecv(realworld.Default().After(60*time.Second), func(_ time.Time, _ bool) { sel5 = 1 }),
 			dst.OnRecv(done, func(_ struct{}, _ bool) { sel5 = 2 }),
 		)
 		switch sel5 {
@@ -3226,14 +3226,14 @@ func TestCompactionCorruption(t *testing.T) {
 	startWorkload := func(minKey, maxKey byte) (stop func()) {
 		var shouldStop atomic.Bool
 		var wg dst.WaitGroup
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			var valSeed [32]byte
 			for i := range valSeed {
-				valSeed[i] = byte(dstworld.Real().Rand().Uint32())
+				valSeed[i] = byte(realworld.Default().Rand().Uint32())
 			}
 			cha := rand.NewChaCha8(valSeed)
 			for !shouldStop.Load() {
-				dstworld.Real().Sleep(time.Millisecond)
+				realworld.Default().Sleep(time.Millisecond)
 				if m := d.Metrics(); m.Compact.NumInProgress > 0 {
 					// Pause the workload while there are compactions happening (we run
 					// the risk of compactions not keeping up).
@@ -3242,9 +3242,9 @@ func TestCompactionCorruption(t *testing.T) {
 				b := d.NewBatch()
 				// Write a random key of the form a012345 and flush it. This will result
 				// in (mostly) non-overlapping tables in L0.
-				v := make([]byte, 1+int(100*rand.ExpFloat64()))
+				v := make([]byte, 1+int(100*realworld.Default().Rand().ExpFloat64()))
 				_, _ = cha.Read(v)
-				key := fmt.Sprintf("%c%06d", minKey+byte(dstworld.Real().Rand().IntN(int(maxKey-minKey+1))), dstworld.Real().Rand().IntN(1000000))
+				key := fmt.Sprintf("%c%06d", minKey+byte(realworld.Default().Rand().IntN(int(maxKey-minKey+1))), realworld.Default().Rand().IntN(1000000))
 				if err := b.Set([]byte(key), v, nil); err != nil {
 					panic(err)
 				}
@@ -3273,12 +3273,12 @@ func TestCompactionCorruption(t *testing.T) {
 		wait := func(what string, fn func() bool) {
 			// Decrease to 5 * time.Second to repro flakes.
 			const timeout = 2 * time.Minute
-			start := dstworld.Real().Now()
+			start := realworld.Default().Now()
 			for !fn() {
-				if dstworld.Real().Since(start) > timeout {
+				if realworld.Default().Since(start) > timeout {
 					td.Fatalf(t, "timeout waiting for %s\n%s\n", what, d.DebugString())
 				}
-				dstworld.Real().Sleep(10 * time.Millisecond)
+				realworld.Default().Sleep(10 * time.Millisecond)
 			}
 		}
 		memLogger.Infof("%s: %s", td.Pos, td.FullCmd())
@@ -3444,7 +3444,7 @@ func TestTombstoneDensityCompactionMoveOptimization(t *testing.T) {
 
 	// Create the compaction.
 	tableCompaction := pc.(*pickedTableCompaction)
-	c := newCompaction(context.TODO(), tableCompaction, opts, dstworld.Real().Now(), nil, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+	c := newCompaction(context.TODO(), tableCompaction, opts, realworld.Default().Now(), nil, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 
 	// The compaction should be converted to a move.
 	require.Equal(t, compactionKindMove, c.kind, "expected compaction to be optimized to a move")
@@ -3560,7 +3560,7 @@ func TestTombstoneDensityCompactionMoveOptimization_NoMoveWithOverlap(t *testing
 
 	// Create the compaction.
 	tableCompaction := pc.(*pickedTableCompaction)
-	c := newCompaction(context.TODO(), tableCompaction, opts, dstworld.Real().Now(), nil, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
+	c := newCompaction(context.TODO(), tableCompaction, opts, realworld.Default().Now(), nil, noopGrantHandle{}, noSharedStorage, neverSeparateValues)
 
 	// The compaction should NOT be converted to a move.
 	require.NotEqual(t, compactionKindMove, c.kind, "move optimization should NOT apply when there is overlap in output level")

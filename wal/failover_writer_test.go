@@ -19,12 +19,12 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
@@ -131,7 +131,7 @@ func TestFailoverWriter(t *testing.T) {
 				n := w.q.length()
 				require.LessOrEqual(t, qlen, n)
 				if qlen != n {
-					dstworld.Real().Sleep(10 * time.Millisecond)
+					realworld.Default().Sleep(10 * time.Millisecond)
 				} else {
 					return
 				}
@@ -157,7 +157,7 @@ func TestFailoverWriter(t *testing.T) {
 		}
 		var nextWALNum NumWAL
 		queueSemChanCap := 100
-		queueSemChan := dst.MakeChan[struct{}](dstworld.Real(), queueSemChanCap)
+		queueSemChan := dst.MakeChan[struct{}](realworld.Default(), queueSemChanCap)
 		countSem := func() int {
 			return queueSemChanCap - queueSemChan.Len()
 		}
@@ -169,7 +169,7 @@ func TestFailoverWriter(t *testing.T) {
 			for !done {
 				{
 					var sel1 int
-					dst.Select(dstworld.Real(),
+					dst.Select(realworld.Default(),
 						dst.OnRecv(queueSemChan, func(_ struct{}, _ bool) { sel1 = 1 }),
 						dst.Default(func() { sel1 = 2 }),
 					)
@@ -218,7 +218,7 @@ func TestFailoverWriter(t *testing.T) {
 					} else if closeKind == closeAsync {
 						closeWG = &dst.WaitGroup{}
 						closeWG.Add(1)
-						dstworld.Real().Go(func() {
+						realworld.Default().Go(func() {
 							closeOffset, closeErr = w.Close()
 							closeWG.Done()
 						})
@@ -274,7 +274,7 @@ func TestFailoverWriter(t *testing.T) {
 					wn := nextWALNum
 					nextWALNum++
 					var err error
-					stopper = newStopper(dstworld.Real())
+					stopper = newStopper(realworld.Default())
 					numCreateCalls := 0
 					testLogCreator := simpleLogCreator
 					if firstCallInitialFileSize > 0 {
@@ -289,7 +289,7 @@ func TestFailoverWriter(t *testing.T) {
 							return f, initialFileSize, err
 						}
 					}
-					logWriterCreated = dst.MakeChan[struct{}](dstworld.Real(), 100)
+					logWriterCreated = dst.MakeChan[struct{}](realworld.Default(), 100)
 					w, err = newFailoverWriter(failoverWriterOpts{
 						wn:                          wn,
 						timeSource:                  defaultTime{},
@@ -422,7 +422,7 @@ func TestFailoverWriter(t *testing.T) {
 					if td.HasArg("none") {
 						expectedOngoing = false
 					}
-					dstworld.Real().Sleep(5 * time.Millisecond)
+					realworld.Default().Sleep(5 * time.Millisecond)
 					var d time.Duration
 					returnStr := func() string {
 						if d > 0 {
@@ -436,7 +436,7 @@ func TestFailoverWriter(t *testing.T) {
 						if (d > 0) == expectedOngoing {
 							return returnStr()
 						}
-						dstworld.Real().Sleep(5 * time.Millisecond)
+						realworld.Default().Sleep(5 * time.Millisecond)
 					}
 					return returnStr()
 
@@ -479,7 +479,7 @@ func TestFailoverWriter(t *testing.T) {
 					return ""
 
 				case "sleep":
-					dstworld.Real().Sleep(time.Millisecond)
+					realworld.Default().Sleep(time.Millisecond)
 					return ""
 
 				default:
@@ -536,7 +536,7 @@ func (fs *blockingFS) setConf(baseFilename string, conf blockingConf) {
 	}
 	fs.mu.conf[baseFilename] = confAndState{
 		blockingConf: conf,
-		block:        dst.MakeChan[struct{}](dstworld.Real(), 0),
+		block:        dst.MakeChan[struct{}](realworld.Default(), 0),
 	}
 }
 
@@ -616,7 +616,7 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 
 	seed := *seed
 	if seed == 0 {
-		seed = dstworld.Real().Now().UnixNano()
+		seed = realworld.Default().Now().UnixNano()
 		t.Logf("seed: %d", seed)
 	}
 	rng := rand.New(rand.NewPCG(0, uint64(seed)))
@@ -654,9 +654,9 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 	for i := 0; i < numLogWriters; i++ {
 		bFS.setConf(makeLogFilename(0, LogNameIndex(i)), blockingWrite)
 	}
-	stopper := newStopper(dstworld.Real())
-	logWriterCreated := dst.MakeChan[struct{}](dstworld.Real(), 100)
-	queueSemChan := dst.MakeChan[struct{}](dstworld.Real(), len(records))
+	stopper := newStopper(realworld.Default())
+	logWriterCreated := dst.MakeChan[struct{}](realworld.Default(), 100)
+	queueSemChan := dst.MakeChan[struct{}](realworld.Default(), len(records))
 	dirIndex := 0
 	ww, err := newFailoverWriter(failoverWriterOpts{
 		wn:                          0,
@@ -688,7 +688,7 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 			logWriterCreated.Recv()
 		}
 	}
-	dstworld.Real().Sleep(5 * time.Millisecond)
+	realworld.Default().Sleep(5 * time.Millisecond)
 	for i := range numLogWriters {
 		bFS.setConf(makeLogFilename(0, LogNameIndex(i)), 0)
 	}
@@ -700,7 +700,7 @@ func TestConcurrentWritersWithManyRecords(t *testing.T) {
 			if queueSemChan.Len() == 0 {
 				return
 			}
-			dstworld.Real().Sleep(100 * time.Millisecond)
+			realworld.Default().Sleep(100 * time.Millisecond)
 		}
 		require.Equal(t, 0, queueSemChan.Len())
 	}()
@@ -757,7 +757,7 @@ func randStr(fill []byte, rng *rand.Rand) {
 func TestFailoverWriterManyRecords(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	stopper := newStopper(dstworld.Real())
+	stopper := newStopper(realworld.Default())
 	memFS := vfs.NewMem()
 	f, err := memFS.OpenDir("")
 	require.NoError(t, err)

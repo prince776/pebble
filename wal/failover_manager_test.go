@@ -19,11 +19,11 @@ import (
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/prometheus/client_golang/prometheus"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -84,7 +84,7 @@ func (m *manualTime) newTicker(duration time.Duration) tickerI {
 	t := &manualTicker{
 		m: m,
 		// We allocate a big buffer so that sending a tick never blocks.
-		channel: dst.MakeChan[time.Time](dstworld.Real(), 10000),
+		channel: dst.MakeChan[time.Time](realworld.Default(), 10000),
 	}
 	return m.insertTicker(t, duration)
 }
@@ -113,7 +113,7 @@ func (m *manualTime) advance(duration time.Duration) {
 		for !t.nextTick.After(now) {
 			{
 				var sel1 int
-				dst.Select(dstworld.Real(),
+				dst.Select(realworld.Default(),
 					dst.OnSend(t.channel, t.nextTick, func() { sel1 = 1 }),
 					dst.Default(func() { sel1 = 2 }),
 				)
@@ -155,7 +155,7 @@ loop:
 	for {
 		{
 			var sel2 int
-			dst.Select(dstworld.Real(),
+			dst.Select(realworld.Default(),
 				dst.OnRecv(t.channel, func(_ time.Time, _ bool) { sel2 = 1 }),
 				dst.Default(func() { sel2 = 2 }),
 			)
@@ -190,7 +190,7 @@ func TestDirProber(t *testing.T) {
 		func(t *testing.T, td *datadriven.TestData) string {
 			switch td.Cmd {
 			case "init":
-				stopper = newStopper(dstworld.Real())
+				stopper = newStopper(realworld.Default())
 				ts = newManualTime(time.UnixMilli(0))
 				var injs []errorfs.Injector
 				var interval time.Duration
@@ -226,7 +226,7 @@ func TestDirProber(t *testing.T) {
 					fsToWrap = errorfs.Wrap(fsToWrap, errorfs.Any(injs...))
 				}
 				fs = newBlockingFS(fsToWrap)
-				iterationForTesting = dst.MakeChan[struct{}](dstworld.Real(), 50)
+				iterationForTesting = dst.MakeChan[struct{}](realworld.Default(), 50)
 				prober = &dirProber{}
 				prober.init(fs, "foo", interval, stopper, ts, iterationForTesting)
 				return ""
@@ -304,7 +304,7 @@ func TestManagerFailover(t *testing.T) {
 			if r.error.Load() != nil {
 				return
 			}
-			dstworld.Real().Sleep(sleepDur)
+			realworld.Default().Sleep(sleepDur)
 		}
 		t.Fatalf("waitForOngoingLatencyOrErr expired at %s", td.Pos)
 	}
@@ -332,10 +332,10 @@ func TestManagerFailover(t *testing.T) {
 					memFS = vfs.NewMem()
 				}
 				allowFailover = !td.HasArg("disable-failover")
-				proberIterationForTesting = dst.MakeChan[struct{}](dstworld.Real(), 50000)
-				monitorIterationForTesting = dst.MakeChan[struct{}](dstworld.Real(), 50000)
+				proberIterationForTesting = dst.MakeChan[struct{}](realworld.Default(), 50000)
+				monitorIterationForTesting = dst.MakeChan[struct{}](realworld.Default(), 50000)
 				monitorStateBuf.Reset()
-				logWriterCreatedForTesting = dst.MakeChan[struct{}](dstworld.Real(), 100)
+				logWriterCreatedForTesting = dst.MakeChan[struct{}](realworld.Default(), 100)
 				var injs []errorfs.Injector
 				for _, cmdArg := range td.CmdArgs {
 					switch cmdArg.Key {
@@ -573,10 +573,10 @@ func TestManagerFailover(t *testing.T) {
 }
 
 func sendWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch dst.Chan[struct{}]) {
-	timer := dstworld.Real().NewTimer(20 * time.Second)
+	timer := realworld.Default().NewTimer(20 * time.Second)
 	{
 		var sel3 int
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnSend(ch, struct{}{}, func() { sel3 = 1 }),
 			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel3 = 2 }),
 		)
@@ -592,10 +592,10 @@ func sendWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch 
 }
 
 func recvWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch dst.Chan[struct{}]) {
-	timer := dstworld.Real().NewTimer(20 * time.Second)
+	timer := realworld.Default().NewTimer(20 * time.Second)
 	{
 		var sel4 int
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnRecv(ch, func(_ struct{}, _ bool) { sel4 = 1 }),
 			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel4 = 2 }),
 		)
@@ -612,7 +612,7 @@ func recvWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch 
 
 func TestFailoverManager_Quiesce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		seed := dstworld.Real().Now().UnixNano()
+		seed := realworld.Default().Now().UnixNano()
 		memFS := vfs.NewMem()
 		require.NoError(t, memFS.MkdirAll("primary", os.ModePerm))
 		require.NoError(t, memFS.MkdirAll("secondary", os.ModePerm))
@@ -672,7 +672,7 @@ func TestFailoverManager_SecondaryIsWritable(t *testing.T) {
 func TestFailoverManager_AllFilesDeletable(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	seed := dstworld.Real().Now().UnixNano()
+	seed := realworld.Default().Now().UnixNano()
 	memFS := vfs.NewMem()
 	require.NoError(t, memFS.MkdirAll("primary", os.ModePerm))
 	require.NoError(t, memFS.MkdirAll("secondary", os.ModePerm))

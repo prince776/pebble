@@ -9,8 +9,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dstbugs"
 
 	"github.com/cockroachdb/crlib/crhumanize"
 	"github.com/cockroachdb/errors"

@@ -6,8 +6,8 @@ package pebble
 
 import (
 	"context"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"time"
 
 	"github.com/cockroachdb/crlib/crmath"

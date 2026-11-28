@@ -27,7 +27,6 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/buildtags"
 	"github.com/cockroachdb/pebble/internal/cache"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
@@ -36,6 +35,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/cockroachdb/pebble/wal"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +45,7 @@ import (
 func try(initialSleep, maxTotalSleep time.Duration, f func() error) error {
 	totalSleep := time.Duration(0)
 	for d := initialSleep; ; d *= 2 {
-		dstworld.Real().Sleep(d)
+		realworld.Default().Sleep(d)
 		totalSleep += d
 		if err := f(); err == nil || totalSleep >= maxTotalSleep {
 			return err
@@ -55,9 +55,9 @@ func try(initialSleep, maxTotalSleep time.Duration, f func() error) error {
 
 func TestTry(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	c := dst.MakeChan[struct{}](dstworld.Real(), 0)
-	dstworld.Real().Go(func() {
-		dstworld.Real().Sleep(1 * time.Millisecond)
+	c := dst.MakeChan[struct{}](realworld.Default(), 0)
+	realworld.Default().Go(func() {
+		realworld.Default().Sleep(1 * time.Millisecond)
 		c.Close()
 	})
 
@@ -71,7 +71,7 @@ func TestTry(t *testing.T) {
 
 		{
 			var sel1 int
-			dst.Select(dstworld.Real(),
+			dst.Select(realworld.Default(),
 				dst.Default(func() { sel1 = 1 }),
 				dst.OnRecv(c, func(_ struct{}, _ bool) { sel1 = 2 }),
 			)
@@ -999,7 +999,7 @@ func TestFlushEmpty(t *testing.T) {
 
 func TestRollManifest(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	toPreserve := rand.Int32N(5) + 1
+	toPreserve := realworld.Default().Rand().Int32N(5) + 1
 	opts := &Options{
 		MaxManifestFileSize:   1,
 		L0CompactionThreshold: 10,
@@ -1198,7 +1198,7 @@ func TestDBConcurrentCommitCompactFlush(t *testing.T) {
 	const n = 1000
 	var wg dst.WaitGroup
 	for i := range n {
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			_ = d.Set([]byte(fmt.Sprint(i)), nil, nil)
 			var err error
 			switch i % 3 {
@@ -1551,7 +1551,7 @@ func TestTracing(t *testing.T) {
 	}()
 	cache := NewCache(0)
 	defer cache.Unref()
-	ctx, cancel := dst.WithCancel(dstworld.Real(), context.Background())
+	ctx, cancel := dst.WithCancel(realworld.Default(), context.Background())
 	defer cancel()
 	datadriven.RunTest(t, "testdata/tracing", func(t *testing.T, td *datadriven.TestData) string {
 		buf.Reset()
@@ -1646,7 +1646,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 	// a -1 start level).
 	var nextBlockedCompaction, blockedJobID int
 	var blockedCompactionsMu dst.Mutex // protects the above two variables.
-	nextSem := dst.MakeChan[dst.Chan[struct{}]](dstworld.Real(), 1)
+	nextSem := dst.MakeChan[dst.Chan[struct{}]](realworld.Default(), 1)
 	var el EventListener
 	el.EnsureDefaults(testutils.Logger{T: t})
 	el.FlushBegin = func(info FlushInfo) {
@@ -1680,7 +1680,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 		}
 		blockedJobID = 0
 		blockedCompactionsMu.Unlock()
-		sem := dst.MakeChan[struct{}](dstworld.Real(), 0)
+		sem := dst.MakeChan[struct{}](realworld.Default(), 0)
 		nextSem.Send(sem)
 		sem.Recv()
 	}
@@ -1716,7 +1716,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 	blockedCompactionsMu.Lock()
 	nextBlockedCompaction = 3
 	blockedCompactionsMu.Unlock()
-	timeoutSem := dstworld.Real().After(channelTimeout)
+	timeoutSem := realworld.Default().After(channelTimeout)
 	t.Log("blocking an L0 -> LBase compaction")
 	// Write an sstable to L0 until we're blocked on an L0 -> LBase compaction.
 	breakLoop := false
@@ -1724,7 +1724,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 		{
 			var sel2 int
 			var sel2v1 dst.Chan[struct{}]
-			dst.Select(dstworld.Real(),
+			dst.Select(realworld.Default(),
 				dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel2 = 1; sel2v1 = v }),
 				dst.OnRecv(timeoutSem, func(_ time.Time, _ bool) { sel2 = 2 }),
 				dst.Default(func() { sel2 = 3 }),
@@ -1740,7 +1740,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 				require.NoError(t, d.Set([]byte("b"), []byte("foo"), nil))
 				require.NoError(t, d.Set([]byte("g"), []byte("bar"), nil))
 				require.NoError(t, d.Flush())
-				dstworld.Real().Sleep(100 * time.Millisecond)
+				realworld.Default().Sleep(100 * time.Millisecond)
 			default:
 				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
 			}
@@ -1838,9 +1838,9 @@ func TestMemtableIngestInversion(t *testing.T) {
 	{
 		var sel3 int
 		var sel3v1 dst.Chan[struct{}]
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel3 = 1; sel3v1 = v }),
-			dst.OnRecv(dstworld.Real().After(channelTimeout), func(_ time.Time, _ bool) { sel3 = 2 }),
+			dst.OnRecv(realworld.Default().After(channelTimeout), func(_ time.Time, _ bool) { sel3 = 2 }),
 		)
 		switch sel3 {
 		case 1:
@@ -1977,9 +1977,9 @@ func TestMemtableIngestInversion(t *testing.T) {
 	{
 		var sel4 int
 		var sel4v1 dst.Chan[struct{}]
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel4 = 1; sel4v1 = v }),
-			dst.OnRecv(dstworld.Real().After(channelTimeout), func(_ time.Time, _ bool) { sel4 = 2 }),
+			dst.OnRecv(realworld.Default().After(channelTimeout), func(_ time.Time, _ bool) { sel4 = 2 }),
 		)
 		switch sel4 {
 		case 1:
@@ -2013,7 +2013,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 		if closer != nil {
 			closer.Close()
 		}
-		dstworld.Real().Sleep(100 * time.Millisecond)
+		realworld.Default().Sleep(100 * time.Millisecond)
 	}
 
 	// Unblock everything.
@@ -2021,7 +2021,7 @@ func TestMemtableIngestInversion(t *testing.T) {
 }
 
 func BenchmarkDelete(b *testing.B) {
-	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 	const keyCount = 10000
 	var keys [keyCount][]byte
 	for i := 0; i < keyCount; i++ {
@@ -2293,7 +2293,7 @@ func TestWALFailoverAvoidsWriteStall(t *testing.T) {
 	defer d.Close()
 	value := make([]byte, 1<<20)
 	for i := range value {
-		value[i] = byte(dstworld.Real().Rand().Uint32())
+		value[i] = byte(realworld.Default().Rand().Uint32())
 	}
 	// After ~8 writes, the default write stall threshold is exceeded, but the
 	// writes will not block indefinitely since failover has or will happen, and
@@ -2322,7 +2322,7 @@ func TestElevateThresholdAfterWriteStallUnblocksStall(t *testing.T) {
 	mem := vfs.NewMem()
 	// All sst writes are blocked.
 	blockingFS := newBlockingFS(mem, false /*blockWAL*/, true /*blockSST*/)
-	writeStallBeginCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
+	writeStallBeginCh := dst.MakeChan[struct{}](realworld.Default(), 1)
 	el := EventListener{
 		WriteStallBegin: func(_ WriteStallBeginInfo) {
 			writeStallBeginCh.Send(struct{}{})
@@ -2344,17 +2344,17 @@ func TestElevateThresholdAfterWriteStallUnblocksStall(t *testing.T) {
 	require.NoError(t, err)
 	value := make([]byte, 1<<20)
 	for i := range value {
-		value[i] = byte(dstworld.Real().Rand().Uint32())
+		value[i] = byte(realworld.Default().Rand().Uint32())
 	}
-	dstworld.Real().Go(func() {
+	realworld.Default().Go(func() {
 		// Wait for write stall to begin.
 		writeStallBeginCh.Recv()
 		t.Logf("write stall has begun")
 		testWALManager.elevateWriteStallThreshold.Store(true)
 	})
 
-	done := dst.MakeChan[struct{}](dstworld.Real(), 0)
-	dstworld.Real().Go(func() {
+	done := dst.MakeChan[struct{}](realworld.Default(), 0)
+	realworld.Default().Go(func() {
 		// After ~8 writes, the default write stall threshold is exceeded.
 		// It is observed by the above goroutine, which removes the stall.
 		for i := 0; i < 200; i++ {
@@ -2369,8 +2369,8 @@ func TestElevateThresholdAfterWriteStallUnblocksStall(t *testing.T) {
 	}
 	{
 		var sel5 int
-		dst.Select(dstworld.Real(),
-			dst.OnRecv(dstworld.Real().After(timeout), func(_ time.Time, _ bool) { sel5 = 1 }),
+		dst.Select(realworld.Default(),
+			dst.OnRecv(realworld.Default().After(timeout), func(_ time.Time, _ bool) { sel5 = 1 }),
 			dst.OnRecv(done, func(_ struct{}, _ bool) { sel5 = 2 }),
 		)
 		switch sel5 {
@@ -2437,7 +2437,7 @@ func TestDeterminism(t *testing.T) {
 						FormatMajorVersion:          FormatNewest,
 						DisableAutomaticCompactions: true,
 					}
-					opts.Experimental.IngestSplit = func() bool { return dstworld.Real().Rand().IntN(2) == 1 }
+					opts.Experimental.IngestSplit = func() bool { return realworld.Default().Rand().IntN(2) == 1 }
 					if d != nil {
 						require.NoError(t, d.Close())
 					}
@@ -2526,8 +2526,8 @@ func TestDeterminism(t *testing.T) {
 							}
 						} else if cmdArg.Key == "step-latency" {
 							beforeStep = func() {
-								if dstworld.Real().Rand().Float64() < p {
-									dstworld.Real().Sleep(time.Duration(min(rand.ExpFloat64(), 20.0) * float64(mean)))
+								if realworld.Default().Rand().Float64() < p {
+									realworld.Default().Sleep(time.Duration(min(realworld.Default().Rand().ExpFloat64(), 20.0) * float64(mean)))
 								}
 							}
 						}
@@ -2582,7 +2582,7 @@ func (s sequential) visit(fn func(int)) {
 type reorder []orderingNode
 
 func (r reorder) visit(fn func(int)) {
-	for _, i := range dstworld.Real().Rand().Perm(len(r)) {
+	for _, i := range realworld.Default().Rand().Perm(len(r)) {
 		r[i].visit(fn)
 	}
 }
@@ -2592,7 +2592,7 @@ type parallel []orderingNode
 func (p parallel) visit(fn func(int)) {
 	var wg dst.WaitGroup
 	for i := range p {
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			p[i].visit(fn)
 		})
 	}
@@ -2730,16 +2730,16 @@ func TestLoadBlockSema(t *testing.T) {
 			// Spin up workers that perform random reads.
 			const numWorkers = 20
 			for range numWorkers {
-				wg.Go(dstworld.Real(), func() {
+				wg.Go(realworld.Default(), func() {
 					const numQueries = 100
 					for range numQueries {
-						val, closer, err := db.Get(key(dstworld.Real().Rand().IntN(numRegions), dstworld.Real().Rand().IntN(numKeys)))
+						val, closer, err := db.Get(key(realworld.Default().Rand().IntN(numRegions), realworld.Default().Rand().IntN(numKeys)))
 						require.NoError(t, err)
 						require.Equal(t, []byte("value"), val)
 						if closer != nil {
 							closer.Close()
 						}
-						dstworld.Real().Yield()
+						realworld.Default().Yield()
 					}
 				})
 			}

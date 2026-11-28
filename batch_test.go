@@ -24,13 +24,13 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/batchskl"
 	"github.com/cockroachdb/pebble/internal/datadrivenutil"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/itertest"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1415,7 +1415,7 @@ func TestBatchCommitStats(t *testing.T) {
 			for !done {
 				{
 					var sel1 int
-					dst.Select(dstworld.Real(),
+					dst.Select(realworld.Default(),
 						dst.OnSend(commitPipeline.commitQueueSem, struct{}{}, func() { sel1 = 1 }),
 						dst.Default(func() { sel1 = 2 }),
 					)
@@ -1489,20 +1489,20 @@ func TestBatchCommitStats(t *testing.T) {
 
 		var commitWG dst.WaitGroup
 		commitWG.Add(1)
-		dstworld.Real().Go(func() {
+		realworld.Default().Go(func() {
 			require.NoError(t, db.Apply(b, &WriteOptions{Sync: true}))
 			commitWG.Done()
 		})
 
 		// Unstall things in the order that the stalls will happen.
 		sleepDuration := 10 * time.Millisecond
-		dstworld.Real().Sleep(sleepDuration)
+		realworld.Default().Sleep(sleepDuration)
 		unstallCommitSemaphore()
-		dstworld.Real().Sleep(sleepDuration)
+		realworld.Default().Sleep(sleepDuration)
 		unstallMemtable()
-		dstworld.Real().Sleep(sleepDuration)
+		realworld.Default().Sleep(sleepDuration)
 		unstallL0ReadAmp()
-		dstworld.Real().Sleep(sleepDuration)
+		realworld.Default().Sleep(sleepDuration)
 		unstallCommitWait()
 
 		// Wait for Apply to return.
@@ -1735,7 +1735,7 @@ func TestBatchSpanCaching(t *testing.T) {
 		require.NoError(t, b.Set(k, k, nil))
 	}
 
-	seed := uint64(dstworld.Real().Now().UnixNano())
+	seed := uint64(realworld.Default().Now().UnixNano())
 	t.Logf("seed = %d", seed)
 	rng := rand.New(rand.NewPCG(seed, seed))
 	iters := make([][]*Iterator, ks.Count())

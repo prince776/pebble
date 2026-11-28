@@ -19,10 +19,10 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,7 +68,7 @@ func testSnapshotImpl(t *testing.T, newSnapshot func(d *DB) Reader) {
 	defer close()
 
 	randVersion := func() FormatMajorVersion {
-		return FormatMinSupported + FormatMajorVersion(dstworld.Real().Rand().IntN(int(internalFormatNewest-FormatMinSupported)+1))
+		return FormatMinSupported + FormatMajorVersion(realworld.Default().Rand().IntN(int(internalFormatNewest-FormatMinSupported)+1))
 	}
 	datadriven.RunTest(t, "testdata/snapshot", func(t *testing.T, td *datadriven.TestData) string {
 		switch td.Cmd {
@@ -282,11 +282,11 @@ func TestSnapshotRangeDeletionStress(t *testing.T) {
 	// Check that all the snapshots contain the expected number of keys.
 	// Iterating over so many keys is slow, so do it in parallel.
 	var wg dst.WaitGroup
-	sem := dst.MakeChan[struct{}](dstworld.Real(), runtime.GOMAXPROCS(0))
+	sem := dst.MakeChan[struct{}](realworld.Default(), runtime.GOMAXPROCS(0))
 	for r := range snapshots {
 		wg.Add(1)
 		sem.Send(struct{}{})
-		dstworld.Real().Go(func() {
+		realworld.Default().Go(func() {
 			func(r int) {
 				defer func() {
 					sem.Recv()
@@ -345,11 +345,11 @@ func TestNewSnapshotRace(t *testing.T) {
 	require.NoError(t, err)
 
 	v := []byte(`foo`)
-	ch := dst.MakeChan[string](dstworld.Real(), 0)
+	ch := dst.MakeChan[string](realworld.Default(), 0)
 	var wg dst.WaitGroup
 	wg.Add(1)
 
-	dstworld.Real().Go(func() {
+	realworld.Default().Go(func() {
 		defer wg.Done()
 		for k := range ch.All() {
 			if err := d.Set([]byte(k), v, nil); err != nil {
@@ -372,12 +372,12 @@ func TestNewSnapshotRace(t *testing.T) {
 		// Lock d.mu in another goroutine so that our call to NewSnapshot
 		// will need to contend for d.mu.
 		wg.Add(1)
-		locked := dst.MakeChan[struct{}](dstworld.Real(), 0)
-		dstworld.Real().Go(func() {
+		locked := dst.MakeChan[struct{}](realworld.Default(), 0)
+		realworld.Default().Go(func() {
 			defer wg.Done()
 			d.mu.Lock()
 			locked.Close()
-			dstworld.Real().Sleep(20 * time.Millisecond)
+			realworld.Default().Sleep(20 * time.Millisecond)
 			d.mu.Unlock()
 		})
 
@@ -407,8 +407,8 @@ func TestEFOSAndExciseRace(t *testing.T) {
 		DisableAutomaticCompactions: true,
 		FormatMajorVersion:          FormatNewest,
 	}
-	beforeIngestApply := dst.MakeChan[struct{}](dstworld.Real(), 1)
-	waitForCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
+	beforeIngestApply := dst.MakeChan[struct{}](realworld.Default(), 1)
+	waitForCh := dst.MakeChan[struct{}](realworld.Default(), 1)
 	o.private.testingBeforeIngestApplyFunc = func() {
 		beforeIngestApply.Send(struct{}{})
 		waitForCh.Recv()
@@ -419,7 +419,7 @@ func TestEFOSAndExciseRace(t *testing.T) {
 	require.NoError(t, d.Set([]byte("c"), nil, nil))
 	require.NoError(t, d.Flush())
 	require.NoError(t, d.Set([]byte("a"), nil, nil))
-	dstworld.Real().Go(func() {
+	realworld.Default().Go(func() {
 		_, err = d.IngestAndExcise(context.Background(), nil, nil, nil,
 			KeyRange{Start: []byte("b"), End: []byte("d")})
 	})
@@ -429,8 +429,8 @@ func TestEFOSAndExciseRace(t *testing.T) {
 	//
 	// Create a EFOS that overlaps with the excise. It will block due to the
 	// ongoing excise.
-	snapDone := dst.MakeChan[struct{}](dstworld.Real(), 0)
-	dstworld.Real().Go(func() {
+	snapDone := dst.MakeChan[struct{}](realworld.Default(), 0)
+	realworld.Default().Go(func() {
 		snap := d.NewEventuallyFileOnlySnapshot([]KeyRange{{Start: []byte("a"), End: []byte("d")}})
 		defer func() {
 			require.NoError(t, snap.Close())
@@ -452,7 +452,7 @@ func TestEFOSAndExciseRace(t *testing.T) {
 		checkIter()
 	})
 
-	dstworld.Real().Sleep(100 * time.Millisecond)
+	realworld.Default().Sleep(100 * time.Millisecond)
 	// Unblock the excise, which eventually unblocks the snapshot creation.
 	waitForCh.Send(struct{}{})
 	// Wait for the snapshot checking to finish.

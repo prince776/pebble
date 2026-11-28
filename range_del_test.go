@@ -19,7 +19,6 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/buildtags"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
@@ -27,6 +26,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -209,7 +209,7 @@ func TestFlushDelay(t *testing.T) {
 func TestFlushDelayStress(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	synctest.Test(t, func(t *testing.T) {
-		rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+		rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 		opts := &Options{
 			FS:                    vfs.NewMem(),
 			Comparer:              testkeys.Comparer,
@@ -228,12 +228,12 @@ func TestFlushDelayStress(t *testing.T) {
 			d, err := Open("", opts)
 			require.NoError(t, err)
 
-			now := dstworld.Real().Now().UnixNano()
+			now := realworld.Default().Now().UnixNano()
 			writers := runtime.GOMAXPROCS(0)
 			var wg dst.WaitGroup
 			for i := range writers {
 				rng := rand.New(rand.NewPCG(0, uint64(now)+uint64(i)))
-				wg.Go(dstworld.Real(), func() {
+				wg.Go(realworld.Default(), func() {
 					const ops = 100
 
 					var k1, k2 [32]byte
@@ -257,7 +257,7 @@ func TestFlushDelayStress(t *testing.T) {
 					}
 				})
 			}
-			dstworld.Real().Sleep(time.Duration(rng.IntN(10)+1) * time.Millisecond)
+			realworld.Default().Sleep(time.Duration(rng.IntN(10)+1) * time.Millisecond)
 			wg.Wait()
 			require.NoError(t, d.Close())
 		}

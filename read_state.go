@@ -6,8 +6,8 @@ package pebble
 
 import (
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/internal/manifest"

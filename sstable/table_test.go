@@ -19,7 +19,6 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable/block"
@@ -27,6 +26,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/kr/pretty"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,7 +160,7 @@ func check(fs vfs.FS, filename string, comparer *Comparer, fp base.TableFilterDe
 
 	// Check lower/upper bounds behavior. Randomly choose a lower and upper bound
 	// and then guarantee that iteration finds the expected number if entries.
-	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 	sort.Strings(words)
 	for i := 0; i < 10; i++ {
 		lowerIdx := -1

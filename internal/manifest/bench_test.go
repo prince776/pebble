@@ -10,21 +10,21 @@ import (
 
 	"github.com/cockroachdb/pebble/cockroachkvs"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
+	"github.com/prince776/go-dst-kit/realworld"
 )
 
 func BenchmarkLevelIteratorSeekGE(b *testing.B) {
 	const countTables = 10_000
 	fileAlloc := make([]manifest.TableMetadata, countTables)
 	files := make([]*manifest.TableMetadata, countTables)
-	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 	keys, _ := cockroachkvs.RandomKVs(rng, 2*countTables, cockroachkvs.KeyGenConfig{
 		PrefixAlphabetLen:  26,
 		PrefixLenShared:    2,
 		RoachKeyLen:        16,
 		AvgKeysPerPrefix:   1,
-		BaseWallTime:       uint64(dstworld.Real().Now().UnixNano()),
+		BaseWallTime:       uint64(realworld.Default().Now().UnixNano()),
 		PercentLogical:     0,
 		PercentEmptySuffix: 0,
 		PercentLockSuffix:  0,

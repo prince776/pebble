@@ -16,11 +16,11 @@ import (
 	"github.com/cockroachdb/crlib/crstrings"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -236,7 +236,7 @@ func TestProvider(t *testing.T) {
 				}
 				var rh objstorage.ReadHandle
 				// Test both ways of getting a handle.
-				if dstworld.Real().Rand().IntN(2) == 0 {
+				if realworld.Default().Rand().IntN(2) == 0 {
 					rh = r.NewReadHandle(objstorage.NoReadBefore)
 				} else {
 					var prealloc PreallocatedReadHandle
@@ -657,7 +657,7 @@ func TestParallelSync(t *testing.T) {
 					goArg1 :=
 
 						numOps * (n + 1)
-					dstworld.Real().Go(func() {
+					realworld.Default().Go(func() {
 						func(startNum int, shared bool) {
 							defer wg.Done()
 							rng := rand.New(rand.NewPCG(0, uint64(startNum)))
@@ -707,7 +707,7 @@ func TestParallelSync(t *testing.T) {
 			mustExist := make(map[base.DiskFileNum]struct{})
 			// "Crash" at a random time.
 			var crashFS *vfs.MemFS
-			dstworld.Real().AfterFunc(time.Duration(dstworld.Real().Rand().Int64N(int64(10*time.Millisecond))), func() {
+			realworld.Default().AfterFunc(time.Duration(realworld.Default().Rand().Int64N(int64(10*time.Millisecond))), func() {
 				defer wg.Done()
 				if shared {
 					// TODO(radu): we cannot simulate a crash in shared mode because we

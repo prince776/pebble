@@ -20,7 +20,6 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/itertest"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -33,6 +32,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -378,7 +378,7 @@ func buildMergingIterTables(
 		key := []byte(fmt.Sprintf("%08d", i))
 		keys = append(keys, key)
 		ikey.UserKey = key
-		j := dstworld.Real().Rand().IntN(len(writers))
+		j := realworld.Default().Rand().IntN(len(writers))
 		w := writers[j]
 		w.Add(ikey, nil, false /* forceObsolete */, base.KVMeta{})
 	}
@@ -439,7 +439,7 @@ func BenchmarkMergingIterSeekGE(b *testing.B) {
 							var stats base.InternalIteratorStats
 							m := newMergingIter(nil /* logger */, &stats, DefaultComparer.Compare,
 								func(a []byte) int { return len(a) }, iters...)
-							rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+							rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 
 							b.ResetTimer()
 							for i := 0; i < b.N; i++ {

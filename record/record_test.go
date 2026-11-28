@@ -20,8 +20,8 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/binfmt"
 	"github.com/cockroachdb/pebble/internal/crc"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/treeprinter"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -681,7 +681,7 @@ func TestSize(t *testing.T) {
 	zeroes := make([]byte, 8<<10)
 	w := NewWriter(&buf)
 	for i := 0; i < 100; i++ {
-		n := dstworld.Real().Rand().IntN(len(zeroes))
+		n := realworld.Default().Rand().IntN(len(zeroes))
 		_, err := w.WriteRecord(zeroes[:n])
 		require.NoError(t, err)
 		require.NoError(t, w.Flush())
@@ -709,15 +709,15 @@ func TestRecycleLog(t *testing.T) {
 	const min = 16
 	const max = 4096
 
-	rnd := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rnd := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 	randBlock := func() []byte {
-		data := make([]byte, dstworld.Real().Rand().IntN(max-min)+min)
+		data := make([]byte, realworld.Default().Rand().IntN(max-min)+min)
 		tmp := data
 		for len(tmp) >= 8 {
-			binary.LittleEndian.PutUint64(tmp, dstworld.Real().Rand().Uint64())
+			binary.LittleEndian.PutUint64(tmp, realworld.Default().Rand().Uint64())
 			tmp = tmp[8:]
 		}
-		r := dstworld.Real().Rand().Uint64()
+		r := realworld.Default().Rand().Uint64()
 		for i := 0; i < len(tmp); i++ {
 			tmp[i] = byte(r)
 			r >>= 8

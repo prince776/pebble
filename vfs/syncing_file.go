@@ -5,7 +5,7 @@
 package vfs
 
 import (
-	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"

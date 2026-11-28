@@ -7,7 +7,7 @@ package record
 import (
 	"context"
 	"encoding/binary"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"hash/crc32"
 	"io"
 	"runtime/pprof"

@@ -15,7 +15,6 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -25,6 +24,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/sstable/colblk"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -307,18 +307,18 @@ func TestStatsAfterReopen(t *testing.T) {
 	d, err := Open("", opts)
 	require.NoError(t, err)
 	key := func() []byte {
-		return []byte(fmt.Sprintf("%03d", dstworld.Real().Rand().IntN(1000)))
+		return []byte(fmt.Sprintf("%03d", realworld.Default().MathRand().Intn(1000)))
 	}
 	for i := 0; i < 100; i++ {
-		if dstworld.Real().Rand().IntN(10) == 0 {
+		if realworld.Default().MathRand().Intn(10) == 0 {
 			a, b := key(), key()
 			for bytes.Compare(a, b) >= 0 {
 				a, b = key(), key()
 			}
 			require.NoError(t, d.Compact(context.Background(), a, b, false))
 		}
-		for range dstworld.Real().Rand().IntN(10) {
-			require.NoError(t, d.Set(key(), bytes.Repeat([]byte("0123456789"), 1+dstworld.Real().Rand().IntN(10)), &WriteOptions{}))
+		for range realworld.Default().MathRand().Intn(10) {
+			require.NoError(t, d.Set(key(), bytes.Repeat([]byte("0123456789"), 1+realworld.Default().MathRand().Intn(10)), &WriteOptions{}))
 		}
 		require.NoError(t, d.Flush())
 	}

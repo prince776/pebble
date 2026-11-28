@@ -17,8 +17,8 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -57,7 +57,7 @@ func (r *testReader) getAsync(shard *shard) *string {
 		return &str
 	}
 	r.re = re
-	dstworld.Real().Go(func() {
+	realworld.Default().Go(func() {
 		v, _, err := re.waitForReadPermissionOrHandle(r.ctx)
 
 		r.mu.Lock()
@@ -151,7 +151,7 @@ func TestReadShard(t *testing.T) {
 					ctx := context.Background()
 					if td.HasArg("cancelled-context") {
 						var cancelFunc context.CancelFunc
-						ctx, cancelFunc = dst.WithCancel(dstworld.Real(), ctx)
+						ctx, cancelFunc = dst.WithCancel(realworld.Default(), ctx)
 						cancelFunc()
 					}
 					r := newTestReader(ctx, handleID(id), base.DiskFileNum(fileNum), uint64(offset), &mu)
@@ -253,7 +253,7 @@ type testSyncReaders struct {
 }
 
 func TestReadShardConcurrent(t *testing.T) {
-	cache := New(dstworld.Real().Rand().Int64N(20 << 10))
+	cache := New(realworld.Default().MathRand().Int63n(20 << 10))
 	defer cache.Unref()
 	c := cache.NewHandle()
 	defer c.Close()
@@ -271,17 +271,17 @@ func TestReadShardConcurrent(t *testing.T) {
 	var differentReaders []*testSyncReaders
 	// 50 blocks are read.
 	for range 50 {
-		valLen := dstworld.Real().Rand().IntN(100) + 1
+		valLen := realworld.Default().MathRand().Intn(100) + 1
 		val := make([]byte, valLen)
-		dstworld.Real().Rand().CryptoRead(val)
+		realworld.Default().Rand().CryptoRead(val)
 		readers := &testSyncReaders{
-			handle:             handles[dstworld.Real().Rand().IntN(len(handles))],
-			fileNum:            base.DiskFileNum(dstworld.Real().Rand().Uint64()),
-			offset:             dstworld.Real().Rand().Uint64(),
+			handle:             handles[realworld.Default().MathRand().Intn(len(handles))],
+			fileNum:            base.DiskFileNum(realworld.Default().MathRand().Uint64()),
+			offset:             realworld.Default().MathRand().Uint64(),
 			val:                val,
 			numReaders:         5,
-			readerWithErrIndex: dstworld.Real().Rand().IntN(5),
-			sleepDuration:      time.Duration(dstworld.Real().Rand().IntN(2)) * time.Millisecond,
+			readerWithErrIndex: realworld.Default().MathRand().Intn(5),
+			sleepDuration:      time.Duration(realworld.Default().MathRand().Intn(2)) * time.Millisecond,
 		}
 		readers.wg.Add(readers.numReaders)
 		differentReaders = append(differentReaders, readers)
@@ -292,7 +292,7 @@ func TestReadShardConcurrent(t *testing.T) {
 				goArg1 :=
 
 					j
-				dstworld.Real().Go(func() {
+				realworld.Default().Go(func() {
 					func(r *testSyncReaders, index int) {
 						v, rh, _, _, _, err := r.handle.GetWithReadHandle(context.Background(), r.fileNum, r.offset, base.MakeLevel(0), CategorySSTableData)
 						require.NoError(t, err)
@@ -303,7 +303,7 @@ func TestReadShardConcurrent(t *testing.T) {
 							return
 						}
 						if r.sleepDuration > 0 {
-							dstworld.Real().Sleep(r.sleepDuration)
+							realworld.Default().Sleep(r.sleepDuration)
 						}
 						if r.readerWithErrIndex == index {
 							rh.SetReadError(errors.Errorf("error"))

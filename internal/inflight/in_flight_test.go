@@ -12,7 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -21,7 +21,7 @@ func TestTrackerBasic(t *testing.T) {
 	require.Empty(t, tr.Report(time.Minute))
 	h := tr.Start()
 	require.Empty(t, tr.Report(time.Minute))
-	dstworld.Real().Sleep(10 * time.Millisecond)
+	realworld.Default().Sleep(10 * time.Millisecond)
 	// Sample Report() output:
 	//
 	// started 11.123708ms ago:
@@ -45,27 +45,27 @@ func TestPollingTracker(t *testing.T) {
 			lastReport.Store(report)
 		}
 
-		tr := NewPollingTracker(dstworld.Real(), time.Millisecond, 10*time.Millisecond, reportFn)
-		dstworld.Real().Sleep(11 * time.Millisecond)
+		tr := NewPollingTracker(realworld.Default(), time.Millisecond, 10*time.Millisecond, reportFn)
+		realworld.Default().Sleep(11 * time.Millisecond)
 		synctest.Wait()
 		require.Empty(t, lastReport.Load())
 		h := tr.Start()
-		dstworld.Real().Sleep(11 * time.Millisecond)
+		realworld.Default().Sleep(11 * time.Millisecond)
 		synctest.Wait()
 		require.NotEmpty(t, lastReport.Load())
 
 		tr.Stop(h)
 		synctest.Wait()
 		lastReport.Store("")
-		dstworld.Real().Sleep(11 * time.Millisecond)
+		realworld.Default().Sleep(11 * time.Millisecond)
 		require.Empty(t, lastReport.Load())
 
 		tr.Start()
-		dstworld.Real().Sleep(11 * time.Millisecond)
+		realworld.Default().Sleep(11 * time.Millisecond)
 		tr.Close()
 		// Make sure there are no further reports.
 		lastReport.Store("")
-		dstworld.Real().Sleep(11 * time.Millisecond)
+		realworld.Default().Sleep(11 * time.Millisecond)
 		synctest.Wait()
 		require.Empty(t, lastReport.Load())
 	})

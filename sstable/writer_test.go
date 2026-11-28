@@ -22,7 +22,6 @@ import (
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/blobtest"
 	"github.com/cockroachdb/pebble/internal/cache"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/internal/sstableinternal"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -34,6 +33,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/valblk"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -371,7 +371,7 @@ func TestWriterWithValueBlocks(t *testing.T) {
 	}
 
 	parallelism := false
-	if dstworld.Real().Rand().IntN(2) == 0 {
+	if realworld.Default().Rand().IntN(2) == 0 {
 		parallelism = true
 	}
 	t.Logf("writer parallelism %t", parallelism)
@@ -747,7 +747,7 @@ func ikey(s string) base.InternalKey {
 func TestClearWriteTask(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	w := writeTaskPool.Get().(*writeTask)
-	ch := dst.MakeChan[bool](dstworld.Real(), 1)
+	ch := dst.MakeChan[bool](realworld.Default(), 1)
 	w.compressionDone = ch
 	w.buf = &dataBlockBuf{}
 	w.flushableIndexBlock = &indexBlockBuf{}
@@ -1219,11 +1219,11 @@ func TestWriterRace(t *testing.T) {
 
 	var wg dst.WaitGroup
 	for range 16 {
-		wg.Go(dstworld.Real(), func() {
-			val := make([]byte, dstworld.Real().Rand().IntN(1000))
+		wg.Go(realworld.Default(), func() {
+			val := make([]byte, realworld.Default().Rand().IntN(1000))
 			opts := WriterOptions{
 				Comparer:    testkeys.Comparer,
-				BlockSize:   dstworld.Real().Rand().IntN(1 << 10),
+				BlockSize:   realworld.Default().Rand().IntN(1 << 10),
 				Compression: block.NoCompression,
 			}
 			f := &objstorage.MemObj{}

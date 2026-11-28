@@ -20,9 +20,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/arenaskl"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/itertest"
 	"github.com/cockroachdb/pebble/internal/rangekey"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 )
@@ -474,7 +474,7 @@ func buildMemTable(b *testing.B) (*memTable, [][]byte) {
 func BenchmarkMemTableIterSeekGE(b *testing.B) {
 	m, keys := buildMemTable(b)
 	iter := m.newIter(nil)
-	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

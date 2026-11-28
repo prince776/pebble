@@ -16,7 +16,6 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -27,6 +26,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -362,7 +362,7 @@ func TestConcurrentExcise(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	var d, d1, d2 *DB
 	var efos map[string]*EventuallyFileOnlySnapshot
-	compactionErrs := dst.MakeChan[error](dstworld.Real(), 5)
+	compactionErrs := dst.MakeChan[error](realworld.Default(), 5)
 	var compactions map[string]*blockedCompaction
 	defer func() {
 		for _, e := range efos {
@@ -398,7 +398,7 @@ func TestConcurrentExcise(t *testing.T) {
 		}
 		efos = make(map[string]*EventuallyFileOnlySnapshot)
 		compactions = make(map[string]*blockedCompaction)
-		compactionErrs = dst.MakeChan[error](dstworld.Real(), 5)
+		compactionErrs = dst.MakeChan[error](realworld.Default(), 5)
 
 		var el EventListener
 		el.EnsureDefaults(testutils.Logger{T: t})
@@ -747,7 +747,7 @@ func TestConcurrentExcise(t *testing.T) {
 				switch td.CmdArgs[i].Key {
 				case "block":
 					name := td.CmdArgs[i].Vals[0]
-					bc = &blockedCompaction{startBlock: dst.MakeChan[struct{}](dstworld.Real(), 0), unblock: dst.MakeChan[struct{}](dstworld.Real(), 0)}
+					bc = &blockedCompaction{startBlock: dst.MakeChan[struct{}](realworld.Default(), 0), unblock: dst.MakeChan[struct{}](realworld.Default(), 0)}
 					blockedCompactionsMu.Lock()
 					compactions[name] = bc
 					blockNextCompaction = true
@@ -767,7 +767,7 @@ func TestConcurrentExcise(t *testing.T) {
 					return err.Error()
 				}
 			} else {
-				wg.Go(dstworld.Real(), func() {
+				wg.Go(realworld.Default(), func() {
 					_ = runCompactCmd(t, &tdClone, d)
 				})
 				bc.startBlock.Recv()
@@ -812,7 +812,7 @@ func TestExciseBounds(t *testing.T) {
 		case "build-sst":
 			fs = vfs.NewMem()
 			var writerOpts sstable.WriterOptions
-			writerOpts.TableFormat = sstable.TableFormat(dstworld.Real().Rand().IntN(int(sstable.TableFormatMax)) + 1)
+			writerOpts.TableFormat = sstable.TableFormat(realworld.Default().Rand().IntN(int(sstable.TableFormatMax)) + 1)
 			// We need at least v2 for tests with range keys.
 			writerOpts.TableFormat = max(writerOpts.TableFormat, sstable.TableFormatPebblev2)
 			sstMeta, err := runBuildSSTCmd(td.Input, td.CmdArgs, sstPath, fs, withDefaultWriterOpts(writerOpts))

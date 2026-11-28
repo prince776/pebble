@@ -17,12 +17,12 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/humanize"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/cockroachdb/pebble/vfs/vfstest"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/prometheus/client_golang/prometheus"
 	prometheusgo "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -42,7 +42,7 @@ func TestSyncQueue(t *testing.T) {
 	var closed atomic.Bool
 
 	var flusherWG dst.WaitGroup
-	flusherWG.Go(dstworld.Real(), func() {
+	flusherWG.Go(realworld.Default(), func() {
 		for {
 			if closed.Load() {
 				return
@@ -55,7 +55,7 @@ func TestSyncQueue(t *testing.T) {
 	var commitMu dst.Mutex
 	var doneWG dst.WaitGroup
 	for range SyncConcurrency {
-		doneWG.Go(dstworld.Real(), func() {
+		doneWG.Go(realworld.Default(), func() {
 			for range 1000 {
 				wg := &dst.WaitGroup{}
 				wg.Add(1)
@@ -84,7 +84,7 @@ func TestFlusherCond(t *testing.T) {
 	q := &psq.syncQueue
 
 	var flusherWG dst.WaitGroup
-	flusherWG.Go(dstworld.Real(), func() {
+	flusherWG.Go(realworld.Default(), func() {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -111,7 +111,7 @@ func TestFlusherCond(t *testing.T) {
 	// causing the test to wedge.
 	var doneWG dst.WaitGroup
 	for range 2 {
-		doneWG.Go(dstworld.Real(), func() {
+		doneWG.Go(realworld.Default(), func() {
 			for range 10000 {
 				wg := &dst.WaitGroup{}
 				wg.Add(1)
@@ -205,7 +205,7 @@ func TestSyncRecord(t *testing.T) {
 
 func TestSyncRecordWithSignalChan(t *testing.T) {
 	f := &syncFile{}
-	semChan := dst.MakeChan[struct{}](dstworld.Real(), 5)
+	semChan := dst.MakeChan[struct{}](realworld.Default(), 5)
 	for i := 0; i < semChan.Cap(); i++ {
 		semChan.Send(struct{}{})
 	}
@@ -245,7 +245,7 @@ func (t *fakeTimer) Stop() bool {
 func try(initialSleep, maxTotalSleep time.Duration, f func() error) error {
 	totalSleep := time.Duration(0)
 	for d := initialSleep; ; d *= 2 {
-		dstworld.Real().Sleep(d)
+		realworld.Default().Sleep(d)
 		totalSleep += d
 		if err := f(); err == nil || totalSleep >= maxTotalSleep {
 			return err
@@ -441,8 +441,8 @@ func TestMetricsWithSync(t *testing.T) {
 	}
 
 	const syncLatency = 100 * time.Millisecond
-	dstworld.Real().Go(func() {
-		dstworld.Real().Sleep(syncLatency)
+	realworld.Default().Go(func() {
+		realworld.Default().Sleep(syncLatency)
 		// Unblock the flush loop. It may have run once or twice for these writes,
 		// plus may run one more time due to the Close, so up to 3 runs. So 100
 		// elements in the sync queue, spread over up to 3 runs.
@@ -527,7 +527,7 @@ func valueAtQuantileWindowed(histogram *prometheusgo.Histogram, q float64) float
 // TestQueueWALBlocks tests queueing many un-flushed WAL blocks when syncing is
 // blocked.
 func TestQueueWALBlocks(t *testing.T) {
-	blockWriteCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
+	blockWriteCh := dst.MakeChan[struct{}](realworld.Default(), 1)
 	f := errorfs.WrapFile(vfstest.DiscardFile, errorfs.InjectorFunc(func(op errorfs.Op) error {
 		if op.Kind == errorfs.OpFileWrite {
 			blockWriteCh.Recv()
@@ -591,7 +591,7 @@ func TestPendingSyncsWithHighestSyncIndex(t *testing.T) {
 	testErr := errors.New("test error")
 	// Goroutine that pops.
 	var popDone dst.WaitGroup
-	popDone.Go(dstworld.Real(), func() {
+	popDone.Go(realworld.Default(), func() {
 		var poppedIndex int64
 		for poppedIndex != highestIndex {
 			if !q.empty() {
@@ -609,7 +609,7 @@ func TestPendingSyncsWithHighestSyncIndex(t *testing.T) {
 		}
 	})
 	// Goroutine that pushes.
-	dstworld.Real().Go(func() {
+	realworld.Default().Go(func() {
 		// Already pushed 0, so start at index 1.
 		for i := 1; i <= highestIndex; i++ {
 			psi.Index = int64(i)
@@ -617,8 +617,8 @@ func TestPendingSyncsWithHighestSyncIndex(t *testing.T) {
 			// Randomly inject sleep, to allow pop to catch up, so that highestIndex
 			// doesn't overwrite everything. With this, we see some sparseness of
 			// indices in pops, but we get enough popped indices.
-			if dstworld.Real().Rand().IntN(2) == 0 {
-				dstworld.Real().Sleep(time.Millisecond)
+			if realworld.Default().Rand().IntN(2) == 0 {
+				realworld.Default().Sleep(time.Millisecond)
 			}
 		}
 	})
@@ -642,7 +642,7 @@ func TestSyncRecordGeneralized(t *testing.T) {
 	// Write two records, where the first one requests a sync. The callback
 	// should execute for both since the second is synced on close.
 	lastSync := int64(-1)
-	cbChan := dst.MakeChan[struct{}](dstworld.Real(), 2)
+	cbChan := dst.MakeChan[struct{}](realworld.Default(), 2)
 	w := NewLogWriter(f, 0, LogWriterConfig{
 		ExternalSyncQueueCallback: func(doneSync PendingSyncIndex, err error) {
 			require.NoError(t, err)
@@ -660,10 +660,10 @@ func TestSyncRecordGeneralized(t *testing.T) {
 
 	offset, err = w.SyncRecordGeneralized([]byte("world"), &PendingSyncIndex{Index: NoSyncIndex})
 	require.NoError(t, err)
-	dstworld.Real().Sleep(5 * time.Millisecond)
+	realworld.Default().Sleep(5 * time.Millisecond)
 	{
 		var sel1 int
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnRecv(cbChan, func(_ struct{}, _ bool) { sel1 = 1 }),
 			dst.Default(func() { sel1 = 2 }),
 		)
@@ -702,7 +702,7 @@ func TestSyncRecordGeneralizedWithCloseError(t *testing.T) {
 	// should execute for both since the second attempts to sync on close. The
 	// sync on close gets an error, so the callback has an error too.
 	lastSync := int64(-1)
-	cbChan := dst.MakeChan[struct{}](dstworld.Real(), 2)
+	cbChan := dst.MakeChan[struct{}](realworld.Default(), 2)
 	w := NewLogWriter(f, 0, LogWriterConfig{
 		ExternalSyncQueueCallback: func(doneSync PendingSyncIndex, err error) {
 			if doneSync.Index == 1 {
@@ -726,10 +726,10 @@ func TestSyncRecordGeneralizedWithCloseError(t *testing.T) {
 	f.err = errorfs.ErrInjected
 	offset, err = w.SyncRecordGeneralized([]byte("world"), &PendingSyncIndex{Index: NoSyncIndex})
 	require.NoError(t, err)
-	dstworld.Real().Sleep(5 * time.Millisecond)
+	realworld.Default().Sleep(5 * time.Millisecond)
 	{
 		var sel2 int
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnRecv(cbChan, func(_ struct{}, _ bool) { sel2 = 1 }),
 			dst.Default(func() { sel2 = 2 }),
 		)
@@ -835,7 +835,7 @@ func TestWALSyncOffsetSimple(t *testing.T) {
 func TestWALSyncOffsetRandom(t *testing.T) {
 	recordSizes := []int{}
 	for i := 0; i < 1000; i++ {
-		recordSizes = append(recordSizes, 1+dstworld.Real().Rand().IntN(blockSize-walSyncHeaderSize))
+		recordSizes = append(recordSizes, 1+realworld.Default().Rand().IntN(blockSize-walSyncHeaderSize))
 	}
 	f := writeWALSyncRecords(t, len(recordSizes), recordSizes)
 	validateWALSyncRecords(t, &f.buffer)
@@ -853,7 +853,7 @@ func BenchmarkQueueWALBlocks(b *testing.B) {
 
 			for j := 0; j < b.N; j++ {
 				b.StopTimer()
-				blockWriteCh := dst.MakeChan[struct{}](dstworld.Real(), 1)
+				blockWriteCh := dst.MakeChan[struct{}](realworld.Default(), 1)
 				f := errorfs.WrapFile(vfstest.DiscardFile, errorfs.InjectorFunc(func(op errorfs.Op) error {
 					if op.Kind == errorfs.OpFileWrite {
 						blockWriteCh.Recv()

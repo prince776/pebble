@@ -8,7 +8,7 @@ import (
 	stdcmp "cmp"
 	"container/heap"
 	"fmt"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"iter"
 	"maps"
 	"slices"

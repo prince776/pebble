@@ -18,7 +18,6 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -29,6 +28,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,7 +75,7 @@ func (fs *fileCacheTestFS) Open(name string, opts ...vfs.OpenOption) (vfs.File, 
 	delay := fs.openDelay
 	fs.mu.Unlock()
 	if delay > 0 {
-		dstworld.Real().Sleep(delay)
+		realworld.Default().Sleep(delay)
 	}
 	f, err := fs.FS.Open(name, opts...)
 	if len(opts) < 1 || opts[0] != vfs.RandomReadsOption {
@@ -366,7 +366,7 @@ func TestVirtualReadsWiring(t *testing.T) {
 
 	v1 := &manifest.TableMetadata{
 		TableNum:              f1,
-		CreationTime:          dstworld.Real().Now().Unix(),
+		CreationTime:          realworld.Default().Now().Unix(),
 		Size:                  parentFile.Size / 2,
 		SeqNums:               parentFile.SeqNums,
 		LargestSeqNumAbsolute: parentFile.LargestSeqNumAbsolute,
@@ -380,7 +380,7 @@ func TestVirtualReadsWiring(t *testing.T) {
 
 	v2 := &manifest.TableMetadata{
 		TableNum:              f2,
-		CreationTime:          dstworld.Real().Now().Unix(),
+		CreationTime:          realworld.Default().Now().Unix(),
 		Size:                  parentFile.Size / 2,
 		SeqNums:               parentFile.SeqNums,
 		LargestSeqNumAbsolute: parentFile.LargestSeqNumAbsolute,
@@ -644,27 +644,27 @@ func TestSharedTableConcurrent(t *testing.T) {
 	}
 
 	var wg dst.WaitGroup
-	wg.Go(dstworld.Real(), func() { concFunc(db1) })
-	wg.Go(dstworld.Real(), func() { concFunc(db2) })
+	wg.Go(realworld.Default(), func() { concFunc(db1) })
+	wg.Go(realworld.Default(), func() { concFunc(db2) })
 	wg.Wait()
 }
 
 func testFileCacheRandomAccess(t *testing.T, concurrent bool) {
 	const N = 2000
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[realworld.Default().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, fs := fct.newTestHandle()
 
 	rngMu := dst.Mutex{}
 	rng := rand.New(rand.NewPCG(1, 1))
 
-	errc := dst.MakeChan[error](dstworld.Real(), N)
+	errc := dst.MakeChan[error](realworld.Default(), N)
 	for i := 0; i < N; i++ {
 		{
 			goArg6 :=
 
 				i
-			dstworld.Real().Go(func() {
+			realworld.Default().Go(func() {
 				func(i int) {
 					rngMu.Lock()
 					tableNum, sleepTime := rng.IntN(fileCacheTestNumTables), rng.IntN(1000)
@@ -681,7 +681,7 @@ func testFileCacheRandomAccess(t *testing.T, concurrent bool) {
 					iter := iters.Point()
 					kv := iter.SeekGE([]byte("k"), base.SeekGEFlagsNone)
 					if concurrent {
-						dstworld.Real().Sleep(time.Duration(sleepTime) * time.Microsecond)
+						realworld.Default().Sleep(time.Duration(sleepTime) * time.Microsecond)
 					}
 					if kv == nil {
 						errc.Send(errors.Errorf("i=%d, fileNum=%d: valid.0: got false, want true", i, tableNum))
@@ -735,7 +735,7 @@ func testFileCacheFrequentlyUsedInternal(t *testing.T, rangeIter bool) {
 		pinned0 = 7
 		pinned1 = 11
 	)
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[realworld.Default().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, fs := fct.newTestHandle()
 
@@ -859,7 +859,7 @@ func testFileCacheEvictionsInternal(t *testing.T, rangeIter bool) {
 		N      = 1000
 		lo, hi = 10, 20
 	)
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[realworld.Default().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, fs := fct.newTestHandle()
 
@@ -1027,7 +1027,7 @@ func TestSharedFileCacheEvictions(t *testing.T) {
 
 func TestFileCacheIterLeak(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[realworld.Default().Rand().IntN(4)])
 	defer fct.cleanup()
 	h, _ := fct.newTestHandle()
 
@@ -1052,7 +1052,7 @@ func TestSharedFileCacheIterLeak(t *testing.T) {
 	// TODO(radu): figure out how we could test this without leaking goroutines.
 	// defer leaktest.AfterTest(t)()
 
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[realworld.Default().Rand().IntN(4)])
 	// We don't call the full fct.cleanup() method because we will unref the
 	// fileCache in the test.
 	defer fct.blockCacheHandle.Close()
@@ -1095,7 +1095,7 @@ func TestFileCacheRetryAfterFailure(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	ctx := context.Background()
 	// Test a retry can succeed after a failure, i.e., errors are not cached.
-	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
+	fct := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[realworld.Default().Rand().IntN(4)])
 	defer fct.cleanup()
 
 	t.Run("sstable", func(t *testing.T) {
@@ -1161,11 +1161,11 @@ func TestFileCacheContextCancellation(t *testing.T) {
 	isContextErr := func(err error) bool {
 		return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 	}
-	errc := dst.MakeChan[error](dstworld.Real(), numGoroutines)
+	errc := dst.MakeChan[error](realworld.Default(), numGoroutines)
 
 	for i := 0; i < numGoroutines; i++ {
-		dstworld.Real().Go(func() {
-			tableNum := dstworld.Real().Rand().IntN(numFiles)
+		realworld.Default().Go(func() {
+			tableNum := realworld.Default().Rand().IntN(numFiles)
 			m := &manifest.TableMetadata{TableNum: base.TableNum(tableNum)}
 			m.InitPhysicalBacking()
 			m.TableBacking.Ref()
@@ -1175,16 +1175,16 @@ func TestFileCacheContextCancellation(t *testing.T) {
 			ctx := context.Background()
 			var cancel context.CancelFunc
 			canceled := false
-			switch dstworld.Real().Rand().IntN(3) {
+			switch realworld.Default().Rand().IntN(3) {
 			case 0:
 				// Pre-canceled context.
-				ctx, cancel = dst.WithCancel(dstworld.Real(), ctx)
+				ctx, cancel = dst.WithCancel(realworld.Default(), ctx)
 				cancel()
 				canceled = true
 			case 1:
 				// Short timeout to race with initialization.
-				timeout := time.Duration(50+dstworld.Real().Rand().IntN(450)) * time.Microsecond
-				ctx, cancel = dst.WithTimeout(dstworld.Real(), ctx, timeout)
+				timeout := time.Duration(50+realworld.Default().Rand().IntN(450)) * time.Microsecond
+				ctx, cancel = dst.WithTimeout(realworld.Default(), ctx, timeout)
 				defer cancel()
 				canceled = true
 			default:
@@ -1280,7 +1280,7 @@ func TestFileCacheErrorBadMagicNumber(t *testing.T) {
 	w.Write(buf)
 	require.NoError(t, w.Finish())
 
-	fcs := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[dstworld.Real().Rand().IntN(4)])
+	fcs := newFileCacheTest(t, 8<<20, fileCacheTestCacheSize, []int{1, 2, 4, 10}[realworld.Default().Rand().IntN(4)])
 	defer fcs.cleanup()
 	opts := &Options{
 		Cache:     fcs.blockCache,
@@ -1305,7 +1305,7 @@ func TestFileCacheErrorBadMagicNumber(t *testing.T) {
 
 func TestFileCacheEvictClose(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	errs := dst.MakeChan[error](dstworld.Real(), 10)
+	errs := dst.MakeChan[error](realworld.Default(), 10)
 	db, err := Open("test",
 		&Options{
 			FS: vfs.NewMem(),

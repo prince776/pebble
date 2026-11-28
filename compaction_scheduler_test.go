@@ -13,8 +13,8 @@ import (
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 )
 
 type testTimeSource struct {
@@ -23,7 +23,7 @@ type testTimeSource struct {
 
 func (tts *testTimeSource) newTicker(duration time.Duration) schedulerTicker {
 	tts.tt = &testTicker{
-		channel: dst.MakeChan[time.Time](dstworld.Real(), 0),
+		channel: dst.MakeChan[time.Time](realworld.Default(), 0),
 	}
 	return tts.tt
 }
@@ -116,8 +116,8 @@ func TestConcurrencyLimitScheduler(t *testing.T) {
 		func(t *testing.T, td *datadriven.TestData) string {
 			switch td.Cmd {
 			case "init":
-				sched = newConcurrencyLimitScheduler(dstworld.Real(), &tts)
-				sched.periodicGranterRanChForTesting = dst.MakeChan[struct{}](dstworld.Real(), 0)
+				sched = newConcurrencyLimitScheduler(realworld.Default(), &tts)
+				sched.periodicGranterRanChForTesting = dst.MakeChan[struct{}](realworld.Default(), 0)
 				db = &testDBForCompaction{t: t, b: &b, allowed: 1}
 				sched.Register(2, db)
 				return printAndReset()

@@ -15,9 +15,9 @@ import (
 
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -554,7 +554,7 @@ func TestCalculateInuseKeyRanges(t *testing.T) {
 func TestCalculateInuseKeyRangesRandomized(t *testing.T) {
 	var (
 		fileNum     = base.FileNum(0)
-		seed        = uint64(dstworld.Real().Now().UnixNano())
+		seed        = uint64(realworld.Default().Now().UnixNano())
 		rng         = rand.New(rand.NewPCG(0, seed))
 		endKeyspace = 26 * 26
 		cmp         = base.DefaultComparer.Compare
@@ -599,7 +599,7 @@ func TestCalculateInuseKeyRangesRandomized(t *testing.T) {
 		}
 		var files [NumLevels][]*TableMetadata
 		for l := 0; l < NumLevels; l++ {
-			for i := 0; i < dstworld.Real().Rand().IntN(10); i++ {
+			for i := 0; i < realworld.Default().Rand().IntN(10); i++ {
 				s := rng.IntN(endKeyspace)
 				maxWidth := rng.IntN(endKeyspace-s) + 1
 				e := rng.IntN(maxWidth) + s

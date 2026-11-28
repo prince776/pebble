@@ -9,8 +9,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 )
 
 // BenchmarkTracker benchmarks the overhead of Start/Stop under varying parallelism.
@@ -30,13 +30,13 @@ func BenchmarkTracker(b *testing.B) {
 			const batchSize = 100
 			// Each element of ch corresponds to a batch of operations to be performed.
 			// The batch size is intended to amortize the overhead of channel operations.
-			ch := dst.MakeChan[int](dstworld.Real(), 1+b.N/batchSize)
+			ch := dst.MakeChan[int](realworld.Default(), 1+b.N/batchSize)
 
 			tr := NewTracker()
 			var wg dst.WaitGroup
 			for range parallelism {
 				wg.Add(1)
-				dstworld.Real().Go(func() {
+				realworld.Default().Go(func() {
 					defer wg.Done()
 
 					for numOps := range ch.All() {

@@ -16,7 +16,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
+	"github.com/prince776/go-dst-kit/realworld"
 )
 
 func TestSet(t *testing.T) {
@@ -114,22 +114,22 @@ func TestSetRandomized(t *testing.T) {
 		set.init(base.DefaultComparer.Compare, nowFn)
 		var naive naiveSet
 
-		keys := 4 + dstworld.Real().Rand().IntN(100)
+		keys := 4 + realworld.Default().MathRand().Intn(100)
 		key := func(k int) []byte {
 			return []byte(fmt.Sprintf("%04d", k))
 		}
 		for op := 0; op < 300; op++ {
-			k1, k2 := dstworld.Real().Rand().IntN(keys), dstworld.Real().Rand().IntN(keys)
+			k1, k2 := realworld.Default().MathRand().Intn(keys), realworld.Default().MathRand().Intn(keys)
 			if k1 > k2 {
 				k1, k2 = k2, k1
 			}
 			bounds := base.UserKeyBoundsInclusive(key(k1), key(k2))
-			if k1 < k2 && dstworld.Real().Rand().IntN(2) == 0 {
+			if k1 < k2 && realworld.Default().MathRand().Intn(2) == 0 {
 				bounds.End.Kind = base.Exclusive
 			}
 
-			if n := dstworld.Real().Rand().IntN(10); n < 2 {
-				expiration := time.Duration(dstworld.Real().Rand().IntN(100))
+			if n := realworld.Default().MathRand().Intn(10); n < 2 {
+				expiration := time.Duration(realworld.Default().MathRand().Intn(100))
 				set.Add(bounds, expiration)
 				naive.Add(bounds, now+crtime.Mono(expiration))
 			} else if bounds.End.Kind == base.Exclusive && n == 9 {
@@ -143,8 +143,8 @@ func TestSetRandomized(t *testing.T) {
 				}
 			}
 
-			if dstworld.Real().Rand().IntN(4) == 0 {
-				now += crtime.Mono(dstworld.Real().Rand().IntN(40))
+			if realworld.Default().MathRand().Intn(4) == 0 {
+				now += crtime.Mono(realworld.Default().MathRand().Intn(40))
 			}
 		}
 	}

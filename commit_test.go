@@ -17,11 +17,11 @@ import (
 	"github.com/cockroachdb/pebble/internal/arenaskl"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/buildtags"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -102,7 +102,7 @@ func TestCommitPipeline(t *testing.T) {
 
 	var wg dst.WaitGroup
 	for i := range n {
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			var b Batch
 			_ = b.Set([]byte(fmt.Sprint(i)), nil, nil)
 			_ = p.Commit(&b, false, false)
@@ -144,7 +144,7 @@ func TestCommitPipelineSync(t *testing.T) {
 
 			var wg dst.WaitGroup
 			for i := range n {
-				wg.Go(dstworld.Real(), func() {
+				wg.Go(realworld.Default(), func() {
 					var b Batch
 					require.NoError(t, b.Set([]byte(fmt.Sprint(i)), nil, nil))
 					require.NoError(t, p.Commit(&b, true, noSyncWait))
@@ -186,7 +186,7 @@ func TestCommitPipelineAllocateSeqNum(t *testing.T) {
 			goArg4 :=
 
 				i
-			dstworld.Real().Go(func() {
+			realworld.Default().Go(func() {
 				func(i int) {
 					defer wg.Done()
 					p.AllocateSeqNum(i, func(_ base.SeqNum) {
@@ -242,7 +242,7 @@ func TestCommitPipelineWALClose(t *testing.T) {
 	// call.
 	sf := &syncDelayFile{
 		File: f,
-		done: dst.MakeChan[struct{}](dstworld.Real(), 0),
+		done: dst.MakeChan[struct{}](realworld.Default(), 0),
 	}
 
 	// A basic commitEnv which writes to a WAL.
@@ -270,7 +270,7 @@ func TestCommitPipelineWALClose(t *testing.T) {
 	// Launch N (commitConcurrency) goroutines which each create a batch and
 	// commit it with sync==true. Because of the syncDelayFile, none of these
 	// operations can complete until syncDelayFile.done is closed.
-	errCh := dst.MakeChan[error](dstworld.Real(), p.commitQueueSem.Cap())
+	errCh := dst.MakeChan[error](realworld.Default(), p.commitQueueSem.Cap())
 	walDone.Add(errCh.Cap())
 	for i := 0; i < errCh.Cap(); i++ {
 		{
@@ -278,7 +278,7 @@ func TestCommitPipelineWALClose(t *testing.T) {
 
 				/* sync */
 				i
-			dstworld.Real().Go(func() {
+			realworld.Default().Go(func() {
 				func(i int) {
 					b := &Batch{}
 					if err := b.LogData([]byte("foo"), nil); err != nil {
@@ -329,7 +329,7 @@ func TestCommitPipelineLogDataSeqNum(t *testing.T) {
 			// Jitter a delay in memtable application to get test coverage of
 			// varying interleavings of which batch completes memtable
 			// application first.
-			dstworld.Real().Sleep(time.Duration(dstworld.Real().Rand().Float64() * 20.0 * float64(time.Millisecond)))
+			realworld.Default().Sleep(time.Duration(realworld.Default().Rand().Float64() * 20.0 * float64(time.Millisecond)))
 			// Ensure that our sequence number is not published before we've
 			// returned from apply.
 			//
@@ -359,12 +359,12 @@ func TestCommitPipelineLogDataSeqNum(t *testing.T) {
 	p := newCommitPipeline(testEnv)
 
 	var wg dst.WaitGroup
-	wg.Go(dstworld.Real(), func() {
+	wg.Go(realworld.Default(), func() {
 		b := &Batch{}
 		require.NoError(t, b.Set([]byte("foo"), []byte("bar"), nil))
 		require.NoError(t, p.Commit(b, false /* sync */, false))
 	})
-	wg.Go(dstworld.Real(), func() {
+	wg.Go(realworld.Default(), func() {
 		b := &Batch{}
 		require.NoError(t, b.LogData([]byte("foo"), nil))
 		require.NoError(t, p.Commit(b, false /* sync */, false))
@@ -419,7 +419,7 @@ func BenchmarkCommitPipeline(b *testing.B) {
 					b.ResetTimer()
 
 					b.RunParallel(func(pb *testing.PB) {
-						rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+						rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 						buf := make([]byte, keySize)
 
 						for pb.Next() {

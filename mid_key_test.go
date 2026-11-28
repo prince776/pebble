@@ -9,8 +9,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,7 +30,7 @@ func TestApproximateMidKey(t *testing.T) {
 	// size, so each gets its own data block. This gives SSTs many index
 	// entries for the merge-walk to bisect within.
 	value := make([]byte, 4096)
-	dstworld.Real().Rand().CryptoRead(value)
+	realworld.Default().Rand().CryptoRead(value)
 
 	// Set up a single LSM with distinct key ranges that have different
 	// structures. After setup the LSM looks like:

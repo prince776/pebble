@@ -6,7 +6,7 @@ package sstable
 
 import (
 	"encoding/binary"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"iter"
 	"slices"
 

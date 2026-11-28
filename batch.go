@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"github.com/prince776/go-dst-kit/realworld"
 	"io"
 	"math"
 	"sort"
@@ -1706,7 +1707,7 @@ func (b *Batch) world() *dst.World {
 	if b.db != nil {
 		return b.db.opts.World
 	}
-	return dstworld.Real()
+	return realworld.Default()
 }
 
 // SyncWait is to be used in conjunction with DB.ApplyNoSyncWait.

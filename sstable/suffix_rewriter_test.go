@@ -11,18 +11,18 @@ import (
 
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
 func TestRewriteSuffixProps(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 
-	seed := uint64(dstworld.Real().Now().UnixNano())
+	seed := uint64(realworld.Default().Now().UnixNano())
 	t.Logf("seed %d", seed)
 
 	// This test rewrites a test from suffix @212 to @645. Since the [from] and

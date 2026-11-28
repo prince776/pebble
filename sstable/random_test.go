@@ -18,7 +18,6 @@ import (
 	"github.com/cockroachdb/metamorphic"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/bytealloc"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
@@ -27,6 +26,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +36,7 @@ import (
 // caller.
 func TestIterator_RandomErrors(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	root := dstworld.Real().Now().UnixNano()
+	root := realworld.Default().Now().UnixNano()
 	// Run the test a few times with various seeds for more consistent code
 	// coverage.
 	for i := int64(0); i < 50; i++ {

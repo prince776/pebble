@@ -14,8 +14,8 @@ import (
 	"testing"
 
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -275,10 +275,10 @@ func TestCacheStressSetExisting(t *testing.T) {
 
 	var wg dst.WaitGroup
 	for i := range 10 {
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			for range 10000 {
 				setTestValue(h, 0, uint64(i), "a", 1)
-				dstworld.Real().Yield()
+				realworld.Default().Yield()
 			}
 		})
 	}
@@ -302,7 +302,7 @@ func BenchmarkCacheGet(b *testing.B) {
 
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
-		pcg := rand.NewPCG(dstworld.Real().Rand().Uint64(), dstworld.Real().Rand().Uint64())
+		pcg := rand.NewPCG(realworld.Default().Rand().Uint64(), realworld.Default().Rand().Uint64())
 		for pb.Next() {
 			randVal := pcg.Uint64()
 			offset := randVal % size

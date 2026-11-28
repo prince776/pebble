@@ -20,12 +20,12 @@ import (
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/cockroachkvs"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/metamorphic"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,7 +40,7 @@ import (
 func TestIteratorErrors(t *testing.T) {
 	// TODO(radu): fix goroutine leak.
 	//defer leaktest.AfterTest(t)()
-	seed := dstworld.Real().Now().UnixNano()
+	seed := realworld.Default().Now().UnixNano()
 	t.Logf("Using seed %d", seed)
 	rng := rand.New(rand.NewPCG(0, uint64(seed)))
 
@@ -215,13 +215,13 @@ func buildSeparatedValuesDB(
 	db, err := pebble.Open("", o)
 	require.NoError(tb, err)
 
-	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 	keys, vals := cockroachkvs.RandomKVs(rng, opts.KeyCount, cockroachkvs.KeyGenConfig{
 		PrefixAlphabetLen:  26,
 		PrefixLenShared:    2,
 		RoachKeyLen:        10,
 		AvgKeysPerPrefix:   10,
-		BaseWallTime:       uint64(dstworld.Real().Now().UnixNano()),
+		BaseWallTime:       uint64(realworld.Default().Now().UnixNano()),
 		PercentLogical:     0,
 		PercentEmptySuffix: 0,
 		PercentLockSuffix:  0,
@@ -251,7 +251,7 @@ func buildSeparatedValuesDB(
 		if maxScore <= 1.0 {
 			break
 		}
-		dstworld.Real().Sleep(100 * time.Millisecond)
+		realworld.Default().Sleep(100 * time.Millisecond)
 	}
 
 	return db, keys
@@ -274,7 +274,7 @@ func buildSeparatedValuesDB(
 // https://github.com/cockroachdb/cockroach/issues/148419.
 func TestDoubleRestart(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := dstworld.Real().Now().UnixNano()
+	seed := realworld.Default().Now().UnixNano()
 	t.Logf("Using seed %d", seed)
 	rng := rand.New(rand.NewPCG(0, uint64(seed)))
 
@@ -367,7 +367,7 @@ func TestDoubleRestart(t *testing.T) {
 			if rng.IntN(2) == 0 {
 				d := time.Duration(rng.IntN(1000)) * time.Microsecond
 				dbLog.Infof("Sleeping %s", d)
-				dstworld.Real().Sleep(d)
+				realworld.Default().Sleep(d)
 			}
 			dbLog.Infof("Closing db")
 			require.NoError(t, db.Close())
@@ -422,7 +422,7 @@ func checkKVs(
 
 func TestReadOnlyRecovery(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := dstworld.Real().Now().UnixNano()
+	seed := realworld.Default().Now().UnixNano()
 	t.Logf("Using seed %d", seed)
 	rng := rand.New(rand.NewPCG(0, uint64(seed)))
 
@@ -473,7 +473,7 @@ func TestReadOnlyRecovery(t *testing.T) {
 
 func TestOptionsClone(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := dstworld.Real().Now().UnixNano()
+	seed := realworld.Default().Now().UnixNano()
 	t.Logf("Using seed %d", seed)
 	rng := rand.New(rand.NewPCG(0, uint64(seed)))
 

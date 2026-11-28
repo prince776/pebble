@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,17 +73,17 @@ func TestCloseWithBlockedRemoteIO(t *testing.T) {
 
 	// Close should cancel bgCtx, which unblocks any in-progress remote reads,
 	// allowing background goroutines to finish.
-	done := dst.MakeChan[error](dstworld.Real(), 1)
-	dstworld.Real().Go(func() {
+	done := dst.MakeChan[error](realworld.Default(), 1)
+	realworld.Default().Go(func() {
 		done.Send(d.Close())
 	})
 
 	{
 		var sel1 int
 		var sel1v1 error
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnRecv(done, func(v error, _ bool) { sel1 = 1; sel1v1 = v }),
-			dst.OnRecv(dstworld.Real().After(10*time.Second), func(_ time.Time, _ bool) { sel1 = 2 }),
+			dst.OnRecv(realworld.Default().After(10*time.Second), func(_ time.Time, _ bool) { sel1 = 2 }),
 		)
 		switch sel1 {
 		case 1:
@@ -110,7 +110,7 @@ type blockingRemoteStorage struct {
 func newBlockingRemoteStorage() *blockingRemoteStorage {
 	return &blockingRemoteStorage{
 		inner:   remote.NewInMem(),
-		blockCh: dst.MakeChan[struct{}](dstworld.Real(), 0),
+		blockCh: dst.MakeChan[struct{}](realworld.Default(), 0),
 	}
 }
 

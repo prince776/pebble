@@ -7,7 +7,7 @@ package pebble // import "github.com/cockroachdb/pebble"
 
 import (
 	"context"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"reflect"
 	"slices"

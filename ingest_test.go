@@ -30,7 +30,6 @@ import (
 	"github.com/cockroachdb/errors/oserror"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/blobtest"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/rangekey"
@@ -49,6 +48,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/kr/pretty"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -180,7 +180,7 @@ func TestIngestLoad(t *testing.T) {
 func TestIngestLoadRand(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	mem := vfs.NewMem()
-	rng := rand.New(rand.NewPCG(0, uint64(dstworld.Real().Now().UnixNano())))
+	rng := rand.New(rand.NewPCG(0, uint64(realworld.Default().Now().UnixNano())))
 	cmp := DefaultComparer.Compare
 	version := internalFormatNewest
 
@@ -1817,7 +1817,7 @@ func TestIngestExternal(t *testing.T) {
 			l := []byte(td.CmdArgs[0].Key)
 			r := []byte(td.CmdArgs[1].Key)
 			spans := []DownloadSpan{{StartKey: l, EndKey: r, ViaBackingFileDownload: viaBackingFileDownload}}
-			ctx, cancel := dst.WithTimeout(dstworld.Real(), context.TODO(), 1*time.Minute)
+			ctx, cancel := dst.WithTimeout(realworld.Default(), context.TODO(), 1*time.Minute)
 			defer cancel()
 			err := d.Download(ctx, spans)
 			if err != nil {
@@ -2566,7 +2566,7 @@ func TestConcurrentIngest(t *testing.T) {
 	require.NoError(t, w.Close())
 
 	// Make N copies of the sstable.
-	errCh := dst.MakeChan[error](dstworld.Real(), 5)
+	errCh := dst.MakeChan[error](realworld.Default(), 5)
 	for i := 1; i < errCh.Cap(); i++ {
 		require.NoError(t, vfs.Copy(d.opts.FS, src(0), src(i)))
 	}
@@ -2577,7 +2577,7 @@ func TestConcurrentIngest(t *testing.T) {
 			goArg7 :=
 
 				i
-			dstworld.Real().Go(func() {
+			realworld.Default().Go(func() {
 				func(i int) {
 					err := d.Ingest(context.Background(), []string{src(i)})
 					if err == nil {
@@ -2603,8 +2603,8 @@ func TestConcurrentIngestCompact(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		t.Run("", func(t *testing.T) {
 			mem := vfs.NewMem()
-			compactionReady := dst.MakeChan[struct{}](dstworld.Real(), 0)
-			compactionBegin := dst.MakeChan[struct{}](dstworld.Real(), 0)
+			compactionReady := dst.MakeChan[struct{}](realworld.Default(), 0)
+			compactionBegin := dst.MakeChan[struct{}](realworld.Default(), 0)
 			d, err := Open("", &Options{
 				FS: mem,
 				EventListener: &EventListener{
@@ -2674,7 +2674,7 @@ L6:
 			switch i {
 			case 0:
 				// Compact, then ingest.
-				dstworld.Real().Go(func() {
+				realworld.Default().Go(func() {
 					compactionReady.Recv()
 
 					ingest("b")
@@ -2694,7 +2694,7 @@ L6:
 			case 1:
 				// Ingest, then compact
 				var wg dst.WaitGroup
-				wg.Go(dstworld.Real(), func() {
+				wg.Go(realworld.Default(), func() {
 					compactionBegin.Close()
 					compact("a", "z")
 				})
@@ -2846,8 +2846,8 @@ func TestIngestMemtablePendingOverlap(t *testing.T) {
 	d.mu.Lock()
 	// Use a custom commit pipeline apply function to give us control over
 	// timing of events.
-	assignedBatch := dst.MakeChan[struct{}](dstworld.Real(), 0)
-	applyBatch := dst.MakeChan[struct{}](dstworld.Real(), 0)
+	assignedBatch := dst.MakeChan[struct{}](realworld.Default(), 0)
+	applyBatch := dst.MakeChan[struct{}](realworld.Default(), 0)
 	originalApply := d.commit.env.apply
 	d.commit.env.apply = func(b *Batch, mem *memTable) error {
 		assignedBatch.Send(struct{}{})
@@ -2878,7 +2878,7 @@ func TestIngestMemtablePendingOverlap(t *testing.T) {
 	// * write the batch to the WAL.
 	//
 	// and then block until we read from the `applyBatch` channel down below.
-	wg.Go(dstworld.Real(), func() {
+	wg.Go(realworld.Default(), func() {
 		err := d.Set([]byte("c"), nil, nil)
 		if err != nil {
 			t.Error(err)
@@ -2888,7 +2888,7 @@ func TestIngestMemtablePendingOverlap(t *testing.T) {
 	// When the above Set('c') is ready to apply, it sends on the
 	// `assignedBatch` channel. Once that happens, we start Ingest('a', 'c').
 	// The Ingest('a', 'c') allocates sequence number `x + 1`.
-	wg.Go(dstworld.Real(
+	wg.Go(realworld.Default(
 	// Wait until the Set has grabbed a sequence number before ingesting.
 	), func() {
 
@@ -2906,7 +2906,7 @@ func TestIngestMemtablePendingOverlap(t *testing.T) {
 	// Set's sequence number is published. After sleeping, read from
 	// `applyBatch` to actually allow the Set to apply and publish its
 	// sequence number.
-	dstworld.Real().Sleep(100 * time.Millisecond)
+	realworld.Default().Sleep(100 * time.Millisecond)
 	applyBatch.Recv()
 
 	// Wait for both calls to complete.
@@ -2963,7 +2963,7 @@ func TestIngestMemtableOverlapRace(t *testing.T) {
 	var wg dst.WaitGroup
 
 	goUntilDone := func(fn func()) {
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			for !done.Load() {
 				fn()
 			}
@@ -2993,7 +2993,7 @@ func TestIngestMemtableOverlapRace(t *testing.T) {
 			d.AsyncFlush()
 		})
 	}
-	dstworld.Real().Sleep(100 * time.Millisecond)
+	realworld.Default().Sleep(100 * time.Millisecond)
 	done.Store(true)
 	wg.Wait()
 
@@ -3490,7 +3490,7 @@ func TestIngestValidation(t *testing.T) {
 		ingestTableName = "ext"
 	)
 
-	seed := uint64(dstworld.Real().Now().UnixNano())
+	seed := uint64(realworld.Default().Now().UnixNano())
 	rng := rand.New(rand.NewPCG(0, seed))
 	t.Logf("rng seed = %d", seed)
 

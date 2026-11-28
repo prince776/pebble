@@ -18,13 +18,13 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -298,10 +298,10 @@ func TestCheckpointCompaction(t *testing.T) {
 	d, err := Open("", &Options{FS: fs, Logger: testutils.Logger{T: t}})
 	require.NoError(t, err)
 
-	ctx, cancel := dst.WithCancel(dstworld.Real(), t.Context())
+	ctx, cancel := dst.WithCancel(realworld.Default(), t.Context())
 
 	var wg dst.WaitGroup
-	wg.Go(dstworld.Real(), func() {
+	wg.Go(realworld.Default(), func() {
 		defer cancel()
 		for i := 0; ctx.Err() == nil; i++ {
 			if err := d.Set([]byte(fmt.Sprintf("key%06d", i)), nil, nil); err != nil {
@@ -310,7 +310,7 @@ func TestCheckpointCompaction(t *testing.T) {
 			}
 		}
 	})
-	wg.Go(dstworld.Real(), func() {
+	wg.Go(realworld.Default(), func() {
 		defer cancel()
 		for ctx.Err() == nil {
 			if err := d.Compact(t.Context(), []byte("key"), []byte("key999999"), false); err != nil {
@@ -319,8 +319,8 @@ func TestCheckpointCompaction(t *testing.T) {
 			}
 		}
 	})
-	check := dst.MakeChan[string](dstworld.Real(), 100)
-	wg.Go(dstworld.Real(), func() {
+	check := dst.MakeChan[string](realworld.Default(), 100)
+	wg.Go(realworld.Default(), func() {
 		defer cancel()
 		defer check.Close()
 		for i := 0; ctx.Err() == nil && i < 200; i++ {
@@ -331,7 +331,7 @@ func TestCheckpointCompaction(t *testing.T) {
 			}
 			{
 				var sel1 int
-				dst.Select(dstworld.Real(),
+				dst.Select(realworld.Default(),
 					dst.OnDone(ctx, func() { sel1 = 1 }),
 					dst.OnSend(check, dir, func() { sel1 = 2 }),
 				)
@@ -345,7 +345,7 @@ func TestCheckpointCompaction(t *testing.T) {
 			}
 		}
 	})
-	wg.Go(dstworld.Real(), func() {
+	wg.Go(realworld.Default(), func() {
 		opts := &Options{FS: fs, Logger: testutils.Logger{T: t}}
 		defer cancel()
 		for dir := range check.All() {
@@ -461,7 +461,7 @@ func TestCheckpointManyFiles(t *testing.T) {
 	// We want to test the case where the appended record with the excluded files
 	// makes the manifest cross 32KB. This will happen for a range of values
 	// around 450.
-	n := 400 + dstworld.Real().Rand().IntN(100)
+	n := 400 + realworld.Default().Rand().IntN(100)
 	for i := 0; i < n; i++ {
 		err := d.Set(mkKey(i), nil, nil)
 		require.NoError(t, err)

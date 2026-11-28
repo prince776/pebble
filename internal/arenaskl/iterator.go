@@ -19,7 +19,7 @@ package arenaskl
 
 import (
 	"context"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"sync"
 
 	"github.com/cockroachdb/pebble/internal/base"

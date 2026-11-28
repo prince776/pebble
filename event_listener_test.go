@@ -21,13 +21,13 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/redact"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,7 +80,7 @@ func TestEventListener(t *testing.T) {
 				L0CompactionThreshold: 10,
 				WALDir:                "wal",
 			}
-			t := dstworld.Real().Now()
+			t := realworld.Default().Now()
 			opts.private.timeNow = func() time.Time {
 				t = t.Add(time.Second)
 				return t
@@ -263,8 +263,8 @@ func TestWriteStallEvents(t *testing.T) {
 
 	for _, c := range testCases {
 		t.Run("", func(t *testing.T) {
-			stallEnded := dst.MakeChan[struct{}](dstworld.Real(), 1)
-			createReleased := dst.MakeChan[struct{}](dstworld.Real(), flushCount)
+			stallEnded := dst.MakeChan[struct{}](realworld.Default(), 1)
+			createReleased := dst.MakeChan[struct{}](realworld.Default(), flushCount)
 			var log base.InMemLogger
 			var delayOnce dst.Once
 			listener := &EventListener{
@@ -283,7 +283,7 @@ func TestWriteStallEvents(t *testing.T) {
 					log.Infof("%s", writeStallEnd)
 					{
 						var sel1 int
-						dst.Select(dstworld.Real(),
+						dst.Select(realworld.Default(),
 							dst.OnSend(stallEnded, struct{}{}, func() { sel1 = 1 }),
 							dst.Default(func() { sel1 = 2 }),
 						)

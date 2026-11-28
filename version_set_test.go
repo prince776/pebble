@@ -24,7 +24,6 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/deletepacer"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/manifest"
 	"github.com/cockroachdb/pebble/internal/strparse"
 	"github.com/cockroachdb/pebble/internal/testkeys"
@@ -37,6 +36,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs/atomicfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,7 +155,7 @@ func TestVersionSet(t *testing.T) {
 			_, err = vs.UpdateVersionLocked(func() (versionUpdate, error) {
 				return versionUpdate{
 					VE:                      ve,
-					ForceManifestRotation:   dstworld.Real().Rand().IntN(3) == 0,
+					ForceManifestRotation:   realworld.Default().Rand().IntN(3) == 0,
 					InProgressCompactionsFn: func() []compactionInfo { return nil },
 				}, nil
 			})
@@ -513,7 +513,7 @@ func splitAt(s string, chars string) (string, string) {
 // previously been issues specifically decoding these multi-block version edits.
 func TestCrashDuringManifestWrite_LargeKeys(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := dstworld.Real().Rand().Uint64()
+	seed := realworld.Default().Rand().Uint64()
 	t.Logf("seed: %d", seed)
 	rng := rand.New(rand.NewPCG(seed, 0))
 

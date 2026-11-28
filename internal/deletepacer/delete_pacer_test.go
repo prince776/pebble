@@ -21,9 +21,9 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/datadriven/diagram"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,8 +35,8 @@ func TestDataDriven(t *testing.T) {
 					switch td.Cmd {
 					case "run":
 						ts := &testState{
-							startTime:  dstworld.Real().Now(),
-							deleteSema: dst.MakeChan[struct{}](dstworld.Real(), 1),
+							startTime:  realworld.Default().Now(),
+							deleteSema: dst.MakeChan[struct{}](realworld.Default(), 1),
 						}
 						ts.deleteSema.Send(struct{}{})
 						ts.baselineRate.Store(128 * MB)
@@ -58,12 +58,12 @@ func TestDataDriven(t *testing.T) {
 							ts.deleteSema.Recv()
 							ts.deleteSema.Send(struct{}{})
 							ts.dels = append(ts.dels, logEntry{
-								timestamp: dstworld.Real().Now(),
+								timestamp: realworld.Default().Now(),
 								fileSize:  of.FileSize,
 							})
 						}
 
-						ts.dp = Open(dstworld.Real(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
+						ts.dp = Open(realworld.Default(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
 						defer ts.dp.Close()
 						executeTest(t, td, ts)
 						return fmt.Sprintf("Enqueue:\n%sDelete:\n%s",
@@ -108,14 +108,14 @@ func executeTest(t *testing.T, td *datadriven.TestData, ts *testState) {
 				Placement: base.Local,
 			})
 			ts.adds = append(ts.adds, logEntry{
-				timestamp: dstworld.Real().Now(),
+				timestamp: realworld.Default().Now(),
 				fileSize:  fileSize,
 			})
 
 		case "sleep":
 			d, err := time.ParseDuration(words[1])
 			require.NoErrorf(t, err, "%s: %q", td.Pos, l)
-			dstworld.Real().Sleep(d)
+			realworld.Default().Sleep(d)
 
 		case "block-deletes":
 			ts.deleteSema.Recv()
@@ -145,7 +145,7 @@ type logEntry struct {
 func plot(startTime time.Time, log []logEntry, point string) string {
 	const width = 100
 	const height = 8
-	now := dstworld.Real().Now()
+	now := realworld.Default().Now()
 	deltaT := now.Sub(startTime)
 	tStep := 1 + deltaT/width
 	var vals [width]uint64
@@ -190,7 +190,7 @@ func TestCloseWithPacing(t *testing.T) {
 	diskFreeSpaceFn := func() uint64 { return 10 * GB }
 	deleteFn := func(of ObsoleteFile, jobID int) {}
 
-	dp := Open(dstworld.Real(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
+	dp := Open(realworld.Default(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
 
 	// Create obsolete files that would normally take a long time to delete.
 	// At 1 KB/s, 100 files of 10 KB each would take 1000 seconds.
@@ -205,17 +205,17 @@ func TestCloseWithPacing(t *testing.T) {
 
 	dp.Enqueue(1, largeFiles...)
 
-	done := dst.MakeChan[struct{}](dstworld.Real(), 0)
-	dstworld.Real().Go(func() {
+	done := dst.MakeChan[struct{}](realworld.Default(), 0)
+	realworld.Default().Go(func() {
 		defer done.Close()
 		dp.Close()
 	})
 
 	{
 		var sel1 int
-		dst.Select(dstworld.Real(),
+		dst.Select(realworld.Default(),
 			dst.OnRecv(done, func(_ struct{}, _ bool) { sel1 = 1 }),
-			dst.OnRecv(dstworld.Real().After(30*time.Second), func(_ time.Time, _ bool) { sel1 = 2 }),
+			dst.OnRecv(realworld.Default().After(30*time.Second), func(_ time.Time, _ bool) { sel1 = 2 }),
 		)
 		switch sel1 {
 		case 1:
@@ -240,7 +240,7 @@ func TestFallingBehind(t *testing.T) {
 	diskFreeSpaceFn := func() uint64 { return 100 * GB }
 	deleteFn := func(of ObsoleteFile, jobID int) {}
 
-	dp := Open(dstworld.Real(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
+	dp := Open(realworld.Default(), opts, testutils.Logger{T: t}, diskFreeSpaceFn, deleteFn)
 	defer dp.Close()
 
 	x := 0
@@ -265,7 +265,7 @@ func TestFallingBehind(t *testing.T) {
 	// At 1MB, each job will take 100ms each. Note that the rate increase based on
 	// history won't make much difference, since the enqueued size is averaged
 	// over 5 minutes.
-	dstworld.Real().Sleep(50 * time.Millisecond)
+	realworld.Default().Sleep(50 * time.Millisecond)
 	require.Greater(t, queueSize(), initial/2)
 
 	// Add enough jobs to exceed the threshold. We add small jobs so that the
@@ -277,7 +277,7 @@ func TestFallingBehind(t *testing.T) {
 	const sleepTime = 10 * time.Millisecond
 	const timeout = 10 * time.Second
 	for i := 0; ; i++ {
-		dstworld.Real().Sleep(10 * time.Millisecond)
+		realworld.Default().Sleep(10 * time.Millisecond)
 		if queueSize() <= maxQueueSize {
 			break
 		}

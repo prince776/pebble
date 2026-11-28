@@ -17,11 +17,11 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/cache"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/sstableinternal"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/sstable/block"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -179,7 +179,7 @@ func writeValueFetcherState(w *bytes.Buffer, f *ValueFetcher) {
 
 func TestValueFetcherRetrieveRandomized(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := uint64(dstworld.Real().Now().UnixNano())
+	seed := uint64(realworld.Default().Now().UnixNano())
 	t.Logf("seed: %d", seed)
 
 	ctx := context.Background()

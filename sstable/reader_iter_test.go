@@ -14,7 +14,6 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable/block"
@@ -22,6 +21,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
 	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,7 +61,7 @@ func TestIteratorErrorOnInit(t *testing.T) {
 
 	var stats base.InternalIteratorStats
 	for range 20 {
-		if dstworld.Real().Rand().IntN(2) == 0 {
+		if realworld.Default().Rand().IntN(2) == 0 {
 			iter, err := newRowBlockSingleLevelIterator(context.Background(), r, IterOptions{
 				Transforms:           NoTransforms,
 				FilterBlockSizeLimit: NeverUseFilterBlock,
@@ -311,12 +311,12 @@ func TestLazyLoadingConcurrentAccess(t *testing.T) {
 	const numGoroutines = 10
 	const operationsPerGoroutine = 50
 
-	errorCh := dst.MakeChan[error](dstworld.Real(), numGoroutines)
+	errorCh := dst.MakeChan[error](realworld.Default(), numGoroutines)
 
 	// Launch concurrent goroutines performing iterator operations
 	var wg dst.WaitGroup
 	for goroutineID := range numGoroutines {
-		wg.Go(dstworld.Real(), func() {
+		wg.Go(realworld.Default(), func() {
 			if err := performConcurrentOps(reader, keys, operationsPerGoroutine, goroutineID); err != nil {
 				errorCh.Send(err)
 			}
@@ -547,7 +547,7 @@ func performConcurrentOps(reader *Reader, keys [][]byte, numOps int, goroutineID
 
 		// Add small delay to increase chance of concurrent access
 		if i%10 == 0 {
-			dstworld.Real().Sleep(time.Microsecond)
+			realworld.Default().Sleep(time.Microsecond)
 		}
 	}
 

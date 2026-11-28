@@ -19,11 +19,11 @@ import (
 	"github.com/cockroachdb/crlib/testutils/leaktest"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
-	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/cockroachdb/pebble/internal/testkeys"
 	"github.com/cockroachdb/pebble/internal/testutils"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
+	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
 )
 
@@ -433,7 +433,7 @@ func TestDBWALRotationCrash(t *testing.T) {
 
 func TestDBCompactionCrash(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	seed := dstworld.Real().Now().UnixNano()
+	seed := realworld.Default().Now().UnixNano()
 	t.Log("seed", seed)
 
 	// This test uses the strict MemFS with the error injector to simulate
