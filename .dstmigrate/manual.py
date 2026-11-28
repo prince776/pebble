@@ -1510,5 +1510,22 @@ sub('snapshot.go', '''func (es *EventuallyFileOnlySnapshot) waitForFlush(ctx con
 	es.db.mu.Lock()''')
 imports('snapshot.go', DST, DB_)
 
+# F19 (no upstream issue found; the same on master): Checkpoint copies the
+# WALs into the checkpoint and comments out the OPTIONS' [WAL Failover]
+# section for that reason, but keeps wal_dir. Open then refuses the
+# checkpoint ("directory ... may contain relevant WALs but is not in
+# WALRecoveryDirs") unless given the original WAL directory as a recovery
+# dir, which would replay the live DB's later WALs into it, or
+# Unsafe.AllowMissingWALDirs. Candidate fix (ours): comment out wal_dir too.
+sub('checkpoint.go', '''		visitKeyValue: func(startOff, endOff int, section, key, value string) error {
+			if section == "WAL Failover" {
+				buf.WriteString("# ")
+			}''', '''		visitKeyValue: func(startOff, endOff int, section, key, value string) error {
+			if section == "WAL Failover" {
+				buf.WriteString("# ")
+			} else if section == "Options" && key == "wal_dir" && dstbugs.Fix("checkpoint-drops-wal-dir") {
+				buf.WriteString("# ")
+			}''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

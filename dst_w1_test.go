@@ -24,6 +24,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/wal"
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dsttest"
 )
@@ -90,6 +91,12 @@ type w1cfg struct {
 	// often kills that keep the page cache, too few crashes lost unsynced
 	// writes for torn writes and holes to reach most seeds.
 	powerLoss time.Duration
+	// walLayout puts the WAL on a second disk, mounted at "wal" (Mount):
+	// walNone, walOwnDisk (WALDir there) or walFailover (the failover
+	// secondary there, the primary in the data directory), with failover's
+	// thresholds scaled to the fault phase.
+	walLayout int
+	failover  wal.FailoverOptions
 
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
 }
@@ -125,13 +132,37 @@ func drawW1(seed uint64) w1cfg {
 	if r.IntN(4) != 0 {
 		c.powerLoss = time.Duration(50+r.IntN(350)) * time.Millisecond
 	}
+	c.walLayout = []int{walNone, walNone, walOwnDisk, walFailover}[r.IntN(4)]
+	if c.walLayout == walFailover {
+		unhealthy := []time.Duration{20, 50, 100, 200}[r.IntN(4)] * time.Millisecond
+		c.failover = wal.FailoverOptions{
+			PrimaryDirProbeInterval:            time.Duration(20+r.IntN(180)) * time.Millisecond,
+			HealthyProbeLatencyThreshold:       []time.Duration{5, 25}[r.IntN(2)] * time.Millisecond,
+			HealthyInterval:                    time.Duration(200+r.IntN(1800)) * time.Millisecond,
+			UnhealthySamplingInterval:          time.Duration(5+r.IntN(45)) * time.Millisecond,
+			UnhealthyOperationLatencyThreshold: func() (time.Duration, bool) { return unhealthy, true },
+			ElevatedWriteStallThresholdLag:     time.Second,
+		}
+	}
 	return c
 }
 
+const (
+	walNone = iota
+	walOwnDisk
+	walFailover
+)
+
+// The WAL's directories on the second disk (w1cfg.walLayout).
+const (
+	w1WALDir       = "wal/primary"
+	w1WALSecondary = "wal/secondary"
+)
+
 func (c w1cfg) String() string {
-	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f band=%d powerloss=%v",
+	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f band=%d powerloss=%v wal=%s",
 		c.keys, c.writers, c.readers, c.maxBatch, c.memtable>>10, c.l0Compact, c.lbase>>10, c.targetFile>>10, c.cacheSize>>10,
-		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.ingestBand, c.powerLoss)
+		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.ingestBand, c.powerLoss, []string{"data dir", "own disk", "failover"}[c.walLayout])
 }
 
 func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, el *EventListener) *Options {
@@ -151,6 +182,12 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 		EventListener:               el,
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
+	switch c.walLayout {
+	case walOwnDisk:
+		o.WALDir = w1WALDir
+	case walFailover:
+		o.WALFailover = &WALFailoverOptions{Secondary: wal.Dir{FS: o.FS, Dirname: w1WALSecondary}, FailoverOptions: c.failover}
+	}
 	for i := range o.TargetFileSizes {
 		o.TargetFileSizes[i] = c.targetFile << i
 	}
@@ -883,6 +920,10 @@ type w1Events struct {
 	now      func() time.Time
 	fail     func(format string, args ...any)
 	errTimes []time.Time
+
+	// sometimes (h.Sometimes) marks WAL failover's moves.
+	sometimes   func(string)
+	onSecondary bool
 }
 
 // C12: a failing background job backs off. Pebble's own TODOs in DB.flush
@@ -924,6 +965,17 @@ func (e *w1Events) listener() *EventListener {
 			if info.RecycledFileNum != 0 {
 				e.walRecycled++
 			}
+			if e.sometimes == nil || info.Err != nil {
+				return
+			}
+			switch secondary := strings.HasPrefix(info.Path, w1WALSecondary); {
+			case secondary:
+				e.sometimes("WAL failover: a WAL written on the secondary")
+				e.onSecondary = true
+			case e.onSecondary:
+				e.sometimes("WAL failover: back on the primary")
+				e.onSecondary = false
+			}
 		},
 	}
 }
@@ -951,7 +1003,11 @@ func w1(h *dsttest.Harness) {
 	var ckpts []*w1Ckpt
 	boots := 0
 	quietDone, finalDone := false, false
-	ev := &w1Events{now: h.World().Now, fail: func(format string, args ...any) { c.chk.failf(h, format, args...) }}
+	ev := &w1Events{now: h.World().Now, fail: func(format string, args ...any) { c.chk.failf(h, format, args...) }, sometimes: h.Sometimes}
+	var machOpts []dsttest.MachineOption
+	if c.walLayout != walNone {
+		machOpts = append(machOpts, dsttest.Mount("wal"))
+	}
 	var mach *dsttest.Machine
 	mach = h.Machine("db", func(w *dst.World) {
 		boots++
@@ -1076,7 +1132,7 @@ func w1(h *dsttest.Harness) {
 			}
 			quietDone = true
 		})
-	})
+	}, machOpts...)
 	h.Final(w1FinalName("C8"), func(w *dst.World) error {
 		if !quietDone {
 			return errors.New("C8: the quiet run after the fault phase never finished")
@@ -1205,6 +1261,9 @@ func heldWithin(ivs []dsttest.Interval, from, to time.Time) time.Duration {
 func w1CheckCkpt(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machine, m *w1Model, ck *w1Ckpt) error {
 	opts := c.options(w, h, mach, (&w1Events{}).listener())
 	opts.ErrorIfNotExists = true
+	// A checkpoint holds its WALs in its own directory: copied from the
+	// WAL directory and the failover secondary (checkpoint.go).
+	opts.WALDir, opts.WALFailover = "", nil
 	d, err := Open(ck.dir, opts)
 	if err != nil {
 		if diskErr(err) {
