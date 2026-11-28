@@ -484,6 +484,11 @@ type LogWriter struct {
 	// flush. This member is used to write the WAL Sync chunk format's "Offset"
 	// field in the header.
 	syncedOffset atomic.Uint64
+	// dstWritten and dstSynced: the offset written and synced, the latter
+	// stored before the sync's waiters hear of it (the plant
+	// checkpoint-wal-unflushed; only with it on).
+	dstWritten uint64
+	dstSynced  atomic.Int64
 
 	// emitFragment is set at runtime depending on which FormatMajorVersion
 	// is used. emitFragment will be set to writing WAL Sync chunk formats
@@ -742,6 +747,7 @@ func (w *LogWriter) flushLoop(context.Context) {
 			continue
 		}
 		writtenOffset += uint64(len(data))
+		w.dstWritten = writtenOffset
 		synced, syncLatency, bytesWritten, err := w.flushPending(data, pending, snap)
 		f.Lock()
 		if synced && f.walFileOpHistogram != nil {
@@ -817,6 +823,9 @@ func (w *LogWriter) flushPending(
 			syncLatency, err = w.syncWithLatency()
 		} else {
 			synced = false
+		}
+		if synced && err == nil && dstbugs.Bug("checkpoint-wal-unflushed") {
+			w.dstSynced.Store(int64(w.dstWritten))
 		}
 		f := &w.flusher
 		if popErr := f.pendingSyncs.pop(snap, err); popErr != nil {
@@ -961,7 +970,7 @@ func firstError(err0, err1 error) error {
 
 // DSTSyncedOffset is the offset synced so far (the plant
 // checkpoint-wal-unflushed).
-func (w *LogWriter) DSTSyncedOffset() int64 { return int64(w.syncedOffset.Load()) }
+func (w *LogWriter) DSTSyncedOffset() int64 { return w.dstSynced.Load() }
 
 // WriteRecord writes a complete record. Returns the offset just past the end
 // of the record.
