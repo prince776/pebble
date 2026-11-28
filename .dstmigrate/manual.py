@@ -1065,6 +1065,29 @@ sub('checkpoint.go', '''	_, err = io.Copy(nf, &buf)
 		return err
 	}
 	return errors.CombineErrors(nf.Sync(), nf.Close())''')
+# F12 zombie-memtables-count-memtables: Metrics counts the zombie
+# memtables as the memtables allocated less the flushable queue's length,
+# and their bytes likewise, but the queue holds flushable ingests and large
+# batches too, which are no memtables: while one is queued, ZombieCount is
+# negative and ZombieSize wraps around (C14). Candidate fix: subtract only
+# the queue's memtables.
+sub('db.go', '''	metrics.MemTable.ZombieCount = d.memTableCount.Load() - metrics.MemTable.Count
+	metrics.MemTable.ZombieSize = uint64(d.memTableReserved.Load()) - metrics.MemTable.Size
+''', '''	metrics.MemTable.ZombieCount = d.memTableCount.Load() - metrics.MemTable.Count
+	metrics.MemTable.ZombieSize = uint64(d.memTableReserved.Load()) - metrics.MemTable.Size
+	if dstbugs.Fix("zombie-memtables-count-memtables") {
+		var liveCount int64
+		var liveSize uint64
+		for _, e := range d.mu.mem.queue {
+			if m, ok := e.flushable.(*memTable); ok {
+				liveCount++
+				liveSize += m.totalBytes()
+			}
+		}
+		metrics.MemTable.ZombieCount = d.memTableCount.Load() - liveCount
+		metrics.MemTable.ZombieSize = uint64(d.memTableReserved.Load()) - liveSize
+	}
+''')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
