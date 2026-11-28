@@ -1015,6 +1015,27 @@ sub('internal/manifest/blob_metadata.go', '''			cbf.referencedValueSize += refSi
 
 	// Remove references to blob files from deleted tables.''')
 imports('internal/manifest/blob_metadata.go', DB_)
+# F9 checkpoint-flush-wal-after-capture (#6255): Checkpoint captures the
+# version (the ingests in it included) and the visible sequence number,
+# then copies the WAL from its file; a NoSync batch below that number can
+# still sit in the LogWriter's buffer, so the copy leaves it out while a
+# later ingest stays. Candidate fix: after the capture, sync the WAL (an
+# empty LogData, as WithFlushedWAL does before it) so every record below
+# the captured number is in the file before the copy.
+sub('checkpoint.go', '''	current.Ref()
+	d.mu.versions.logUnlock()
+	d.mu.Unlock()
+	defer current.Unref()
+''', '''	current.Ref()
+	d.mu.versions.logUnlock()
+	d.mu.Unlock()
+	defer current.Unref()
+	if dstbugs.Fix("checkpoint-flush-wal-after-capture") && !d.opts.DisableWAL {
+		if err := d.LogData(nil /* data */, Sync); err != nil {
+			return err
+		}
+	}
+''')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
