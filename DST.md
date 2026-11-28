@@ -874,6 +874,32 @@ F4 fix, only seed 93 fails.
     validation. It also sets the condition variables' locks, which Open
     sets late; without that, waiting on the table stats loader is a nil
     dereference (seeds 198 and 264, on the first version of the fix).
+- **F15 `excise-bounds-check-iter-error` (no upstream issue found;
+  excise.go is the same on master).** Found once failing operations took
+  time in simfs (go-dst-kit 3ab4253), which shifted the schedules; the
+  fault is an ordinary read EIO.
+  - Mechanism. An excise that splits a table reads it to find the tight
+    bounds of each side. determineLeftTableBounds takes a nil from the
+    point iterator's SeekLT as "no point keys left of the span" without
+    checking the iterator's error (determineRightTableBounds does the same
+    with SeekGE). On a read error that side has no keys, so exciseTable
+    drops it, and the excise succeeds. Every key on that side of the
+    table is gone, with no error.
+  - Seed 130 (all other fixes on) fails C4: Get(k036) is not found,
+    though k036=86 was a synced write. The LSM after the excise
+    [k062, k066) keeps only the right side of the L6 table that held it.
+  - `TestExciseKeepsDataOnReadError` (dst_f15_test.go) reproduces it on a
+    real disk: it fails the original table's reads with EIO during an
+    IngestAndExcise. On Pebble as it is, the excise succeeds and k00000 is
+    not found. With the fix, the excise fails with the EIO and nothing is
+    lost.
+  - Candidate fix (ours): after a nil seek, return the point iterator's
+    error.
+- **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
+  seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
+  values) is referenced by a compaction's output with exactly 28,609 and
+  by the excised sibling with its 14,304 estimate. That is the mechanism
+  above, with no candidate fix.
 
 
 F7, F8, F9 and F11 come from checks designed after the benchmark and

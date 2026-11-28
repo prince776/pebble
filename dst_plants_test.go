@@ -16,7 +16,7 @@ import (
 
 // knownFixes are the candidate fixes for findings so far (DST.md): the
 // plant sweeps run with them on, so that a failure is the plant's.
-const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work"
+const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error"
 
 // w1Plants are W1's planted bugs (dsttest.Plants): each must be caught by
 // its own checks.
