@@ -1469,7 +1469,7 @@ some 3.5ms into a 3s phase.
   none. Then the EFOS is made over the span, a little wider, and
   IngestAndExcise runs. Three to six reads follow. This is the case
   ingest.go's exciseOverlapBounds comment describes.
-- **Plant `excise-ignores-efos`** (C4, 200 seeds): the excise neither
+- **Plant `excise-ignores-efos`** (C4, 300 seeds): the excise neither
   waits for the EFOS's memtables nor asserts afterwards. 8 of 300 seeds
   caught it in its sweep.
 - **C10 now includes Pebble's assertions.** A panic for which

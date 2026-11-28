@@ -320,12 +320,12 @@ type w1Model struct {
 	// doesn't apply to it): C13 for a later Close of the same boot leaves
 	// them out. A boot clears it (a crash closes everything).
 	leftOpen []string
-	ckpts   int // checkpoints taken (they are named by it)
-	cfg     w1cfg
-	sizes   map[uint32]int // value id -> size
-	keyOf   map[uint32]int
-	nextID  uint32
-	batches []*w1Batch
+	ckpts    int // checkpoints taken (they are named by it)
+	cfg      w1cfg
+	sizes    map[uint32]int // value id -> size
+	keyOf    map[uint32]int
+	nextID   uint32
+	batches  []*w1Batch
 	// durable: every batch with a sequence number below it must survive
 	// any crash.
 	durable base.SeqNum
