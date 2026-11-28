@@ -83,6 +83,8 @@ type w1cfg struct {
 	// isn't writing to). Without it nearly every W1 ingest overlaps a
 	// memtable and becomes a flushable ingest.
 	ingestBand int
+
+	chk *w1Checks // the run's named checks (set by w1, not drawn)
 }
 
 func drawW1(seed uint64) w1cfg {
@@ -136,7 +138,7 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 		CacheSize:                   c.cacheSize,
 		BytesPerSync:                c.bytesPerSync,
 		WALBytesPerSync:             c.walBytesPerSync,
-		Logger:                      &w1Logger{h: h, mach: mach},
+		Logger:                      &w1Logger{h: h, mach: mach, chk: c.chk},
 		EventListener:               el,
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
@@ -160,6 +162,7 @@ func (f w1Fatal) String() string { return "pebble Fatalf: " + f.msg }
 type w1Logger struct {
 	h    *dsttest.Harness
 	mach *dsttest.Machine
+	chk  *w1Checks
 }
 
 func (l *w1Logger) Infof(format string, args ...any) {}
@@ -167,6 +170,7 @@ func (l *w1Logger) Errorf(format string, args ...any) {
 	l.h.Logf("pebble error: "+format, args...)
 }
 func (l *w1Logger) Fatalf(format string, args ...any) {
+	chk := l.chk
 	msg := fmt.Sprintf(format, args...)
 	if failStop(w1Fatal{msg}) {
 		// Pebble stops on purpose; a supervisor restarts it.
@@ -178,7 +182,7 @@ func (l *w1Logger) Fatalf(format string, args ...any) {
 			mach.Restart()
 		})
 	} else {
-		l.h.Failf("C11: a Fatalf that is no fail-stop on a disk error: %s", msg)
+		chk.failf(l.h, "C11: a Fatalf that is no fail-stop on a disk error: %s", msg)
 	}
 	l.mach.Kill() // the calling goroutine stops here
 }
@@ -883,6 +887,7 @@ func (e *w1Events) listener() *EventListener {
 // w1 runs the contract workload and its checks.
 func w1(h *dsttest.Harness) {
 	c := drawW1(h.Seed())
+	c.chk = newW1Checks(h)
 	m := newW1Model(c)
 	h.Logf("pebble W1 config: %v", c)
 	h.OnPanic(failStop)
@@ -890,8 +895,7 @@ func w1(h *dsttest.Harness) {
 	var ckpts []*w1Ckpt
 	boots := 0
 	quietDone, finalDone := false, false
-	var quietErr error
-	ev := &w1Events{now: h.World().Now, fail: h.Failf}
+	ev := &w1Events{now: h.World().Now, fail: func(format string, args ...any) { c.chk.failf(h, format, args...) }}
 	var mach *dsttest.Machine
 	mach = h.Machine("db", func(w *dst.World) {
 		boots++
@@ -915,17 +919,17 @@ func w1(h *dsttest.Harness) {
 		ev.flushing, ev.compacting = 0, 0
 		d, err := w1Open(h, w, c, mach, ev)
 		if err != nil {
-			h.Failf("C3: Open after %s: %v", map[bool]string{true: "a crash", false: "boot"}[boots > 1], err)
+			c.chk.failf(h, "C3: Open after %s: %v", map[bool]string{true: "a crash", false: "boot"}[boots > 1], err)
 			return
 		}
 		kill := boots > 1 && mach.Killed()
 		// The LSM's own consistency first (C10), then its contents.
 		if err := d.CheckLevels(nil); err != nil && !diskErr(err) {
-			h.Failf("C10: CheckLevels after Open: %v", err)
+			c.chk.failf(h, "C10: CheckLevels after Open: %v", err)
 			return
 		}
 		if err := w1Metrics(d); err != nil {
-			h.Failf("after Open: %v", err)
+			c.chk.failf(h, "after Open: %v", err)
 			return
 		}
 		got, seq, err := readAll(d, m)
@@ -935,7 +939,7 @@ func w1(h *dsttest.Harness) {
 			got, seq, err = readAll(d, m)
 		}
 		if err != nil {
-			h.Failf("after Open: %v", err)
+			c.chk.failf(h, "after Open: %v", err)
 			return
 		}
 		ackedBefore := 0
@@ -946,7 +950,7 @@ func w1(h *dsttest.Harness) {
 		}
 		s, err := m.recoverAt(got, seq, kill)
 		if err != nil {
-			h.Failf("after %s (boot %d): %v", map[bool]string{true: "a kill", false: "a crash"}[kill], boots, err)
+			c.chk.failf(h, "after %s (boot %d): %v", map[bool]string{true: "a kill", false: "a crash"}[kill], boots, err)
 			return
 		}
 		if boots > 1 {
@@ -973,7 +977,7 @@ func w1(h *dsttest.Harness) {
 				break
 			}
 			if err != nil {
-				h.Failf("%v", err)
+				c.chk.failf(h, "%v", err)
 				return
 			}
 			h.Sometimes("checkpoint opened after a crash")
@@ -986,24 +990,32 @@ func w1(h *dsttest.Harness) {
 		if quietDone {
 			running := len(pebbleGoroutines(mach))
 			if err := d.Close(); err != nil {
-				h.Failf("close after the final power loss: %v", err)
+				c.chk.failf(h, "close after the final power loss: %v", err)
 				return
 			}
 			if err := w1Closed(h, w, mach, running, "close after the final power loss", d); err != nil {
-				h.Failf("%v", err)
+				c.chk.failf(h, "%v", err)
 				return
 			}
 			finalDone = true
 			return
 		}
-		w1Run(h, w, mach, m, d, c, ev, reopen, snapshots, admin, ingest, ckpt, &ckpts, func(err error) { quietErr, quietDone = err, true })
+		w1Run(h, w, mach, m, d, c, ev, reopen, snapshots, admin, ingest, ckpt, &ckpts, func(err error) {
+			if err != nil {
+				c.chk.failf(h, "%v", err)
+			}
+			quietDone = true
+		})
 	})
-	h.Final("the quiet run finished, and a power loss after it kept everything synced", func(w *dst.World) error {
+	h.Final(w1FinalName("C8"), func(w *dst.World) error {
 		if !quietDone {
 			return errors.New("C8: the quiet run after the fault phase never finished")
 		}
-		if quietErr != nil {
-			return quietErr
+		return nil
+	})
+	h.Final(w1FinalName("C3"), func(w *dst.World) error {
+		if !quietDone {
+			return nil // C8 failed
 		}
 		mach.Crash()
 		mach.Restart()
@@ -1142,7 +1154,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	stop, failed := false, false
 	fail := func(format string, args ...any) {
 		if !failed {
-			h.Failf(format, args...)
+			c.chk.failf(h, format, args...)
 		}
 		failed, stop = true, true
 	}
