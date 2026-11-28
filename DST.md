@@ -1033,6 +1033,22 @@ F4 fix, only seed 93 fails.
     failing read there fails the compaction.
   - Candidate fix (ours): First reads the input's error when it returns
     nil, as iterNext does. Both tests pass with it.
+- **F24 `catalog-rotates-after-write-error` (no upstream issue found; the
+  same on master).** When a remote object catalog write's sync fails, the
+  record has already been appended to the catalog file.
+  - The provider then puts the failed batch back (sharedSync) and applies
+    it again at its next sync, so the file holds the record twice.
+  - An invariants build then can't reopen: "version edit adds existing
+    object".
+  - The file also keeps being written after a failed fsync.
+  - W1's external ingest found it: seed 19, C10, at a clean reopen.
+  - `TestCatalogWriteErrorWritesNoDuplicate` (real disk): one external
+    ingest with the catalog's sync failing, then one that succeeds. The
+    reopen then panics.
+  - Candidate fix (ours): after a failed write, drop the catalog file,
+    so the next write rotates to a new one (a snapshot, then the batch).
+  - remoteobjcat is now migrated too. Its mutex was a real sync.Mutex
+    held across file system calls.
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
@@ -2058,3 +2074,33 @@ the test above. A 1000-seed all-fixes DST sweep with it shows no
 liveness regression. The sweep's only failures were two seeds of a
 separate marker bug (F17's second path) and one known blob-reference
 metrics mismatch.
+
+## 28. Step 3, the workload: external ingest (in progress)
+
+- **External files.**
+  - With featExternal, two thirds of ingests without an excise write
+    their file to the run's in-memory object store (w1cfg.ext). The store
+    is outside the simulated disks, so it outlives every crash.
+  - They ingest it with IngestExternalFiles, with a synthetic prefix:
+    every file key lacks its first byte.
+  - Under crdbKeys, the bounds are bare keys, and half the files also get
+    a synthetic suffix. Those hold bare keys only, one per roach key,
+    read back as version 1, 2 or 3.
+  - The model treats an external file as an ingest.
+  - Objects are named once per run (m.extObjs): Pebble knows an external
+    backing by its name.
+- **Coverage over 300 seeds:** external ingest in 32 seeds, with a
+  synthetic suffix in 5. The plants are not built yet.
+- **F24 was found here** (11.1).
+- **Open: seed 235 fails C2 with F17's second-path fix on, and passes
+  without it.**
+  - The recovered state has later unsynced batches (seq 953 and on) but
+    lacks durable ones (k028=614, seq 887).
+  - It needs only the RemoveObsolete half of the fix: with the Move half
+    alone, the seed passes.
+  - The history: boot 12's Open flushed and died on a failed directory
+    sync (a kill, the page cache kept). Then came a full disk and a
+    crash, and boot 15 recovered with the loss.
+  - Not yet understood. Either the fix's extra directory sync at Open
+    makes a removal durable too early, or it exposes another bug. Until
+    then the RemoveObsolete half is suspect. Seeds 817 and 880 need it.

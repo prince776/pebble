@@ -7,7 +7,6 @@ package remoteobjcat_test
 import (
 	"bytes"
 	"fmt"
-	"math/rand/v2"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +19,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider/remoteobjcat"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/vfstest"
+	"github.com/prince776/go-dst-kit/realworld"
 )
 
 func TestCatalog(t *testing.T) {
@@ -152,10 +152,10 @@ func TestCatalog(t *testing.T) {
 				for i := 0; i < size; i++ {
 
 					b.AddObject(remoteobjcat.RemoteObjectMetadata{
-						FileNum:        base.DiskFileNum(rand.Uint64()),
-						FileType:       supportedFileTypes[rand.IntN(len(supportedFileTypes))],
-						CreatorID:      objstorage.CreatorID(rand.Uint64()),
-						CreatorFileNum: base.DiskFileNum(rand.Uint64()),
+						FileNum:        base.DiskFileNum(realworld.Default().Rand().Uint64()),
+						FileType:       supportedFileTypes[realworld.Default().Rand().IntN(len(supportedFileTypes))],
+						CreatorID:      objstorage.CreatorID(realworld.Default().Rand().Uint64()),
+						CreatorFileNum: base.DiskFileNum(realworld.Default().Rand().Uint64()),
 					})
 				}
 				if err := cat.ApplyBatch(b); err != nil {

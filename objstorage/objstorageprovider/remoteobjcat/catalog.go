@@ -7,10 +7,10 @@ package remoteobjcat
 import (
 	"cmp"
 	"fmt"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"path/filepath"
 	"slices"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -19,6 +19,7 @@ import (
 	"github.com/cockroachdb/pebble/record"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/atomicfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // Catalog is used to manage the on-disk remote object catalog.
@@ -29,7 +30,7 @@ type Catalog struct {
 	fs      vfs.FS
 	dirname string
 	mu      struct {
-		sync.Mutex
+		dst.Mutex
 
 		creatorID objstorage.CreatorID
 		objects   map[base.DiskFileNum]RemoteObjectMetadata
@@ -320,7 +321,11 @@ func (c *Catalog) writeToCatalogFileLocked(ve *VersionEdit) error {
 		}
 		c.mu.rotationHelper.Rotate(snapshotSize)
 	}
-	return writeRecord(ve, c.mu.catalogFile, c.mu.catalogRecWriter)
+	err := writeRecord(ve, c.mu.catalogFile, c.mu.catalogRecWriter)
+	if err != nil && dstbugs.Fix("catalog-rotates-after-write-error") {
+		_ = c.closeCatalogFile()
+	}
+	return err
 }
 
 func makeCatalogFilename(iter uint64) string {
