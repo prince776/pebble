@@ -980,7 +980,7 @@ var DSTCopySyncedLimit int64 = -1
 sub('checkpoint.go', '''	allLogicalLogs := d.mu.log.manager.List()
 ''', '''	allLogicalLogs := d.mu.log.manager.List()
 	dstSynced := int64(-1)
-	if sw, ok := d.mu.log.writer.(interface{ DSTSyncedOffset() int64 }); ok && dstbugs.Bug("checkpoint-wal-unflushed") {
+	if sw, ok := d.mu.log.writer.(interface{ DSTSyncedOffset() int64 }); ok && dstbugs.Bug("checkpoint-wal-unflushed") && !opt.flushWAL {
 		dstSynced = sw.DSTSyncedOffset()
 	}
 ''')
