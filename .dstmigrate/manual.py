@@ -923,16 +923,28 @@ sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
 		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	for i, log := range allLogicalLogs {
 		walSeqNum := visibleSeqNum
 		if dstbugs.Bug("checkpoint-wal-unflushed") && i == len(allLogicalLogs)-1 {
-			walSeqNum = dstLastBatchBelow(log, visibleSeqNum)
+			// Below the newest table's (an ingest's, if it is above this
+			// log's batches): the batches before it go, the ingest stays.
+			bound := visibleSeqNum
+			var newest base.SeqNum
+			for l := range current.Levels {
+				for f := range current.Levels[l].All() {
+					newest = max(newest, f.LargestSeqNum)
+				}
+			}
+			if newest > 0 {
+				bound = min(bound, newest)
+			}
+			walSeqNum = dstLastBatchBelow(log, bound)
 		}
 		ckErr = wal.Copy(fs, destDir, log, walSeqNum, record.LogWriterConfig{''')
 sub('checkpoint.go', '''// Checkpoint constructs a snapshot of the DB instance in the specified''', '''// dstLastBatchBelow returns the first sequence number of the last batch in
-// log below visible (visible if there is none): for the plant
+// log below visible (all of the log if there is none): for the plant
 // checkpoint-wal-unflushed.
 func dstLastBatchBelow(log wal.LogicalLog, visible base.SeqNum) base.SeqNum {
 	r := log.OpenForRead()
 	defer r.Close()
-	last := visible
+	last := base.SeqNumMax // none below visible: copy it all
 	for {
 		rec, _, err := r.NextRecord()
 		if err != nil {

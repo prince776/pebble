@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"bytes"
+	"github.com/cockroachdb/pebble/batchrepr"
 	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"os"
@@ -130,6 +131,30 @@ func mkdirAllAndSyncParents(fs vfs.FS, destDir string) (vfs.File, error) {
 		}
 	}
 	return fs.OpenDir(destDir)
+}
+
+// dstLastBatchBelow returns the first sequence number of the last batch in
+// log below visible (visible if there is none): for the plant
+// checkpoint-wal-unflushed.
+func dstLastBatchBelow(log wal.LogicalLog, visible base.SeqNum) base.SeqNum {
+	r := log.OpenForRead()
+	defer r.Close()
+	last := visible
+	for {
+		rec, _, err := r.NextRecord()
+		if err != nil {
+			return last
+		}
+		b, err := io.ReadAll(rec)
+		if err != nil {
+			return last
+		}
+		h, ok := batchrepr.ReadHeader(b)
+		if !ok || h.SeqNum >= visible {
+			return last
+		}
+		last = h.SeqNum
+	}
 }
 
 // Checkpoint constructs a snapshot of the DB instance in the specified
@@ -458,11 +483,11 @@ func (d *DB) Checkpoint(
 	//
 	// TODO(jackson): It would be desirable to copy all recycling and obsolete
 	// WALs to aid corruption postmortem debugging should we need them.
-	walSeqNum := visibleSeqNum
-	if dstbugs.Bug("checkpoint-wal-unflushed") && walSeqNum > 17 {
-		walSeqNum -= 16
-	}
-	for _, log := range allLogicalLogs {
+	for i, log := range allLogicalLogs {
+		walSeqNum := visibleSeqNum
+		if dstbugs.Bug("checkpoint-wal-unflushed") && i == len(allLogicalLogs)-1 {
+			walSeqNum = dstLastBatchBelow(log, visibleSeqNum)
+		}
 		ckErr = wal.Copy(fs, destDir, log, walSeqNum, record.LogWriterConfig{
 			World:               d.opts.World,
 			WriteWALSyncOffsets: func() bool { return formatVers > FormatWALSyncChunks },
