@@ -1928,6 +1928,22 @@ sub('db.go', '''			var rangeDelIter keyspan.FragmentIterator
 			if i.batch.rangeDelIter.Count() > 0 {''', '''			var rangeDelIter keyspan.FragmentIterator
 			if i.batch.rangeDelIter.Count() > 0 && !dstbugs.Bug("batch-iter-drops-rangedels") {''')
 
+# F24 catalog-rotates-after-write-error: a remote object catalog write
+# whose sync fails has already appended its record; the provider puts the
+# batch back and applies it again at its next sync, so the catalog file
+# holds it twice and an invariants build can't reopen ("version edit adds
+# existing object"). The file is also written on after a failed fsync.
+# Candidate fix (ours): after a failed write, drop the file, so the next
+# write rotates to a new one (a snapshot of the objects, then the batch).
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	return writeRecord(ve, c.mu.catalogFile, c.mu.catalogRecWriter)
+}''', '''	err := writeRecord(ve, c.mu.catalogFile, c.mu.catalogRecWriter)
+	if err != nil && dstbugs.Fix("catalog-rotates-after-write-error") {
+		_ = c.closeCatalogFile()
+	}
+	return err
+}''')
+imports('objstorage/objstorageprovider/remoteobjcat/catalog.go', DB_)
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

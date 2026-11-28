@@ -8,7 +8,7 @@ if [ -z "$DSTMIGRATE" ]; then
 	(cd ../go-dst-kit-pebble/dstlint && GOTOOLCHAIN=go1.25.0 go build -o "$DSTMIGRATE" ./cmd/dstmigrate)
 fi
 BASE=4b082f41
-PKGS=". ./record ./wal ./internal/cache ./internal/genericcache ./internal/deletepacer ./objstorage/objstorageprovider ./sstable ./sstable/blob ./internal/manifest ./internal/ackseq ./internal/inflight ./internal/problemspans ./internal/metricsutil"
+PKGS=". ./record ./wal ./internal/cache ./internal/genericcache ./internal/deletepacer ./objstorage/objstorageprovider ./objstorage/objstorageprovider/remoteobjcat ./sstable ./sstable/blob ./internal/manifest ./internal/ackseq ./internal/inflight ./internal/problemspans ./internal/metricsutil"
 WORLDS='DB=$.opts.World,EventuallyFileOnlySnapshot=$.db.opts.World,ConcurrencyLimitScheduler=dstworld.Or($.world),LogWriter=dstworld.Or($.world),failoverMonitor=dstworld.Or($.opts.stopper.world),dirProber=dstworld.Or($.world),failoverManager=dstworld.Or($.opts.World),shard=dstworld.Or($.world),readEntry=dstworld.Or($.readShard.shard.world),DeletePacer=dstworld.Or($.world),Window=dstworld.Or($.world),Tracker=dstworld.Or($.world),writeQueue=dstworld.Or($.world),stopper=dstworld.Or($.world),FileWriter=dstworld.Or($.world)'
 CR=github.com/cockroachdb/crlib/crtime
 DW=github.com/cockroachdb/pebble/internal/dstworld

@@ -23,7 +23,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/dstcrdb"
+	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
+	"github.com/cockroachdb/pebble/objstorage/remote"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
@@ -122,6 +124,10 @@ type w1cfg struct {
 	rangeKeys bool
 
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
+	// ext is the run's external object store (set by w1, not drawn): in
+	// memory, outside the simulated disks, so it outlives every crash, as
+	// an object store would. External ingests write their files there.
+	ext remote.Storage
 }
 
 func drawW1(seed uint64) w1cfg {
@@ -218,6 +224,9 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
 	o.Merger = w1Merger
+	if c.ext != nil {
+		o.Experimental.RemoteStorage = remote.MakeSimpleFactory(map[remote.Locator]remote.Storage{w1ExtLocator: c.ext})
+	}
 	if c.bloom {
 		for i := range o.Levels {
 			o.Levels[i].TableFilterPolicy = func() TableFilterPolicy { return bloom.FilterPolicy(10) }
@@ -456,6 +465,7 @@ type w1Model struct {
 	// them out. A boot clears it (a crash closes everything).
 	leftOpen []string
 	ckpts    int // checkpoints taken (they are named by it)
+	extObjs  int // external objects written (they are named by it)
 	cfg      w1cfg
 	sizes    map[uint32]int // value id -> size
 	keyOf    map[uint32]int
@@ -1423,6 +1433,10 @@ const (
 	featEFOS = "eventually file-only snapshots"
 	// featRatchet ratchets the format major version mid-run (C16).
 	featRatchet = "format ratchets"
+	// featExternal makes two thirds of ingests (those without an excise)
+	// external files, with a synthetic prefix, and under crdbKeys
+	// sometimes a synthetic suffix.
+	featExternal = "external ingest"
 )
 
 // A w1Ckpt is a checkpoint taken, to open after a later power loss (C6):
@@ -1533,6 +1547,7 @@ func (e *w1Events) listener() *EventListener {
 func w1(h *dsttest.Harness) {
 	c := drawW1(h.Seed())
 	c.chk = newW1Checks(h)
+	c.ext = remote.NewInMem()
 	m := newW1Model(c)
 	h.Logf("pebble W1 config: %v", c)
 	h.OnPanic(func(v any) bool {
@@ -1899,6 +1914,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	cur := d
 	nextIngest := 0
 	efos := snapshots && h.Feature(featEFOS)
+	external := ingest && h.Feature(featExternal)
 	sdStopped := false // band writes stop after a disk error (c.sdBand)
 	ratchets := h.Feature(featRatchet)
 	var excised [][2]int // the spans of the excises that returned, in order
@@ -2409,8 +2425,32 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			// roach keys, from a multiple of 4.
 			lo, hi = lo&^3, min(c.keys, (hi+3)&^3)
 		}
+		// An external file: its keys lack their first byte (the synthetic
+		// prefix restores it). Under crdbKeys its bounds are bare keys, and
+		// with a synthetic suffix (version sfxV of every roach key) it holds
+		// bare keys only, one per roach key.
+		ext := external && !excise && cur.FormatMajorVersion() >= FormatSyntheticPrefixSuffix && r.IntN(3) != 0
+		sfxV := 0
+		if ext && c.crdbKeys {
+			lo, hi = lo&^3, min(c.keys, (hi+3)&^3)
+			if lo < c.sdBand {
+				lo = c.sdBand
+			}
+			if lo >= hi {
+				return
+			}
+			if r.IntN(2) == 0 {
+				sfxV = 1 + r.IntN(3)
+			}
+		}
 		mb := &w1Batch{ingest: true, excise: excise}
 		var names []string
+		if ext {
+			names = append(names, "external")
+			if sfxV > 0 {
+				names = append(names, fmt.Sprintf("suffix@%d", sfxV))
+			}
+		}
 		if excise {
 			mb.ops = append(mb.ops, w1Op{kind: 'r', key: lo, end: hi})
 			if m.nsfx > 0 { // an excise takes the span's range keys too
@@ -2421,31 +2461,65 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		path := fmt.Sprintf("ingest-%d.sst", nextIngest)
 		nextIngest++
 		fs := cur.opts.FS
-		f, err := fs.Create(path, vfs.WriteCategoryUnspecified)
-		if err != nil {
-			if !diskErr(err) {
-				fail("ingest: create %s: %v", path, err)
+		var wable objstorage.Writable
+		if ext {
+			// Named once per run: the store outlives boots, and Pebble
+			// knows an external backing by its name.
+			path = fmt.Sprintf("ext-%d.sst", m.extObjs)
+			m.extObjs++
+			obj, err := c.ext.CreateObject(path)
+			if err != nil {
+				fail("external ingest: create %s: %v", path, err)
+				return
 			}
-			return
+			wable = objstorageprovider.NewRemoteWritable(obj)
+		} else {
+			f, err := fs.Create(path, vfs.WriteCategoryUnspecified)
+			if err != nil {
+				if !diskErr(err) {
+					fail("ingest: create %s: %v", path, err)
+				}
+				return
+			}
+			wable = objstorageprovider.NewFileWritable(f)
 		}
-		wr := sstable.NewWriter(objstorageprovider.NewFileWritable(f), cur.opts.MakeWriterOptions(0, cur.TableFormat()))
-		for k := lo; k < hi && err == nil; k++ {
+		wr := sstable.NewWriter(wable, cur.opts.MakeWriterOptions(0, cur.TableFormat()))
+		var err error
+		step := 1
+		if sfxV > 0 {
+			step = 4
+		}
+		for k0 := lo; k0 < hi && err == nil; k0 += step {
+			k, fk := k0, m.key(k0) // the model's key, the file's key
+			if sfxV > 0 {
+				k = k0 + sfxV // the bare key, read with version sfxV
+			}
+			if ext {
+				fk = fk[1:]
+			}
 			switch x := r.IntN(4); {
 			case x < 2:
 				id := m.newValue(k, valueSize())
 				mb.ops = append(mb.ops, w1Op{kind: 's', key: k, id: id})
 				names = append(names, fmt.Sprintf("k%03d=%d", k, id))
-				err = wr.Set(m.key(k), m.value(id))
+				err = wr.Set(fk, m.value(id))
 			case x == 2:
 				mb.ops = append(mb.ops, w1Op{kind: 'd', key: k})
 				names = append(names, fmt.Sprintf("del k%03d", k))
-				err = wr.Delete(m.key(k))
+				err = wr.Delete(fk)
 			}
 		}
 		if cerr := wr.Close(); err == nil {
 			err = cerr
 		}
 		if err != nil || len(mb.ops) == 0 || (excise && len(mb.ops) == 1) {
+			if ext {
+				_ = c.ext.Delete(path)
+				if err != nil {
+					fail("external ingest: write %s: %v", path, err)
+				}
+				return
+			}
 			_ = fs.Remove(path)
 			if err != nil && !diskErr(err) {
 				fail("ingest: write %s: %v", path, err)
@@ -2494,6 +2568,25 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 		case excise:
 			stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: m.key(lo), End: m.key(hi)})
+		case ext:
+			size, serr := c.ext.Size(path)
+			if serr != nil {
+				fail("external ingest: size of %s: %v", path, serr)
+				return
+			}
+			ef := ExternalFile{Locator: w1ExtLocator, ObjName: path, Size: uint64(size),
+				StartKey: m.key(lo), EndKey: m.key(hi), HasPointKey: true, SyntheticPrefix: m.key(lo)[:1]}
+			if sfxV > 0 {
+				ts := pointTS(sfxV)
+				ef.SyntheticSuffix = dstcrdb.NewTimestampSuffix(uint64(ts/100), uint32(ts%100))
+			}
+			stats, err = cur.IngestExternalFiles(context.Background(), []ExternalFile{ef})
+			if err == nil {
+				h.Sometimes("external ingest")
+				if sfxV > 0 {
+					h.Sometimes("external ingest with a synthetic suffix")
+				}
+			}
 		default:
 			stats, err = cur.IngestWithStats(context.Background(), []string{path})
 		}
@@ -2907,6 +3000,9 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	b.Close()
 	return nil
 }
+
+// w1ExtLocator names the run's external object store (w1cfg.ext).
+var w1ExtLocator = remote.MakeLocator("ext")
 
 // w1Merger's Merge result is the newest operand: order-sensitive (merging
 // in the wrong order picks an older one), and a result the model decodes
