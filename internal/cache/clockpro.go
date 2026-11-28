@@ -311,8 +311,11 @@ func (c *shard) evictFile(id handleID, fileNum base.DiskFileNum) {
 	fkey := makeKey(id, fileNum, 0)
 	for c.evictFileRun(fkey) {
 		// Sched switch to give another goroutine an opportunity to acquire the
-		// shard mutex.
-		dstworld.Or(c.world).Yield()
+		// shard mutex. (In a simulation, evictFileRun's Lock and Unlock are
+		// scheduling points: World.Yield would wait for another goroutine.)
+		if !c.world.Simulated() {
+			dstworld.Or(c.world).Yield()
+		}
 	}
 }
 
