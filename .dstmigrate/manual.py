@@ -1074,5 +1074,27 @@ sub('obsolete_files.go', '''	if d.mu.fileDeletions.disableCount > 0 {
 imports('obsolete_files.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 imports('open.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 
+# F6: after Open loads a MANIFEST, versionSet.manifest (the writer) stays
+# nil until the next version edit, and Checkpoint copied manifest.Size()
+# bytes of the MANIFEST: 0 on a nil writer, so the checkpoint holds an
+# empty MANIFEST and doesn't open. Candidate fix: with no writer, the
+# MANIFEST in use is the one Open read, unchanged since (an edit would
+# have rotated it), so copy all of it.
+sub('checkpoint.go', '''	manifestSize := d.mu.versions.manifest.Size()
+''', '''	manifestSize := d.mu.versions.manifest.Size()
+	if d.mu.versions.manifest == nil && dstbugs.Fix("checkpoint-empty-manifest") {
+		// No version edit since Open loaded this MANIFEST (the first one
+		// rotates it), so the whole file is the current version.
+		fi, err := d.opts.FS.Stat(base.MakeFilepath(d.opts.FS, d.dirname, base.FileTypeManifest, manifestFileNum))
+		if err != nil {
+			d.mu.versions.logUnlock()
+			d.mu.Unlock()
+			return err
+		}
+		manifestSize = fi.Size()
+	}
+''')
+imports('checkpoint.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

@@ -197,6 +197,17 @@ func (d *DB) Checkpoint(
 	formatVers := d.FormatMajorVersion()
 	manifestFileNum := d.mu.versions.manifestFileNum
 	manifestSize := d.mu.versions.manifest.Size()
+	if d.mu.versions.manifest == nil && dstbugs.Fix("checkpoint-empty-manifest") {
+		// No version edit since Open loaded this MANIFEST (the first one
+		// rotates it), so the whole file is the current version.
+		fi, err := d.opts.FS.Stat(base.MakeFilepath(d.opts.FS, d.dirname, base.FileTypeManifest, manifestFileNum))
+		if err != nil {
+			d.mu.versions.logUnlock()
+			d.mu.Unlock()
+			return err
+		}
+		manifestSize = fi.Size()
+	}
 	optionsFileNum := d.optionsFileNum
 
 	virtualBackingFiles := make(map[base.DiskFileNum]struct{})

@@ -649,8 +649,20 @@ F4 fix, only seed 93 fails.
   the WAL manager, and `deleteObsoleteFiles` waits until the first
   version edit has written a new MANIFEST. (A first version forced a
   MANIFEST rotation inside Open; three seeds then hung on C8, so it was
-  dropped.) Confirming the mechanism with a deterministic test is
-  checkpoint 5 work.
+  dropped.)
+  - `TestOpenAfterFailedManifestSyncLosesNothing` (dst_f4_test.go,
+    vfs.MemFS and errorfs, no simulation) replays it deterministically:
+    1. a=1 is committed with Sync.
+    2. A flush's MANIFEST sync fails, and the logger's Fatalf stops that
+       "process"; its later I/O fails.
+    3. A restart on the same MemFS reads the unsynced edit and deletes
+       the WAL.
+    4. A crash clone (synced state only) is taken at the restarted Open's
+       first MANIFEST create.
+    5. a=1 is gone.
+
+    It fails on the unmigrated base and on upstream master f546ea14,
+    and passes with the candidate fix.
 - **F5 `excise-wait-for-publish`.** IngestAndExcise isn't atomic to
   readers. Its apply step installs the new read state, with the excised
   virtual sstables and the ingested files at its sequence numbers,
@@ -672,8 +684,8 @@ F4 fix, only seed 93 fails.
   - Not covered: a regular snapshot taken before an excise and read
     after it can lose the excised data. That is what EFOS is for, and
     W1 doesn't mix snapshots with excise.
-- **F6 (no fix yet): a checkpoint taken before the first version edit
-  has an empty MANIFEST.** After Open loads a MANIFEST, `vs.manifest` (the
+- **F6 `checkpoint-empty-manifest`: a checkpoint taken before the first
+  version edit has an empty MANIFEST.** After Open loads a MANIFEST, `vs.manifest` (the
   writer) stays nil until the next version edit. Checkpoint copies
   `manifest.Size()` bytes of it, which is 0 on a nil writer. The
   checkpoint then fails to open: "malformed manifest file
@@ -687,6 +699,18 @@ F4 fix, only seed 93 fails.
     master f546ea14: open, close, delete the WALs, reopen, write, then
     checkpoint.
   - This is upstream's open issue #6254 (see 14).
+  - `TestCheckpointAfterFailedOpen` (dst_f6_test.go) is the natural
+    trigger:
+    1. One injected error fails the first Open's WAL create.
+    2. The retried Open succeeds, and a=1 is written with Sync.
+    3. A checkpoint is taken; it doesn't open.
+
+    It fails on the base and on master f546ea14.
+  - Candidate fix: when the MANIFEST writer is nil, Checkpoint copies the
+    whole loaded MANIFEST (its size from Stat, under the manifest lock).
+    No edit has happened since Open loaded it, because the first edit
+    rotates it. With the fix, the test passes, seed 2863 passes, and
+    Pebble's own Checkpoint tests pass.
 
 ## 12. Checkpoint 4: baseline sweeps, every failure classified
 
@@ -799,3 +823,215 @@ Read-only, with `gh`, on 2026-11-28, against upstream master f546ea14.
   model.
 - **#6168, #6074 and #6075**: features W1 doesn't use
   (DeletableValueMerger, external ingest, tool/lsm).
+
+## 15. Next round: proposal (nothing built yet; for Prince through the coordinator)
+
+The shape follows raft's phases 1 and 2:
+1. improve the fault model and how well the sweep covers it;
+2. improve the workload and checks;
+3. run again and rescore against section 13.
+
+The run rule stays fixed. W1 remains one combined sweep with every fault
+kind drawn per seed. Runs use small seed counts, stop at the first few
+failures, and I state the total seeds and expected time before any run
+over 10 minutes.
+
+### 15.1 The fault model
+
+**What real deployments meet that W1 doesn't model** (CockroachDB is
+the guide):
+
+| Gap | Real-world source | Benchmark items it reaches | Where it goes |
+|---|---|---|---|
+| Unordered directory metadata: an unsynced create, rename or remove survives a crash without an earlier one | XFS, ext4 without a journal commit between them, and the "high I/O load" in 79b311b8's message | 79b311b8, 15b500fb (d9a912e8 needs remote storage too) | simfs (15.4) |
+| Disk stalls: every operation blocks for 100 ms to tens of seconds, then resumes | the dominant disk failure in CockroachDB production; its disk-stall detector and WAL failover exist for it | #6229 (with failover), and pebble's DiskSlow and health-check paths | simfs (15.4). Gray's slow disks already exist but are off in W1, and they only cover 10–100x of a ≤2 ms sync. |
+| A second disk per machine (WALDir, a failover secondary) with its own faults | CockroachDB stores with a separate WAL disk, and WAL failover | #6229, #6173, #5330 | simfs mounts (15.4) |
+| Errors on directory fsync, Create, Rename, Remove, Link, Close, Stat and List | real EIO and ENOSPC hit metadata too; simfs fails only file Sync (with data), Read and Write | #6203 (Close), plus Open's and Checkpoint's dir-sync paths | simfs (15.4) |
+| Corruption of synced data (bit flips, a lost or misdirected write) | #4560, #6268, #6267, #6175 and #5726 are all in this family | #4560, plus the open #6268 and #6267 | simfs (15.4), with a check: corruption is reported (an error or a fail-stop), never silently dropped, at least for WAL formats with sync offsets (≥ FormatWALSyncChunks) |
+| Process pauses (GC, VM stalls) | real; pebble's disk-health timers and failover monitor read the clock | #6229 (timing) | existing Pause class, switched on in W1 |
+
+**Thinly covered fault kinds.** These come from a 300-seed sweep with all
+fixes on (`-dst.json`, per seed). "Seeds" is the share of seeds that hit
+a marker at least once.
+
+| Marker | Seeds | Per seed |
+|---|---|---|
+| a failed close lost unsynced writes | 0.7% | 0.01 |
+| ingest failed with a disk error | 1.3% | 0.02 |
+| read after Open failed with a disk error | 6.7% | 0.09 |
+| disk wrote a file back out of order (holes) | 13.3% | 0.16 |
+| ingest and excise | 13.7% | 0.31 |
+| a process died of a panic | 15.7% | 0.20 (now only fixed bugs) |
+| power loss right after a checkpoint | 17.0% | 0.25 |
+| disk tore a write | 18.7% | 0.21 |
+| commit failed with a disk error | 22.7% | 1.07 |
+| crash during a compaction | 28.0% | 0.39 |
+
+Two causes stand out:
+- **Features drawn on but never reached.** Ingest is on in 149 seeds
+  and runs in 103. Checkpoints are on in 140 and run in 79. Flush and
+  compact are on in 147, and a flush happens in 87. Within a 3 s fault
+  phase, fail-stops (71% of seeds) and restarts eat the time before a
+  feature's first use.
+- **Rare outcomes need two events to meet.** A torn write or holes need
+  a crash with unsynced data; an excise needs ingest and a snapshot-free
+  seed.
+
+Proposal:
+- each feature that's on gets its first use within about 100 ms of
+  every boot;
+- the fault rates for torn writes and holes move so that each reaches
+  at least 30% of seeds;
+- each rare marker gets a coverage line in the sweep summary (15.4), so
+  that 30% is measured rather than guessed.
+
+I would not lengthen the fault phase. That doubles the cost.
+
+**The 1 ms failed-operation cost (my miss on #6139).** costlyErrFS
+charged 1 ms of simulated time for every failed disk operation. With it,
+DB.flush's no-backoff loop became 1,000 retries a second: quiet enough
+that no check noticed, while the cost model claimed realism. Replacement:
+- **ENOSPC costs about 10 µs.** A write to a full disk fails in the
+  syscall, with no device I/O. That is why #6139 measured ~10^4–10^5
+  retries a second.
+- **EIO costs a device error latency, drawn per seed, log-uniform from
+  1 ms to 1 s.** NVMe fails fast; SCSI and cloud block devices retry
+  internally. Linux's SCSI command timeout is 30 s with retries. I cap
+  it at 1 s to keep runs moving and record the cap in DST.md.
+- **The latency moves into simfs** (15.4): any adopter's failed
+  operation costs time.
+
+Cheap ENOSPC makes a hot loop expensive to simulate. So C12 (15.3) stops
+the seed within the first 100 ms of the loop, rather than leaving the
+1 ms cost to mask it.
+
+**Where the contract and our model are unclear:**
+1. **C6 strictness (#6255).** checkpoint.go says the checkpoint "will be
+   equivalent to an iterator that acquired this same visible sequence
+   number". WithFlushedWAL's doc says only that flag guarantees "any
+   writes committed before calling DB.Checkpoint". Reading the two
+   together: a checkpoint is some prefix of the commit sequence
+   (possibly short of the visible number without WithFlushedWAL), and
+   ingests are not exempt from the prefix.
+   - Today C6 uses the crash-recovery rule: batches below a boundary,
+     plus every acknowledged ingest. That rule is right for a crash,
+     because an ingest is durable on its own while a NoSync batch isn't.
+     It accepts #6255.
+   - Proposed strict C6: the checkpoint equals the model's state at one
+     boundary S. S is at least the durable floor, and at least the
+     visible number at the call with WithFlushedWAL. No ingest above S
+     may be present.
+   - This needs the coordinator's or Prince's ruling, since it goes
+     beyond the documented API.
+2. **Retry with backoff (#6139).** No document promises it. The
+   TODOs in DB.flush and handleCompactFailure ("count consecutive …
+   errors and backoff") are pebble stating the intent. C12 would assert
+   it.
+3. **Metrics.** No invariants are documented. metrics.go defines
+   ValueSize as including the referenced values, so ReferencedValueSize
+   ≤ ValueSize, and the "unreferenced" difference ≥ 0, follow from those
+   definitions (#5064).
+4. **Open files after Close.** This is implicit: Close releases
+   everything. I'd assert it only at a clean Close.
+
+### 15.2 The workload (CockroachDB's use as the guide)
+
+In order of benchmark value per cost:
+1. **EFOS with IngestAndExcise.** CockroachDB uses this pair to send
+   and receive replica snapshots. W1 creates no EFOS today, so
+   47a8eb6e's EFOS-scan panic can't happen. Add EFOS over random spans,
+   read through after an excise; reads at the EFOS are checked against
+   the model. This also closes F5's "not covered" note.
+2. **WAL failover.** It needs simfs's second disk and stalls (15.4).
+   The primary stalls, writes fail over, the primary recovers, and
+   crashes happen throughout, with C1–C3 unchanged. Reaches #6229,
+   #6173 and #5330.
+3. **Format ratchets mid-run.** CockroachDB ratchets on cluster
+   upgrade. W1 picks a format only at the start. Add
+   RatchetFormatMajorVersion at random points; it reaches #6268 with
+   corruption faults on.
+4. **CockroachDB's key schema and comparer (cockroachkvs) on a share of
+   seeds.** Add MVCC suffixes, SeekPrefixGE, and bloom filters. Add
+   range keys (MVCC range tombstones: RangeKeySet/Unset/Delete, with
+   masking), SingleDelete and Merge. The model grows to cover these.
+   This is the read side that 521683ee and fde0deb1 live in.
+5. **External ingest with synthetic suffix and prefix** (online
+   restore). It needs a remote object store that outlives machine
+   crashes (15.4), and the model must apply the suffix rewrite. This is
+   the most costly item and the least certain to pay off; I'd do it
+   last.
+6. **The read workload.** Mix SeekGE, SeekLT, Next, Prev,
+   SeekPrefixGE, SetBounds, SetOptions, Clone and indexed-batch
+   iterators with refresh, all checked step by step against the model
+   (as C4 and C5 do). Iterator bugs need this, whichever key schema is
+   in use.
+
+### 15.3 Checks, each with a plant that shows it can fail
+
+| Check | What fails it | Plant / negative case |
+|---|---|---|
+| C12 progress: a failing background job backs off | more than 50 BackgroundError events from one DB within 100 ms of simulated time | base Pebble itself (#6139, once ENOSPC is cheap). A candidate backoff fix (`dstbugs.Fix("flush-backoff")`, covering compactions as well) is the negative case. The plant `background-no-backoff` disables it, so the check is shown to fail after an upstream fix too. |
+| C6 strict (if ruled so) | a checkpoint holding an ingest above its boundary, or short of the visible number with WithFlushedWAL | plant `checkpoint-wal-unflushed`: the WAL copy stops at an earlier offset. It is #6255's mechanism, made certain. |
+| C13 open files | any file of the DB's directory still open after a clean Close (the harness's own handles excluded) | plant `checkpoint-leaks-options-file`: copyCheckpointOptions doesn't close its source on success, the shape of #6197 on a common path. It needs simfs's open-handle list (15.4). |
+| C14 metrics | at each clean Close and in the quiet run: ReferencedValueSize and ReferencedBackingValueSize ≤ ValueSize; each level's table count and size equal to what `SSTables()` lists; no uint64 field above 2^62 (a wrapped negative) | plant `blob-metrics-double-count`: one blob reference is counted twice in the referenced size |
+| C15 corruption is never silent (with the corruption fault) | Open or a read succeeds with an acknowledged synced write missing, where the corrupted bytes are below the WAL's sync offset (format ≥ FormatWALSyncChunks) or in an sstable or MANIFEST | plant `wal-ignore-sync-offset`: the reader treats every invalid chunk as EOF |
+
+### 15.4 Library (each needs Prince's OK; generic, for rosedb and go-diskqueue too)
+
+1. **simfs unordered directory metadata** (`Options.UnorderedDirs`,
+   drawn per seed from its own stream, like holes).
+   - At a crash, each unsynced directory change survives on its own:
+     walk the journal in order, and for each name keep a prefix of its
+     changes.
+   - A rename touches two names and survives on both or neither. Once
+     a change to a name is dropped, every later change to it is
+     dropped too.
+   - A directory Sync still makes that directory's earlier changes
+     durable, but no longer other directories' changes.
+   - A file whose name is dropped is gone with its data, even if it was
+     fsynced. That is 79b311b8's hazard.
+   - Law [dirs-unordered]: the surviving changes are, per name, a
+     prefix; renames are atomic; a dir Sync is a barrier for its own
+     directory.
+   - Tests: a test that some crash keeps a later create and drops an
+     earlier one (in another name), and a negative test that ordered
+     mode never does so. Hand-break: the unordered path falls back to
+     the prefix rule, so the first test fails.
+2. **simfs errors on metadata operations, dir fsync and Close** (EIO;
+   ENOSPC on Create and Link), with per-seed rates in DiskErrors. Law:
+   a failed metadata operation changes nothing.
+3. **simfs stalls and mounts.**
+   - Stalls: a disk stops answering for a drawn time, log-uniform from
+     100 ms to 30 s, and every operation blocks; this lives in Gray.
+   - Mounts: a machine may have several disks under different paths,
+     each with its own faults and stalls.
+4. **simfs silent corruption.** At a crash or at rest, flip a byte in a
+   synced block, or write a block to the wrong offset. It goes in its
+   own fault class, so adopters that don't check for corruption don't
+   get it.
+5. **Failed-operation latency in simfs**, replacing costlyErrFS:
+   ENOSPC about 10 µs, EIO drawn per seed from 1 ms to 1 s.
+6. **simfs `OpenFiles() []string`**, for C13.
+7. **dsttest's sweep summary gives seeds hit, not only summed counts.**
+   Sums hide thin coverage: 531 torn writes sound like plenty but are
+   18.7% of seeds.
+8. **A question, not yet a proposal: a simulated object store.** An
+   S3-like service on its own machine, durable across the adopter's
+   crashes, with the existing service-outage faults. It's needed for
+   external ingest and shared storage. Pebble's remote.Storage would
+   adapt to it in the fork.
+
+### 15.5 Order and cost
+
+1. The cost model (15.1) and C12.
+2. Library items 7, 1, 2, 5 and 6, after Prince's OK.
+3. C13, C14 and strict C6 if ruled; EFOS; format ratchets.
+4. Stalls and mounts, then WAL failover.
+5. Corruption and C15.
+6. The key schema and read workload.
+7. External ingest, last.
+
+Each step goes in with its plants, a 300-seed sweep (about 45 s), and
+the plant test (about 4 min). The rescore against section 13 runs at
+the end: 3,000 seeds, about 10 minutes at today's speed, announced
+first.
