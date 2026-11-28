@@ -767,6 +767,34 @@ F4 fix, only seed 93 fails.
   - `TestFailedCheckpointLeaksNoFile` (dst_f10_test.go).
   - Candidate fix: close it on that path too.
 
+- **F8, second mechanism (no fix yet).** wal-sync-noop's seed 5 (the
+  plant only shaped the schedule) hits a path the F8 fix doesn't cover.
+  An excise left two virtual tables, 11 and 12, on one backing, each
+  referencing blob file 10 with an estimate of 141 bytes (304 in all,
+  within the file's 304). A compaction then rewrote table 11 into table
+  19, whose reference is the exact size of the values its keys use: all
+  304. Table 12 keeps its 141-byte estimate, so the references come to
+  445 against 304.
+  - Whenever one side of an excise is compacted, its estimate is
+    replaced by the exact size while the other side's estimate stays.
+    The definition in metrics.go (values "actually reachable by some
+    key") then fails.
+  - A fix would have to count a backing's references once, not per
+    virtual table. That is a design question for upstream (#5064), not
+    a one-line candidate.
+- **F12 `zombie-memtables-count-memtables` (no upstream issue found).**
+  Metrics counts zombie memtables as the memtables allocated minus the
+  length of the flushable queue. The queue also holds flushable ingests
+  and large batches, which are not memtables. While one of them is
+  queued, MemTable.ZombieCount is negative and ZombieSize wraps around
+  (C14; seed 19, under flush-stops-retrying, which keeps the flushables
+  queued).
+  - `TestZombieMemtablesNeverNegative` (dst_f12_test.go) holds a flush at
+    the creation of its output while a flushable ingest is queued, then
+    reads Metrics. ZombieCount is -1.
+  - The code is the same on master.
+  - Candidate fix: subtract only the queue's memtables.
+
 F7, F8, F9 and F11 come from checks designed after the benchmark and
 the open issues were released (C12, C14, strict C6, C13). F10 was found
 by the same check, but nobody had reported it.
@@ -1094,3 +1122,93 @@ Each step goes in with its plants, a 300-seed sweep (about 45 s), and
 the plant test (about 4 min). The rescore against section 13 runs at
 the end: 3,000 seeds, about 10 minutes at today's speed, announced
 first.
+
+## 16. Next round, step 1: the adopter side (as built)
+
+**Library pinned: go-dst-kit af3b28b.**
+- realworld.Default() replaces dstworld.Real(); dstworld.Or calls it.
+- dstbugs is go-dst-kit's; Pebble's copy is gone.
+- Every check is a named Always invariant (`w1_checks_test.go`), and C3
+  and C8 also have a Final.
+- TestDSTPlants runs on dsttest.Plants.
+- **Seeds change by design:** shard counts (the block cache, the file
+  cache, the remote objects' cache) come from the World's GOMAXPROCS,
+  which a simulation draws per seed. The fixed count of 4 is gone, and
+  the remote provider gets the DB's World for it.
+- Regeneration is byte-for-byte apart from these changes, plus
+  dstmigrate's own new rewrites in test files (rand.ExpFloat64,
+  rand.Int32N and runtime.GOMAXPROCS on the real World).
+
+**The cost model** (w1FS, dst_w1_fs_test.go): ENOSPC costs 10 µs, and
+EIO costs the seed's device error latency, log-uniform from 1 ms to 1 s.
+Reads, opens and metadata operations are charged too.
+
+**Checks added, each with a plant:**
+
+| Check | Plant | Caught (seeds) |
+|---|---|---|
+| C12 a failing background job backs off | background-no-backoff (base Pebble without the F7 fix) | 4/200 |
+| C6 strict (contract from checkpoint.go's doc comment) | checkpoint-wal-unflushed: the WAL copy keeps only durable batches, plus every ingest | 5/300, every one strict-only |
+| C13 Close closes Pebble's files | checkpoint-leaks-options-file | 5/200 |
+| C14 metrics agree with their definitions | blob-metrics-double-count | 33/100 |
+
+**Workload and coverage** (300 seeds, all fixes on, `-dst.json`; share
+of seeds):
+
+| Marker | Checkpoint 4 | Now |
+|---|---|---|
+| ingest (on in 149 seeds) | 103 seeds | 126 |
+| checkpoint (on in 140) | 79 | 115 |
+| flush (on in 147) | 87 | 117 |
+| disk tore a write | 18.7% | 27.3% |
+| holes | 13.3% | 16.7% |
+| ingest and excise | 13.7% | 15.7% |
+| power loss right after a checkpoint | 17.0% | 27.3% |
+| ingest straight into the LSM (new: the ingest band) | — | 29.0% |
+| power loss mid-workload (new) | — | 57.7% |
+
+- Each enabled feature is used soon after every boot, in a random order.
+- W1 causes its own power losses in 3/4 of the seeds (mean 50–400 ms
+  after a boot).
+- Half the seeds keep the top quarter of the keys for ingests only.
+- Torn writes and holes stay under 30%. The library's draw caps holes
+  at a third of the seeds (unordered mode only). The approved change,
+  holes in Ordered mode too, is on go-dst-kit adopt/pebble 5459370.
+
+**replay-past-corruption** was caught in 2/300 seeds at checkpoint 4. It
+fell to 0/300 under the new cost model, before W1's own power losses.
+With those power losses it is caught in 6–9/300. The reach came back
+through coverage, and the cost model was not touched.
+
+**Plant run (go-dst-kit af3b28b, all twelve fixes on).** Every plant is
+caught by its own checks, with two exceptions:
+- **wal-sync-noop:** one seed of 36 fails C14, through F8's second
+  mechanism (a Pebble bug the plant's schedule reaches, not the plant).
+- **checkpoint-wal-unflushed** was nondeterministic in four seeds. Its
+  limit was a package variable that parallel seeds shared. It now goes
+  through LogWriterConfig, and the rerun is deterministic and caught
+  5/300.
+
+| Plant | Caught |
+|---|---|
+| wal-sync-noop | 36/50 (C1, C3; one C14, above) |
+| wal-drop-record | 40/50 |
+| replay-past-corruption | 6/300 |
+| replay-partial-batch | 32/50 |
+| strict-tail | 30/50 |
+| snapshot-off-by-one | 13/50 |
+| iter-skips-memtable-tombstone | 27/50 |
+| seekge-skips-equal | 25/50 |
+| checkpoint-no-dir-sync | 18/200 |
+| ingest-ignores-memtable-overlap | 19/50 |
+| flush-stops-retrying | 8/200 |
+| close-leaks-delete-pacer | 50/50 |
+| blob-liveness-size | 19/50 |
+| fatalf-on-read-eio | 9/200 |
+| checkpoint-wal-unflushed | 5/300 |
+| checkpoint-leaks-options-file | 5/200 |
+| blob-metrics-double-count | 33/100 |
+| background-no-backoff | 4/200 |
+
+**Findings from step 1:** F7 (#6139), F8 (#5064; two mechanisms),
+F9 (#6255), F10 (new), F11 (#6197) and F12 (new), all in 11.1.
