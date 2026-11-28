@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/dstcrdb"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
@@ -97,6 +98,10 @@ type w1cfg struct {
 	// thresholds scaled to the fault phase.
 	walLayout int
 	failover  wal.FailoverOptions
+	// crdbKeys runs on CockroachDB's comparer and key schema
+	// (cockroachkvs): key k is version k%4 of roach key "r<k/4>", the bare
+	// key first, then three MVCC timestamps, newest first (w1Model.key).
+	crdbKeys bool
 
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
 }
@@ -133,6 +138,12 @@ func drawW1(seed uint64) w1cfg {
 		c.powerLoss = time.Duration(50+r.IntN(350)) * time.Millisecond
 	}
 	c.walLayout = []int{walNone, walNone, walOwnDisk, walFailover}[r.IntN(4)]
+	if c.crdbKeys = r.IntN(3) == 0; c.crdbKeys {
+		c.keys &^= 3 // whole roach keys, so a bound at a multiple of 4 is a bare key
+		if c.ingestBand > 0 {
+			c.ingestBand = max(4, c.keys/4) &^ 3
+		}
+	}
 	if c.walLayout == walFailover {
 		unhealthy := []time.Duration{20, 50, 100, 200}[r.IntN(4)] * time.Millisecond
 		c.failover = wal.FailoverOptions{
@@ -160,9 +171,9 @@ const (
 )
 
 func (c w1cfg) String() string {
-	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f band=%d powerloss=%v wal=%s",
+	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f band=%d powerloss=%v wal=%s crdb=%v",
 		c.keys, c.writers, c.readers, c.maxBatch, c.memtable>>10, c.l0Compact, c.lbase>>10, c.targetFile>>10, c.cacheSize>>10,
-		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.ingestBand, c.powerLoss, []string{"data dir", "own disk", "failover"}[c.walLayout])
+		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.ingestBand, c.powerLoss, []string{"data dir", "own disk", "failover"}[c.walLayout], c.crdbKeys)
 }
 
 func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, el *EventListener) *Options {
@@ -182,6 +193,11 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 		EventListener:               el,
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
+	if c.crdbKeys {
+		o.Comparer = &cockroachkvs.Comparer
+		o.KeySchema = cockroachkvs.KeySchema.Name
+		o.KeySchemas = sstable.MakeKeySchemas(&cockroachkvs.KeySchema)
+	}
 	switch c.walLayout {
 	case walOwnDisk:
 		o.WALDir = w1WALDir
@@ -299,14 +315,36 @@ func diskErr(err error) bool {
 
 // ---- keys and values ----
 
+// w1Key is key i in W1's own key format ("k%03d").
 func w1Key(i int) []byte { return []byte(fmt.Sprintf("k%03d", i)) }
 
-func w1KeyIndex(key []byte, n int) (int, bool) {
-	if len(key) != 4 || key[0] != 'k' {
-		return 0, false
+// w1CRDBKey is key i in cockroachkvs's format (w1cfg.crdbKeys): version
+// i%4 of roach key "r%03d" (i/4). Version 0 is the bare key; 1 to 3 are
+// MVCC timestamps in descending order (3.0, 2.5, 2.0: a logical part
+// too), as CockroachDB's comparer orders them, so keys sort by i.
+func w1CRDBKey(i int) []byte {
+	roach := []byte(fmt.Sprintf("r%03d", i/4))
+	switch i % 4 {
+	case 0:
+		return cockroachkvs.EncodeKey(nil, roach, nil)
+	case 1:
+		return cockroachkvs.EncodeMVCCKey(nil, roach, 3, 0)
+	case 2:
+		return cockroachkvs.EncodeMVCCKey(nil, roach, 2, 5)
+	default:
+		return cockroachkvs.EncodeMVCCKey(nil, roach, 2, 0)
 	}
-	k, err := strconv.Atoi(string(key[1:]))
-	return k, err == nil && k >= 0 && k < n
+}
+
+// key is key i in the run's key format (0 to cfg.keys: the last is the
+// upper bound of everything).
+func (m *w1Model) key(i int) []byte { return m.keyBytes[i] }
+
+// keyIndex is the index of key, if it is one of the run's keys below
+// cfg.keys.
+func (m *w1Model) keyIndex(key []byte) (int, bool) {
+	k, ok := m.keyIdx[string(key)]
+	return k, ok && k < m.cfg.keys
 }
 
 // A value names its key and write ("kKKK/ID/" then filler from the ID),
@@ -356,6 +394,8 @@ func (b *w1Batch) end() base.SeqNum {
 }
 
 type w1Model struct {
+	keyBytes [][]byte       // key i (key)
+	keyIdx   map[string]int // keyIndex
 	// minFormat is the format every Open must find at least (C16): the
 	// configured one, raised by each ratchet that returned; maxFormat
 	// the highest one asked for.
@@ -376,7 +416,17 @@ type w1Model struct {
 }
 
 func newW1Model(c w1cfg) *w1Model {
-	return &w1Model{cfg: c, sizes: map[uint32]int{}, keyOf: map[uint32]int{}, nextID: 1, minFormat: c.format, maxFormat: c.format}
+	m := &w1Model{cfg: c, sizes: map[uint32]int{}, keyOf: map[uint32]int{}, nextID: 1, minFormat: c.format, maxFormat: c.format,
+		keyIdx: map[string]int{}}
+	for i := range c.keys + 1 {
+		k := w1Key(i)
+		if c.crdbKeys {
+			k = w1CRDBKey(i)
+		}
+		m.keyBytes = append(m.keyBytes, k)
+		m.keyIdx[string(k)] = i
+	}
+	return m
 }
 
 // checkFormat is C16: an open DB's format is at least every format a
@@ -691,7 +741,7 @@ func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
 	got := make([]uint32, m.cfg.keys)
 	var prev []byte
 	for valid := it.First(); valid; valid = it.Next() {
-		k, ok := w1KeyIndex(it.Key(), m.cfg.keys)
+		k, ok := m.keyIndex(it.Key())
 		if !ok {
 			it.Close()
 			return nil, 0, fmt.Errorf("a key never written: %q", it.Key())
@@ -791,7 +841,7 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 	hi := lo + 1 + r.IntN(to-lo)
 	opts := &IterOptions{}
 	if r.IntN(2) == 0 || from != 0 || to != m.cfg.keys {
-		opts.LowerBound, opts.UpperBound = w1Key(lo), w1Key(hi)
+		opts.LowerBound, opts.UpperBound = m.key(lo), m.key(hi)
 	} else {
 		lo, hi = 0, m.cfg.keys
 	}
@@ -804,7 +854,7 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 	do := func(op string, arg int, ok bool) (bool, error) {
 		mv := w1Move{op: op, arg: arg, valid: ok}
 		if ok {
-			k, kok := w1KeyIndex(it.Key(), m.cfg.keys)
+			k, kok := m.keyIndex(it.Key())
 			if !kok {
 				return false, fmt.Errorf("C4: %s iterator yielded a key never written: %q", kind, it.Key())
 			}
@@ -841,10 +891,10 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 		valid, err = do("Last", 0, it.Last())
 	case !reverse:
 		s := lo + r.IntN(hi-lo)
-		valid, err = do("SeekGE", s, it.SeekGE(w1Key(s)))
+		valid, err = do("SeekGE", s, it.SeekGE(m.key(s)))
 	default:
 		s := lo + 1 + r.IntN(hi-lo)
-		valid, err = do("SeekLT", s, it.SeekLT(w1Key(s)))
+		valid, err = do("SeekLT", s, it.SeekLT(m.key(s)))
 	}
 	for steps := 0; err == nil && valid && steps < 64; steps++ {
 		k := moves[len(moves)-1].key
@@ -862,9 +912,9 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 					break
 				}
 			} else if reverse {
-				_, err = do("SeekGE", k, it.SeekGE(w1Key(k)))
+				_, err = do("SeekGE", k, it.SeekGE(m.key(k)))
 			} else {
-				_, err = do("SeekLT", k+1, it.SeekLT(w1Key(k+1)))
+				_, err = do("SeekLT", k+1, it.SeekLT(m.key(k+1)))
 			}
 			if err != nil {
 				break
@@ -1396,16 +1446,16 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 					id := m.newValue(k, valueSize())
 					mb.ops = append(mb.ops, w1Op{kind: 's', key: k, id: id})
 					names = append(names, fmt.Sprintf("k%03d=%d", k, id))
-					err = b.Set(w1Key(k), m.value(id), nil)
+					err = b.Set(m.key(k), m.value(id), nil)
 				case x < 18:
 					mb.ops = append(mb.ops, w1Op{kind: 'd', key: k})
 					names = append(names, fmt.Sprintf("del k%03d", k))
-					err = b.Delete(w1Key(k), nil)
+					err = b.Delete(m.key(k), nil)
 				default:
 					end := min(c.keys-c.ingestBand, k+1+r.IntN(8))
 					mb.ops = append(mb.ops, w1Op{kind: 'r', key: k, end: end})
 					names = append(names, fmt.Sprintf("delrange k%03d-k%03d", k, end))
-					err = b.DeleteRange(w1Key(k), w1Key(end), nil)
+					err = b.DeleteRange(m.key(k), m.key(end), nil)
 				}
 				if err != nil {
 					fail("batch op: %v", err)
@@ -1523,7 +1573,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 		}
 		for _, sp := range spans {
-			ranges = append(ranges, KeyRange{Start: w1Key(sp[0]), End: w1Key(sp[1])})
+			ranges = append(ranges, KeyRange{Start: m.key(sp[0]), End: m.key(sp[1])})
 		}
 		if writeKey >= 0 {
 			k := writeKey
@@ -1531,7 +1581,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			id := m.newValue(k, valueSize())
 			mb := &w1Batch{name: fmt.Sprintf("efos k%03d=%d", k, id), ops: []w1Op{{kind: 's', key: k, id: id}}, b: b}
 			m.batches = append(m.batches, mb)
-			if err := b.Set(w1Key(k), m.value(id), nil); err != nil {
+			if err := b.Set(m.key(k), m.value(id), nil); err != nil {
 				fail("batch op: %v", err)
 				return
 			}
@@ -1577,7 +1627,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			sp := spans[r.IntN(len(spans))]
 			if r.IntN(2) == 0 {
 				k := sp[0] + r.IntN(sp[1]-sp[0])
-				v, closer, err := es.Get(w1Key(k))
+				v, closer, err := es.Get(m.key(k))
 				var ferr error
 				cands, ferr = filterGet(m, k, v, err, cands)
 				if closer != nil {
@@ -1625,7 +1675,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			cands, _ := m.statesIn(lo, visible(cur))
 			before := ev.compactions
 			w.Sleep(time.Duration(r.IntN(50)) * time.Millisecond)
-			v, closer, err := s.Get(w1Key(k))
+			v, closer, err := s.Get(m.key(k))
 			cands, err = filterGet(m, k, v, err, cands)
 			if err != nil {
 				fail("C4: snapshot: %v", err)
@@ -1656,7 +1706,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			h.Sometimes("iterator checked")
 		default:
 			lo := visible(cur)
-			v, closer, err := cur.Get(w1Key(k))
+			v, closer, err := cur.Get(m.key(k))
 			if closer != nil {
 				defer closer.Close()
 			}
@@ -1716,11 +1766,11 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				id := m.newValue(k, valueSize())
 				mb.ops = append(mb.ops, w1Op{kind: 's', key: k, id: id})
 				names = append(names, fmt.Sprintf("k%03d=%d", k, id))
-				err = wr.Set(w1Key(k), m.value(id))
+				err = wr.Set(m.key(k), m.value(id))
 			case x == 2:
 				mb.ops = append(mb.ops, w1Op{kind: 'd', key: k})
 				names = append(names, fmt.Sprintf("del k%03d", k))
-				err = wr.Delete(w1Key(k))
+				err = wr.Delete(m.key(k))
 			}
 		}
 		if cerr := wr.Close(); err == nil {
@@ -1765,7 +1815,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				return
 			}
 			efosOnce(lo, [][2]int{sp}, writeKey, func() {
-				stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: w1Key(lo), End: w1Key(hi)})
+				stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: m.key(lo), End: m.key(hi)})
 				if err == nil {
 					excised = append(excised, [2]int{lo, hi})
 				}
@@ -1774,7 +1824,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				excised = excised[:len(excised)-1] // appended again below
 			}
 		case excise:
-			stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: w1Key(lo), End: w1Key(hi)})
+			stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: m.key(lo), End: m.key(hi)})
 		default:
 			stats, err = cur.IngestWithStats(context.Background(), []string{path})
 		}
@@ -1810,7 +1860,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				continue
 			}
 			lo := visible(cur)
-			v, closer, err := cur.Get(w1Key(op.key))
+			v, closer, err := cur.Get(m.key(op.key))
 			states, _ := m.statesIn(lo, visible(cur))
 			if err := checkGet(m, op.key, v, err, states); err != nil && !diskErr(err) {
 				fail("C7: right after %s @%d: %v", mb.name, mb.seq, err)
@@ -1886,7 +1936,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		life.RLock()
 		lo := r.IntN(c.keys)
 		hi := lo + 1 + r.IntN(c.keys-lo)
-		if err := cur.Compact(context.Background(), w1Key(lo), w1Key(hi), r.IntN(2) == 0); err == nil {
+		if err := cur.Compact(context.Background(), m.key(lo), m.key(hi), r.IntN(2) == 0); err == nil {
 			h.Sometimes("manual compaction")
 		} else if !diskErr(err) {
 			fail("compact: %v", err)
@@ -2098,7 +2148,7 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 			id := m.newValue(k, 64)
 			mb := &w1Batch{name: fmt.Sprintf("quiet k%03d=%d", k, id), ops: []w1Op{{kind: 's', key: k, id: id}}, b: b}
 			m.batches = append(m.batches, mb)
-			b.Set(w1Key(k), m.value(id), nil)
+			b.Set(m.key(k), m.value(id), nil)
 			if err := b.Commit(NoSync); err != nil {
 				done.Send(fmt.Errorf("C8: quiet run: commit: %v", err))
 				return
@@ -2112,7 +2162,7 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 			return
 		}
 		m.markDurable(at)
-		if err := d.Compact(context.Background(), w1Key(0), w1Key(c.keys), false); err != nil {
+		if err := d.Compact(context.Background(), m.key(0), m.key(c.keys), false); err != nil {
 			done.Send(fmt.Errorf("C8: quiet run: compact: %v", err))
 			return
 		}
@@ -2166,7 +2216,7 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	id := m.newValue(0, 64)
 	mb := &w1Batch{name: fmt.Sprintf("probe k000=%d", id), ops: []w1Op{{kind: 's', key: 0, id: id}}, b: b}
 	m.batches = append(m.batches, mb)
-	b.Set(w1Key(0), m.value(id), nil)
+	b.Set(m.key(0), m.value(id), nil)
 	if err := b.Commit(Sync); err != nil {
 		return fmt.Errorf("quiet run: synced probe: %v", err)
 	}

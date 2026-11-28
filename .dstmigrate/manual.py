@@ -1662,5 +1662,20 @@ sub('format_major_version.go', '''func (d *DB) finalizeFormatVersUpgrade(formatV
 	if err := d.writeFormatVersionMarker(formatVers); err != nil {''')
 imports('format_major_version.go', DB_)
 
+# W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
+# import cockroachkvs (its blockproperties.go imports pebble), so its
+# comparer and key schema (cockroachkvs.go alone, which doesn't) are
+# mirrored into internal/dstcrdb, regenerated here from the source.
+os.makedirs('internal/dstcrdb', exist_ok=True)
+src = open('cockroachkvs/cockroachkvs.go').read()
+assert src.count('\npackage cockroachkvs\n') == 1
+src = src.replace('\npackage cockroachkvs\n', """
+// Package dstcrdb is a generated mirror of cockroachkvs/cockroachkvs.go
+// (.dstmigrate/manual.py), for W1 in package pebble, which can't import
+// cockroachkvs. Don't edit it: edit the source and regenerate.
+package dstcrdb
+""", 1)
+open('internal/dstcrdb/cockroachkvs.go', 'w').write(src)
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
