@@ -1999,6 +1999,24 @@ sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''		if err := writ
 		// Move the marker to the new filename. Move handles syncing the data
 		// directory as well.''')
 
+# The same upstream fix in the catalog's Checkpoint (seed 562, C6: a
+# checkpoint's catalog marker named a catalog file a power loss took).
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	catalogMarker, _, err := atomicfs.LocateMarker(fs, dir, catalogMarkerName)
+	if err != nil {
+		return err
+	}
+	if err := catalogMarker.Move(c.mu.catalogFilename); err != nil {''', '''	catalogMarker, _, err := atomicfs.LocateMarker(fs, dir, catalogMarkerName)
+	if err != nil {
+		return err
+	}
+	if dstbugs.Fix("catalog-durable-before-marker") {
+		// Upstream 077bb4f9: the catalog file is durable before the marker.
+		if err := catalogMarker.SyncDir(); err != nil {
+			return err
+		}
+	}
+	if err := catalogMarker.Move(c.mu.catalogFilename); err != nil {''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

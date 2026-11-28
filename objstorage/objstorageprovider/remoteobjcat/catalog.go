@@ -356,6 +356,12 @@ func (c *Catalog) createNewCatalogFileLocked() (outErr error) {
 		if err := writeRecord(&ve, file, recWriter); err != nil {
 			return err
 		}
+		if dstbugs.Fix("catalog-durable-before-marker") {
+			// Upstream 077bb4f9: the catalog file is durable before the marker.
+			if err := c.mu.marker.SyncDir(); err != nil {
+				return err
+			}
+		}
 
 		// Move the marker to the new filename. Move handles syncing the data
 		// directory as well.
