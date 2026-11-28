@@ -538,6 +538,9 @@ func copyCheckpointOptions(fs vfs.FS, srcPath, dstPath string) error {
 	}
 	_, err = io.Copy(nf, &buf)
 	if err != nil {
+		if dstbugs.Fix("checkpoint-options-close-on-error") {
+			return errors.CombineErrors(err, nf.Close())
+		}
 		return err
 	}
 	return errors.CombineErrors(nf.Sync(), nf.Close())
