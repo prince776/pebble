@@ -458,8 +458,12 @@ func (d *DB) Checkpoint(
 	//
 	// TODO(jackson): It would be desirable to copy all recycling and obsolete
 	// WALs to aid corruption postmortem debugging should we need them.
+	walSeqNum := visibleSeqNum
+	if dstbugs.Bug("checkpoint-wal-unflushed") && walSeqNum > 17 {
+		walSeqNum -= 16
+	}
 	for _, log := range allLogicalLogs {
-		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{
+		ckErr = wal.Copy(fs, destDir, log, walSeqNum, record.LogWriterConfig{
 			World:               d.opts.World,
 			WriteWALSyncOffsets: func() bool { return formatVers > FormatWALSyncChunks },
 		})

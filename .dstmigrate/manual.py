@@ -915,16 +915,43 @@ sub('db.go', '''			// True when a flush is in progress.
 			dstFlushErrs int
 ''')
 imports('compaction.go', DW, 'time')
-# C6 (strict) checkpoint-wal-unflushed: the WAL copy stops short of the
-# captured visible sequence number, while the MANIFEST keeps the ingests
-# above it (#6255's shape, made certain).
+# C6 (strict) checkpoint-wal-unflushed: the copy of the newest WAL leaves
+# out its last batch below the captured sequence number, as if that
+# record were still buffered (#6255's shape, made certain), while the
+# MANIFEST keeps any ingest above it.
 sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
-		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	walSeqNum := visibleSeqNum
-	if dstbugs.Bug("checkpoint-wal-unflushed") && walSeqNum > 17 {
-		walSeqNum -= 16
-	}
-	for _, log := range allLogicalLogs {
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	for i, log := range allLogicalLogs {
+		walSeqNum := visibleSeqNum
+		if dstbugs.Bug("checkpoint-wal-unflushed") && i == len(allLogicalLogs)-1 {
+			walSeqNum = dstLastBatchBelow(log, visibleSeqNum)
+		}
 		ckErr = wal.Copy(fs, destDir, log, walSeqNum, record.LogWriterConfig{''')
+sub('checkpoint.go', '''// Checkpoint constructs a snapshot of the DB instance in the specified''', '''// dstLastBatchBelow returns the first sequence number of the last batch in
+// log below visible (visible if there is none): for the plant
+// checkpoint-wal-unflushed.
+func dstLastBatchBelow(log wal.LogicalLog, visible base.SeqNum) base.SeqNum {
+	r := log.OpenForRead()
+	defer r.Close()
+	last := visible
+	for {
+		rec, _, err := r.NextRecord()
+		if err != nil {
+			return last
+		}
+		b, err := io.ReadAll(rec)
+		if err != nil {
+			return last
+		}
+		h, ok := batchrepr.ReadHeader(b)
+		if !ok || h.SeqNum >= visible {
+			return last
+		}
+		last = h.SeqNum
+	}
+}
+
+// Checkpoint constructs a snapshot of the DB instance in the specified''')
+imports('checkpoint.go', 'github.com/cockroachdb/pebble/batchrepr')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
