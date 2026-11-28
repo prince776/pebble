@@ -1685,6 +1685,18 @@ sub('iterator.go', '''	if opts.IterOptions == nil {
 	}''')
 imports('iterator.go', DB_)
 
+# C4 bloom-false-negative: the bloom filter says a key it holds is absent,
+# for one hash in four: a Get or SeekPrefixGE skips a table that has it.
+sub('sstable/tablefilters/bloom/bloom.go', '''func (d decoderImpl) MayContain(filter, key []byte) bool {
+	return mayContain(filter, hash(key))
+}''', '''func (d decoderImpl) MayContain(filter, key []byte) bool {
+	if h := hash(key); dstbugs.Bug("bloom-false-negative") && h%4 == 0 {
+		return false
+	}
+	return mayContain(filter, hash(key))
+}''')
+imports('sstable/tablefilters/bloom/bloom.go', DB_)
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

@@ -2954,6 +2954,11 @@ func (i *Iterator) CloneWithContext(ctx context.Context, opts CloneOptions) (*It
 	if opts.IterOptions == nil {
 		opts.IterOptions = &i.opts
 	}
+	if dstbugs.Bug("clone-drops-bounds") {
+		o := *opts.IterOptions
+		o.LowerBound, o.UpperBound = nil, nil
+		opts.IterOptions = &o
+	}
 	if i.batchOnlyIter {
 		return nil, errors.Errorf("cannot Clone a batch-only Iterator")
 	}
