@@ -1374,3 +1374,41 @@ Ordered seeds now draw them too).
 
 **Findings from step 1:** F7 (#6139), F8 (#5064; two mechanisms),
 F9 (#6255), F10 (new), F11 (#6197) and F12 (new), all in 11.1.
+
+## 17. Step 2: go-dst-kit's new fault classes (as run)
+
+**Library pinned: go-dst-kit 177e9e6** (main 4ed2672 plus Plant.KnownBase).
+W1 runs with Crash, Kill, Disk, DiskErrors and Gray, a 30s recovery
+phase. Its FS wrapper is gone: failed operations take time in simfs
+(EIO 1ms to 1s per seed, ENOSPC 10µs), and C13 reads Machine.OpenFiles.
+Corrupt is not on yet (after the workload piece, with C15).
+
+Findings from step 2 (11.1): F13 (#5825, unordered dirs), F14 (new,
+metadata/dirsync errors during Open), F15 (new, an excise on a read
+error), F16 (upstream 4e40d1dc, checkpoint markers left open).
+
+A 300-seed sweep with all fixes fails only seed 201 (F8's second
+mechanism). The plant run passes; KnownBase seeds reported as known base
+bugs: replay-past-corruption 201, checkpoint-wal-unflushed 201,
+background-no-backoff 104 (all F8b).
+
+| Plant | Caught (KnownBase not counted) |
+|---|---|
+| wal-sync-noop | 42/50 |
+| wal-drop-record | 33/50 |
+| replay-past-corruption | 11/300 |
+| replay-partial-batch | 25/50 |
+| strict-tail | 25/50 |
+| snapshot-off-by-one | 14/50 |
+| iter-skips-memtable-tombstone | 27/50 |
+| seekge-skips-equal | 23/50 |
+| checkpoint-no-dir-sync | 14/200 |
+| ingest-ignores-memtable-overlap | 12/50 |
+| flush-stops-retrying | 9/200 |
+| close-leaks-delete-pacer | 50/50 |
+| blob-liveness-size | 17/50 |
+| fatalf-on-read-eio | 7/200 |
+| checkpoint-wal-unflushed | 2/300 |
+| checkpoint-leaks-options-file | 5/200 |
+| blob-metrics-double-count | 29/100 |
+| background-no-backoff | 3/200 |
