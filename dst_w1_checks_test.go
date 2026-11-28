@@ -31,6 +31,7 @@ var w1CheckNames = map[string]string{
 	"C12": "C12 a failing background job backs off",
 	"C13": "C13 Close closes Pebble's files",
 	"C14": "C14 metrics agree with their definitions",
+	"C16": "C16 a ratcheted format holds",
 }
 
 // w1Checks holds the first failure of each check in a run. The workload

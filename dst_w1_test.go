@@ -356,6 +356,10 @@ func (b *w1Batch) end() base.SeqNum {
 }
 
 type w1Model struct {
+	// minFormat is the format every Open must find at least (C16): the
+	// configured one, raised by each ratchet that returned; maxFormat
+	// the highest one asked for.
+	minFormat, maxFormat FormatMajorVersion
 	// leftOpen are the files still open after a Close that failed (C13
 	// doesn't apply to it): C13 for a later Close of the same boot leaves
 	// them out. A boot clears it (a crash closes everything).
@@ -372,7 +376,17 @@ type w1Model struct {
 }
 
 func newW1Model(c w1cfg) *w1Model {
-	return &w1Model{cfg: c, sizes: map[uint32]int{}, keyOf: map[uint32]int{}, nextID: 1}
+	return &w1Model{cfg: c, sizes: map[uint32]int{}, keyOf: map[uint32]int{}, nextID: 1, minFormat: c.format, maxFormat: c.format}
+}
+
+// checkFormat is C16: an open DB's format is at least every format a
+// ratchet returned for (and the configured one, which Open ratchets to),
+// and no more than the highest asked for.
+func (m *w1Model) checkFormat(d *DB, when string) error {
+	if f := d.FormatMajorVersion(); f < m.minFormat || f > m.maxFormat {
+		return fmt.Errorf("C16: %s: format %s, want %s to %s (a ratchet that returned is durable)", when, f, m.minFormat, m.maxFormat)
+	}
+	return nil
 }
 
 func (m *w1Model) newValue(key, size int) uint32 {
@@ -898,6 +912,8 @@ const (
 	// (C4 within their protected ranges), which, unlike plain snapshots,
 	// mix with IngestAndExcise.
 	featEFOS = "eventually file-only snapshots"
+	// featRatchet ratchets the format major version mid-run (C16).
+	featRatchet = "format ratchets"
 )
 
 // A w1Ckpt is a checkpoint taken, to open after a later power loss (C6):
@@ -1052,6 +1068,10 @@ func w1(h *dsttest.Harness) {
 			return
 		}
 		kill := boots > 1 && mach.Killed()
+		if err := m.checkFormat(d, "after Open"); err != nil {
+			c.chk.failf(h, "%v", err)
+			return
+		}
 		// The LSM's own consistency first (C10), then its contents.
 		if err := d.CheckLevels(nil); err != nil && !diskErr(err) {
 			c.chk.failf(h, "C10: CheckLevels after Open: %v", err)
@@ -1342,6 +1362,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	cur := d
 	nextIngest := 0
 	efos := snapshots && h.Feature(featEFOS)
+	ratchets := h.Feature(featRatchet)
 	var excised [][2]int // the spans of the excises that returned, in order
 	var life dst.RWMutex // ops share it; a clean close and reopen takes it
 	stop, failed := false, false
@@ -1426,6 +1447,42 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			if r.IntN(3) == 0 {
 				w.Sleep(time.Duration(r.IntN(2000)) * time.Microsecond)
 			}
+		}
+	}
+
+	// ratchetOnce ratchets the format up by one or more versions (C16):
+	// once it returns, every later Open finds at least that format; a
+	// ratchet that failed with a disk error may or may not have moved it.
+	ratchetOnce := func() {
+		f := cur.FormatMajorVersion()
+		if f >= FormatNewest {
+			return
+		}
+		target := f + 1 + FormatMajorVersion(r.IntN(int(FormatNewest-f)))
+		m.maxFormat = max(m.maxFormat, target)
+		switch err := cur.RatchetFormatMajorVersion(target); {
+		case err == nil:
+			m.minFormat = max(m.minFormat, target)
+			if got := cur.FormatMajorVersion(); got != target {
+				fail("C16: ratcheted to %s, the DB reports %s", target, got)
+				return
+			}
+			w.Logf("model: format ratcheted from %s to %s", f, target)
+			h.Sometimes("format ratcheted")
+			// The adversarial moment for C16: power fails as soon as it
+			// returns.
+			if r.IntN(3) == 0 {
+				h.Sometimes("power loss right after a ratchet")
+				h.Go(func(w *dst.World) {
+					w.Sleep(200 * time.Millisecond)
+					mach.Restart()
+				})
+				mach.Crash() // the calling goroutine stops here
+			}
+		case diskErr(err):
+			h.Sometimes("format ratchet failed with a disk error")
+		default:
+			fail("C16: ratchet from %s to %s: %v", f, target, err)
 		}
 	}
 
@@ -1851,6 +1908,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		if ingest && efos {
 			firsts = append(firsts, func() { life.RLock(); ingestOnce(true); life.RUnlock() })
 		}
+		if ratchets {
+			firsts = append(firsts, func() { life.RLock(); ratchetOnce(); life.RUnlock() })
+		}
 		if admin {
 			firsts = append(firsts, flushOnce, compactOnce)
 		}
@@ -1870,6 +1930,12 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			if ckpt && r.IntN(4) == 0 {
 				life.RLock()
 				checkpointOnce()
+				life.RUnlock()
+				continue
+			}
+			if ratchets && r.IntN(8) == 0 {
+				life.RLock()
+				ratchetOnce()
 				life.RUnlock()
 				continue
 			}
@@ -1908,6 +1974,13 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 					return
 				}
 				d2, err := w1Open(h, w, c, mach, ev)
+				if err == nil {
+					if ferr := m.checkFormat(d2, "after a clean reopen"); ferr != nil {
+						fail("%v", ferr)
+						life.Unlock()
+						return
+					}
+				}
 				if err != nil {
 					fail("C3: reopen after a clean close: %v", err)
 					life.Unlock()

@@ -1633,5 +1633,14 @@ sub('open.go', '''	dirs := []wal.Dir{d.WALPrimary}
 # init's World is o.World.
 in_func('wal/failover_manager.go', 'func (wm *failoverManager) init(', 'wm.opts.World', 'o.World')
 
+# C16 ratchet-skips-marker: a format upgrade updates the in-memory version
+# but never moves the format-version marker: after a restart the DB is back
+# at the old format.
+sub('format_major_version.go', '''func (d *DB) writeFormatVersionMarker(formatVers FormatMajorVersion) error {''', '''func (d *DB) writeFormatVersionMarker(formatVers FormatMajorVersion) error {
+	if dstbugs.Bug("ratchet-skips-marker") {
+		return nil
+	}''')
+imports('format_major_version.go', DB_)
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
