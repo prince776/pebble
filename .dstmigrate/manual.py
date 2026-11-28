@@ -1671,6 +1671,20 @@ sub('cockroachkvs/cockroachkvs.go', '''		kw.logicalTimes.Set(row, uint64(binary.
 		}''')
 imports('cockroachkvs/cockroachkvs.go', DB_)
 
+# C5 clone-drops-bounds: an iterator's Clone, asked for the same options,
+# drops its bounds: the clone reads past them.
+sub('iterator.go', '''	if opts.IterOptions == nil {
+		opts.IterOptions = &i.opts
+	}''', '''	if opts.IterOptions == nil {
+		opts.IterOptions = &i.opts
+	}
+	if dstbugs.Bug("clone-drops-bounds") {
+		o := *opts.IterOptions
+		o.LowerBound, o.UpperBound = nil, nil
+		opts.IterOptions = &o
+	}''')
+imports('iterator.go', DB_)
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

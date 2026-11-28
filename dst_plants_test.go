@@ -47,6 +47,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "recovery-skips-wal-secondary", Checks: w1Check("C1", "C2"), Seeds: 300, Why: "recovery doesn't read the WAL failover secondary: what failover wrote there is lost, or leaves a gap, after a crash"},
 	{Bug: "ratchet-skips-marker", Checks: w1Check("C16", "C3"), Seeds: 100, Why: "a format upgrade never moves the format-version marker: after a restart the DB is back at the old format (C16), or holds tables that format can't read and doesn't open (C3)"},
 	{Bug: "crdb-schema-drops-logical", Checks: w1Check("C2", "C4", "C5", "C10"), Seeds: 100, Why: "CockroachDB's columnar key writer drops a timestamp's logical part: a key reads back as another version"},
+	{Bug: "clone-drops-bounds", Checks: w1Check("C5", "C4"), Seeds: 50, Why: "an iterator's Clone drops its bounds: the clone reads past them"},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 

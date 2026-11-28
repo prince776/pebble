@@ -24,6 +24,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/dstcrdb"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
+	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/wal"
 	"github.com/prince776/go-dst-kit/dst"
@@ -102,6 +103,9 @@ type w1cfg struct {
 	// (cockroachkvs, via its mirror internal/dstcrdb): key k is version k%4 of roach key "r<k/4>", the bare
 	// key first, then three MVCC timestamps, newest first (w1Model.key).
 	crdbKeys bool
+	// bloom puts a bloom filter (10 bits a key) on every level's tables,
+	// for Get and SeekPrefixGE.
+	bloom bool
 
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
 }
@@ -138,6 +142,7 @@ func drawW1(seed uint64) w1cfg {
 		c.powerLoss = time.Duration(50+r.IntN(350)) * time.Millisecond
 	}
 	c.walLayout = []int{walNone, walNone, walOwnDisk, walFailover}[r.IntN(4)]
+	c.bloom = r.IntN(2) == 0
 	if c.crdbKeys = r.IntN(3) == 0; c.crdbKeys {
 		c.keys &^= 3 // whole roach keys, so a bound at a multiple of 4 is a bare key
 		if c.ingestBand > 0 {
@@ -193,6 +198,11 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 		EventListener:               el,
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
+	if c.bloom {
+		for i := range o.Levels {
+			o.Levels[i].TableFilterPolicy = func() TableFilterPolicy { return bloom.FilterPolicy(10) }
+		}
+	}
 	if c.crdbKeys {
 		o.Comparer = &dstcrdb.Comparer
 		o.KeySchema = dstcrdb.KeySchema.Name
@@ -339,6 +349,16 @@ func w1CRDBKey(i int) []byte {
 // key is key i in the run's key format (0 to cfg.keys: the last is the
 // upper bound of everything).
 func (m *w1Model) key(i int) []byte { return m.keyBytes[i] }
+
+// prefix is the range of keys sharing key k's prefix (the comparer's
+// Split): the key alone, or, for cockroachkvs keys, its roach key's four
+// versions.
+func (m *w1Model) prefix(k int) (int, int) {
+	if m.cfg.crdbKeys {
+		return k &^ 3, k&^3 + 4
+	}
+	return k, k + 1
+}
 
 // keyIndex is the index of key, if it is one of the run's keys below
 // cfg.keys.
@@ -771,8 +791,9 @@ func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
 // A move is one iterator call and what it returned: whether the iterator
 // was valid, and then its key and the write its value came from.
 type w1Move struct {
-	op    string // First, Last, SeekGE, SeekLT, Next, Prev
+	op    string // First, Last, SeekGE, SeekLT, SeekPrefixGE, Next, Prev; SetBounds, Clone (no result)
 	arg   int
+	arg2  int // SetBounds: the upper bound (arg the lower)
 	valid bool
 	key   int
 	id    uint32
@@ -780,8 +801,13 @@ type w1Move struct {
 
 func (mv w1Move) String() string {
 	op := mv.op
-	if mv.op == "SeekGE" || mv.op == "SeekLT" {
+	switch mv.op {
+	case "SeekGE", "SeekLT", "SeekPrefixGE":
 		op = fmt.Sprintf("%s(k%03d)", mv.op, mv.arg)
+	case "SetBounds":
+		return fmt.Sprintf("SetBounds(k%03d, k%03d)", mv.arg, mv.arg2)
+	case "Clone":
+		return "Clone"
 	}
 	if !mv.valid {
 		return op + "→-"
@@ -790,17 +816,41 @@ func (mv w1Move) String() string {
 }
 
 // modelMoves replays moves over state's keys in [lo, hi) and returns the
-// index of the first move whose result differs (-1: none).
-func modelMoves(state []uint32, lo, hi int, moves []w1Move) (int, w1Move) {
+// index of the first move whose result differs (-1: none). prefix is the
+// range of keys sharing key k's prefix (the comparer's Split), for
+// SeekPrefixGE: until the next absolute positioning, the iterator sees
+// only that prefix's keys.
+func modelMoves(state []uint32, lo, hi int, moves []w1Move, prefix func(k int) (int, int)) (int, w1Move) {
 	var keys []int
-	for k := lo; k < hi; k++ {
-		if state[k] != 0 {
-			keys = append(keys, k)
+	inBounds := func(from, to int) {
+		keys = keys[:0]
+		for k := max(lo, from); k < min(hi, to); k++ {
+			if state[k] != 0 {
+				keys = append(keys, k)
+			}
 		}
 	}
+	inBounds(lo, hi)
 	pos := -1
 	for i, mv := range moves {
 		switch mv.op {
+		case "SetBounds", "Clone", "First", "Last", "SeekGE", "SeekLT":
+			if mv.op == "SetBounds" {
+				lo, hi = mv.arg, mv.arg2
+			}
+			inBounds(lo, hi) // leaves prefix mode
+		case "SeekPrefixGE":
+			inBounds(prefix(mv.arg))
+		}
+		switch mv.op {
+		case "SetBounds", "Clone":
+			pos = -1
+			if want := (w1Move{op: mv.op, arg: mv.arg, arg2: mv.arg2}); want != mv {
+				return i, want
+			}
+			continue
+		case "SeekPrefixGE":
+			pos = sort.SearchInts(keys, max(mv.arg, lo))
 		case "First":
 			pos = 0
 		case "Last":
@@ -814,7 +864,7 @@ func modelMoves(state []uint32, lo, hi int, moves []w1Move) (int, w1Move) {
 		case "Prev":
 			pos = max(pos-1, -1)
 		}
-		want := w1Move{op: mv.op, arg: mv.arg}
+		want := w1Move{op: mv.op, arg: mv.arg, arg2: mv.arg2}
 		if pos >= 0 && pos < len(keys) {
 			want.valid, want.key, want.id = true, keys[pos], state[keys[pos]]
 		}
@@ -849,7 +899,8 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 	if err != nil {
 		return cands, err
 	}
-	defer it.Close()
+	defer func() { it.Close() }() // it may be a clone by then
+	lo0, hi0 := lo, hi            // the bounds the model replays from (SetBounds changes lo, hi)
 	var moves []w1Move
 	do := func(op string, arg int, ok bool) (bool, error) {
 		mv := w1Move{op: op, arg: arg, valid: ok}
@@ -896,7 +947,59 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 		s := lo + 1 + r.IntN(hi-lo)
 		valid, err = do("SeekLT", s, it.SeekLT(m.key(s)))
 	}
-	for steps := 0; err == nil && valid && steps < 64; steps++ {
+	for steps := 0; err == nil && steps < 64; steps++ {
+		// Now and then an absolute move: new bounds, a prefix seek (then
+		// Nexts within the prefix), or a clone; each ends positioned.
+		if x := r.IntN(12); x < 3 || !valid {
+			if x >= 3 && !valid {
+				break
+			}
+			switch x {
+			case 0: // SetBounds, then from the new bounds' end
+				nlo := from + r.IntN(to-from)
+				nhi := nlo + 1 + r.IntN(to-nlo)
+				it.SetBounds(m.key(nlo), m.key(nhi))
+				moves = append(moves, w1Move{op: "SetBounds", arg: nlo, arg2: nhi})
+				lo, hi = nlo, nhi
+				if reverse {
+					valid, err = do("Last", 0, it.Last())
+				} else {
+					valid, err = do("First", 0, it.First())
+				}
+			case 1: // SeekPrefixGE, Nexts in the prefix, then back to a SeekGE
+				s := lo + r.IntN(hi-lo)
+				ok, e := do("SeekPrefixGE", s, it.SeekPrefixGE(m.key(s)))
+				for n := 0; e == nil && ok && n < 6; n++ {
+					ok, e = do("Next", 0, it.Next())
+				}
+				if err = e; err != nil {
+					break
+				}
+				if reverse {
+					valid, err = do("SeekLT", s+1, it.SeekLT(m.key(s+1)))
+				} else {
+					valid, err = do("SeekGE", s, it.SeekGE(m.key(s)))
+				}
+			case 2: // Clone (unpositioned, the same view), then a seek
+				c, e := it.Clone(CloneOptions{})
+				if e != nil {
+					err = e
+					break
+				}
+				it.Close()
+				it = c
+				moves = append(moves, w1Move{op: "Clone"})
+				s := lo + r.IntN(hi-lo)
+				if reverse {
+					valid, err = do("SeekLT", s+1, it.SeekLT(m.key(s+1)))
+				} else {
+					valid, err = do("SeekGE", s, it.SeekGE(m.key(s)))
+				}
+			}
+			if err != nil || !valid {
+				break
+			}
+		}
 		k := moves[len(moves)-1].key
 		if r.IntN(8) == 0 { // C5: a step back and forth returns here
 			back, fwd := "Prev", "Next"
@@ -936,7 +1039,7 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 	var at int
 	var want w1Move
 	for _, c := range cands {
-		i, w := modelMoves(c, lo, hi, moves)
+		i, w := modelMoves(c, lo0, hi0, moves, m.prefix)
 		if i < 0 {
 			kept = append(kept, c)
 		} else {
