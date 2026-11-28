@@ -198,7 +198,7 @@ func TestFailedCheckpointMarkerLeaksNoFile(t *testing.T) {
 			dir := t.TempDir()
 			var armed atomic.Bool
 			inj := errorfs.InjectorFunc(func(op errorfs.Op) error {
-				if armed.Load() && strings.Contains(op.Path, "checkpoint") && strings.Contains(op.Path, marker) && op.Kind == errorfs.OpCreate {
+				if armed.Load() && filepath.Base(filepath.Dir(op.Path)) == "checkpoint" && strings.HasPrefix(filepath.Base(op.Path), marker) && op.Kind == errorfs.OpCreate {
 					return syscall.EIO
 				}
 				return nil
@@ -212,9 +212,11 @@ func TestFailedCheckpointMarkerLeaksNoFile(t *testing.T) {
 				t.Fatal(err)
 			}
 			armed.Store(true)
-			if err := d.Checkpoint(filepath.Join(dir, "checkpoint")); err == nil {
+			err = d.Checkpoint(filepath.Join(dir, "checkpoint"))
+			if err == nil {
 				t.Fatal("the checkpoint succeeded: the injected error didn't happen")
 			}
+			t.Logf("the checkpoint failed: %v", err)
 			armed.Store(false)
 			if err := d.Close(); err != nil {
 				t.Fatal(err)

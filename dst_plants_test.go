@@ -16,14 +16,19 @@ import (
 
 // knownFixes are the candidate fixes for findings so far (DST.md): the
 // plant sweeps run with them on, so that a failure is the plant's.
-const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error"
+const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error,checkpoint-close-markers-on-error"
 
 // w1Plants are W1's planted bugs (dsttest.Plants): each must be caught by
 // its own checks.
+// w1KnownF8b is a known base bug a plant's schedule reaches: F8's
+// second mechanism (DST.md 11.1), C14's referenced value size above the
+// value size after an excise and a compaction of one side. No fix.
+const w1KnownF8b = "F8's second mechanism (C14), a base bug with no fix"
+
 var w1Plants = []dsttest.Plant{
 	{Bug: "wal-sync-noop", Checks: w1Check("C1", "C3"), Seeds: 50, Why: "the WAL reports a sync it didn't do: synced writes are lost to a power loss (C1), or a hole in the WAL's middle is found as corruption (C3)"},
 	{Bug: "wal-drop-record", Checks: w1Check("C1", "C2", "C6"), Seeds: 50, Why: "a record never reaches the WAL while later ones do: a gap after a crash, or in a checkpoint's copy of the WAL"},
-	{Bug: "replay-past-corruption", Checks: w1Check("C1", "C2", "C6"), Seeds: 300, Why: "replay skips a bad chunk and goes on: later records without earlier ones"},
+	{Bug: "replay-past-corruption", Checks: w1Check("C1", "C2", "C6"), Seeds: 300, Why: "replay skips a bad chunk and goes on: later records without earlier ones", KnownBase: map[uint64]string{201: w1KnownF8b}},
 	{Bug: "replay-partial-batch", Checks: w1Check("C2", "C1"), Seeds: 50, Why: "replay applies part of a batch: no prefix (C2), or one that matches only below the durable floor (C1)"},
 	{Bug: "strict-tail", Checks: w1Check("C3"), Seeds: 50, Why: "a torn tail of the newest WAL is taken for corruption: Open fails"},
 	{Bug: "snapshot-off-by-one", Checks: w1Check("C4"), Seeds: 50, Why: "a snapshot reads one sequence number short: part of a batch"},
@@ -35,10 +40,10 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "close-leaks-delete-pacer", Checks: w1Check("C9"), Seeds: 50, Why: "Close leaves the deletion pacer's goroutine running"},
 	{Bug: "blob-liveness-size", Checks: w1Check("C10"), Seeds: 50, Why: "sstables record a wrong size for their live blob values: invisible to reads"},
 	{Bug: "fatalf-on-read-eio", Checks: w1Check("C11"), Seeds: 200, Why: "a read error in table stats stops the process"},
-	{Bug: "checkpoint-wal-unflushed", Checks: w1Check("C6"), Seeds: 300, Why: "a checkpoint's WAL copy keeps only the durable batches, and every ingest (#6255's shape): a crash's state, no prefix (the strict rule)"},
+	{Bug: "checkpoint-wal-unflushed", Checks: w1Check("C6"), Seeds: 300, Why: "a checkpoint's WAL copy keeps only the durable batches, and every ingest (#6255's shape): a crash's state, no prefix (the strict rule)", KnownBase: map[uint64]string{201: w1KnownF8b}},
 	{Bug: "checkpoint-leaks-options-file", Checks: w1Check("C13"), Seeds: 200, Why: "a checkpoint leaves the OPTIONS file it copied open (#6197's shape)"},
 	{Bug: "blob-metrics-double-count", Checks: w1Check("C14"), Seeds: 100, Why: "a new table's blob reference counts twice in BlobFiles.ReferencedValueSize"},
-	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
+	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop", KnownBase: map[uint64]string{104: w1KnownF8b}},
 }
 
 // TestDSTPlants shows each W1 check failing on its plant, for the right

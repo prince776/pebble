@@ -895,11 +895,31 @@ F4 fix, only seed 93 fails.
     lost.
   - Candidate fix (ours): after a nil seek, return the point iterator's
     error.
+- **F16 `checkpoint-close-markers-on-error` (fixed upstream after the
+  base by 4e40d1dc, "vfs: fix multiple bugs").** A Checkpoint whose
+  format-version or MANIFEST marker Move fails returns without closing the
+  marker, leaking its handle on the checkpoint directory. It showed up as
+  checkpoint-wal-unflushed seed 15 failing C13 ("files still open 1s after
+  Close: [ckpt-4]"); the plant only made the schedule. Upstream's fix is
+  ported behind the switch and is on in the sweeps.
+  `TestFailedCheckpointMarkerLeaksNoFile` (dst_f10_test.go) fails each
+  marker's create with EIO: on Pebble as it is, the checkpoint directory
+  stays open after Close; with the fix nothing does.
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
   by the excised sibling with its 14,304 estimate. That is the mechanism
   above, with no candidate fix.
+  The plant sweeps reach it too (replay-past-corruption and
+  checkpoint-wal-unflushed seed 201, background-no-backoff seed 104: B000109
+  referenced 1,427 exactly by a compaction output and 662 by an excised
+  sibling's estimate, 2,089 > 1,687). Those seeds are in the plants'
+  KnownBase (go-dst-kit 177e9e6): reported, not failed, and reported as
+  stale once they stop failing that way.
+- **Time bounds allow for a held-up machine.** C9 and C13's 1s after
+  Close, and C8's 60s for the quiet run, are extended by the time a disk
+  of the machine was stalled or the machine paused within them
+  (Machine.DiskStalls and Pauses; w1Held, TestW1HeldWithin).
 
 
 F7, F8, F9 and F11 come from checks designed after the benchmark and

@@ -9,10 +9,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/atomicfs"
+	"github.com/prince776/go-dst-kit/dsttest"
 )
 
 // dirSyncFailFS fails every directory fsync with EIO.
@@ -102,5 +104,38 @@ func TestW1RecoverAtSeqNumGap(t *testing.T) {
 	}
 	if _, err := model(true).recoverAt(got, 100, false); err == nil || !strings.Contains(err.Error(), "C1:") {
 		t.Fatalf("losing the batch between the recovered prefix and the floor gave %v, want C1", err)
+	}
+}
+
+// TestW1HeldWithin checks the allowance time-bounded checks make for a
+// held-up machine (C8, C9, C13). Fails if heldWithin counts time outside
+// the window, counts overlapping stalls twice, ignores a stall still on,
+// or counts anything for a window no stall touches.
+func TestW1HeldWithin(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	at := func(s float64) time.Time { return t0.Add(time.Duration(s * float64(time.Second))) }
+	iv := func(a, b float64) dsttest.Interval {
+		if b < 0 {
+			return dsttest.Interval{From: at(a)}
+		}
+		return dsttest.Interval{From: at(a), To: at(b)}
+	}
+	for _, c := range []struct {
+		name     string
+		ivs      []dsttest.Interval
+		from, to float64
+		want     float64
+	}{
+		{"none", nil, 0, 10, 0},
+		{"outside", []dsttest.Interval{iv(0, 1), iv(11, 12)}, 2, 10, 0},
+		{"clipped", []dsttest.Interval{iv(0, 3), iv(9, 20)}, 2, 10, 2},
+		{"overlapping once", []dsttest.Interval{iv(3, 6), iv(4, 8)}, 0, 10, 5},
+		{"still on", []dsttest.Interval{iv(7, -1)}, 0, 10, 3},
+		{"nested", []dsttest.Interval{iv(2, 9), iv(3, 4)}, 0, 10, 7},
+	} {
+		got := heldWithin(c.ivs, at(c.from), at(c.to))
+		if want := time.Duration(c.want * float64(time.Second)); got != want {
+			t.Errorf("%s: %v, want %v", c.name, got, want)
+		}
 	}
 }

@@ -309,6 +309,9 @@ func (d *DB) Checkpoint(
 		// the filesystem.
 		ckErr = versionMarker.Move(formatVers.String())
 		if ckErr != nil {
+			if dstbugs.Fix("checkpoint-close-markers-on-error") {
+				_ = versionMarker.Close() // upstream 4e40d1dc
+			}
 			return ckErr
 		}
 		ckErr = versionMarker.Close()
@@ -641,6 +644,9 @@ func (d *DB) writeCheckpointManifest(
 		}
 	}
 	if err := manifestMarker.Move(base.MakeFilename(base.FileTypeManifest, manifestFileNum)); err != nil {
+		if dstbugs.Fix("checkpoint-close-markers-on-error") {
+			_ = manifestMarker.Close() // upstream 4e40d1dc
+		}
 		return err
 	}
 	return manifestMarker.Close()

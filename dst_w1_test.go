@@ -1105,16 +1105,62 @@ func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, running i
 		}
 		return mach.OpenFiles()
 	}
-	for range 100 {
+	// 1s, plus the time the machine couldn't make progress in it (a disk
+	// stall, a pause): a goroutine blocked on a stalled fsync is late, not
+	// leaked.
+	start := w.Now()
+	for w.Since(start) < time.Second+w1Held(mach, start, w.Now()) {
 		if len(pebbleGoroutines(mach)) == 0 && len(open()) == 0 {
 			return nil
 		}
 		w.Sleep(10 * time.Millisecond)
 	}
+	if len(pebbleGoroutines(mach)) == 0 && len(open()) == 0 {
+		return nil
+	}
 	if g := pebbleGoroutines(mach); len(g) > 0 {
 		return fmt.Errorf("C9: %s: goroutines still running 1s after Close: %v", what, g)
 	}
 	return fmt.Errorf("C13: %s: files still open 1s after Close: %v", what, open())
+}
+
+// w1Held is how long, between from and to, the machine was held up: a
+// disk stalled or the machine paused (overlapping intervals counted once).
+// A time-bounded check allows for it, as raft's leadership bound does.
+func w1Held(mach *dsttest.Machine, from, to time.Time) time.Duration {
+	return heldWithin(append(mach.DiskStalls(), mach.Pauses()...), from, to)
+}
+
+// heldWithin is the length of [from, to) covered by the union of ivs; an
+// interval with a zero To is still open (it runs to to).
+func heldWithin(ivs []dsttest.Interval, from, to time.Time) time.Duration {
+	type span struct{ a, b time.Time }
+	var spans []span
+	for _, iv := range ivs {
+		a, b := iv.From, iv.To
+		if b.IsZero() || b.After(to) {
+			b = to
+		}
+		if a.Before(from) {
+			a = from
+		}
+		if b.After(a) {
+			spans = append(spans, span{a, b})
+		}
+	}
+	slices.SortFunc(spans, func(x, y span) int { return x.a.Compare(y.a) })
+	var total time.Duration
+	var end time.Time
+	for _, sp := range spans {
+		if sp.a.Before(end) {
+			sp.a = end
+		}
+		if sp.b.After(sp.a) {
+			total += sp.b.Sub(sp.a)
+			end = sp.b
+		}
+	}
+	return total
 }
 
 // w1CheckCkpt opens checkpoint ck and checks it holds a prefix of its
@@ -1726,12 +1772,20 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 		}
 		done.Send(nil)
 	})
+	// 60s, plus the time the machine was held up in it (none, as stalls
+	// end with the fault phase, unless that changes).
 	var err error
-	timedOut := false
-	dst.Select(w,
-		dst.OnRecv(done, func(e error, _ bool) { err = e }),
-		dst.OnRecv(w.After(60*time.Second), func(time.Time, bool) { timedOut = true }),
-	)
+	start, timedOut := w.Now(), true
+	for timedOut {
+		wait := start.Add(60*time.Second + w1Held(mach, start, w.Now())).Sub(w.Now())
+		if wait <= 0 {
+			break
+		}
+		dst.Select(w,
+			dst.OnRecv(done, func(e error, _ bool) { err, timedOut = e, false }),
+			dst.OnRecv(w.After(wait), func(time.Time, bool) {}),
+		)
+	}
 	if timedOut {
 		return errors.New("C8: quiet run: writes, a flush and a compaction didn't finish within 60s")
 	}
