@@ -1269,7 +1269,11 @@ func (i *Iterator) mergeNext(key InternalKey, valueMerger ValueMerger) {
 			if i.err != nil {
 				return
 			}
-			i.err = valueMerger.MergeOlder(iterValue)
+			if dstbugs.Bug("merge-older-wins") {
+				i.err = valueMerger.MergeNewer(iterValue)
+			} else {
+				i.err = valueMerger.MergeOlder(iterValue)
+			}
 			if i.err != nil {
 				return
 			}

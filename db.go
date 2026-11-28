@@ -425,6 +425,8 @@ type DB struct {
 			flushing bool
 			// Consecutive failed flushes (the background-backoff fix).
 			dstFlushErrs int
+			// Consecutive failed compactions (the same fix).
+			dstCompactErrs int
 			// The number of ongoing non-download compactions.
 			compactingCount int
 			// The number of calls to compact that have not yet finished. This is different

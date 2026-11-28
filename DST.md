@@ -1602,7 +1602,21 @@ some 3.5ms into a 3s phase.
   format-version marker. Open's own ratchet of a new DB still writes it.
   42 of 100 seeds caught it in its sweep: most by C16, and two by C3
   (tables of the lost format, in flushable ingests that Open can't load).
-- A 300-seed sweep with all fixes is clean. No new findings.
+- **A model fix: an ingest in flight may fail after it gets its sequence
+  number.** Later batches then publish past the gap. Readers' candidate
+  states (statesIn) now include the states without the in-flight ingest.
+  - Seed 130 had failed C4 with the background-no-backoff plant on: an
+    ingest got seq 1009, then failed with EIO.
+  - It is not a Pebble bug: the ingest returned its error, and nothing
+    that was acknowledged was lost.
+- **Known seeds shift.** F8b (C14) is now seed 185 under
+  replay-past-corruption, and 216 went stale in all three plants that
+  listed it. KnownBase reported both, as designed.
+- crdb-schema-drops-logical now also counts C7. A key read back as
+  another version fails the read-your-ingest check as well.
+- **Results:**
+  - The plant run passes (26 plants).
+  - The no-plant 300-seed sweep, with all fixes, is clean. No new findings.
 - The plant run passes. excise-ignores-efos seed 217 reaches F8's second
   mechanism: B000014 holds 1,148 bytes of values. A compaction output
   references 835 of them exactly, and an excised sibling estimates 574, so
@@ -1632,7 +1646,21 @@ some 3.5ms into a 3s phase.
   KnownBase.
 - readAll's "a key never written" and decode errors are now labelled C4.
   One was unlabelled, a failure of no check.
-- A 300-seed sweep with all fixes is clean. No new findings.
+- **A model fix: an ingest in flight may fail after it gets its sequence
+  number.** Later batches then publish past the gap. Readers' candidate
+  states (statesIn) now include the states without the in-flight ingest.
+  - Seed 130 had failed C4 with the background-no-backoff plant on: an
+    ingest got seq 1009, then failed with EIO.
+  - It is not a Pebble bug: the ingest returned its error, and nothing
+    that was acknowledged was lost.
+- **Known seeds shift.** F8b (C14) is now seed 185 under
+  replay-past-corruption, and 216 went stale in all three plants that
+  listed it. KnownBase reported both, as designed.
+- crdb-schema-drops-logical now also counts C7. A key read back as
+  another version fails the read-your-ingest check as well.
+- **Results:**
+  - The plant run passes (26 plants).
+  - The no-plant 300-seed sweep, with all fixes, is clean. No new findings.
 
 ## 22. Step 3, the workload: the read workload (as built)
 
@@ -1668,3 +1696,58 @@ some 3.5ms into a 3s phase.
   second mechanism. B000017 holds 18,087 bytes of values; a compaction
   output references all 18,087 exactly, and an excised sibling's estimate
   adds 8,523.
+
+## 23. Step 3, the workload: SingleDelete and Merge (as built)
+
+- **SingleDelete under its contract** (w1cfg.sdBand, half the seeds). The
+  bottom keys, a multiple of 4 and at least 4, form a band that only
+  writer 0 writes. It writes a Set when the key is absent in the model
+  and a SingleDelete when the key is present, so each SingleDelete meets
+  exactly one Set.
+  - Nothing else writes the band: other writers, ingests, the EFOS step's
+    write, the quiet run and the probe all start above it.
+  - After a band batch fails with a disk error (it may or may not be
+    applied), band writes stop for that boot.
+  - The model applies a SingleDelete ('x') as a delete.
+- **C17 "a SingleDelete meets exactly one Set"** fails on Pebble's
+  PossibleAPIMisuse event, IneffectualSingleDelete or
+  NondeterministicSingleDelete. Under W1's discipline neither should
+  happen.
+  - The event is judged at the next state check that passes: after a
+    recovery, and after the quiet run. A history that broke breaks the
+    discipline too, so C1 or C2 is the failure to report.
+  - C17 still catches what the state alone can't show. wal-drop-record
+    once dropped a SingleDelete between two Sets, so the recovered state
+    was a prefix but two Sets remained (seed 15). C17 is in that plant's
+    checks now.
+- **Merge** (w1cfg.merges, half the seeds): a third of the writers' sets
+  become Merges, under w1Merger, whose result is the newest operand. That
+  is order-sensitive and decodes as the write it came from. The model
+  applies a Merge ('m') as a Set. Coverage over 300 seeds: Merge in 137,
+  SingleDelete in 140.
+- **The F7 candidate fix (background-backoff) now covers compactions.**
+  A failed compaction waits 1ms, doubling to 1s, before it gives up its
+  slot, and a success resets the wait.
+  - Seed 231 failed C12: 44 compactions in 30ms on a full disk, #6139's
+    compaction half. The fix had covered flushes only.
+  - The background-no-backoff plant turns both off.
+- **Plants:**
+  - `merge-older-wins` (C4, C2, C7; 50 seeds): a forward merge takes
+    older operands as newer ones. 14 of 50.
+  - `singledel-keeps-set` (C4, C2, C17; 100 seeds): a compaction drops a
+    SingleDelete and keeps its Set. 38 of 100.
+- **A model fix: an ingest in flight may fail after it gets its sequence
+  number.** Later batches then publish past the gap. Readers' candidate
+  states (statesIn) now include the states without the in-flight ingest.
+  - Seed 130 had failed C4 with the background-no-backoff plant on: an
+    ingest got seq 1009, then failed with EIO.
+  - It is not a Pebble bug: the ingest returned its error, and nothing
+    that was acknowledged was lost.
+- **Known seeds shift.** F8b (C14) is now seed 185 under
+  replay-past-corruption, and 216 went stale in all three plants that
+  listed it. KnownBase reported both, as designed.
+- crdb-schema-drops-logical now also counts C7. A key read back as
+  another version fails the read-your-ingest check as well.
+- **Results:**
+  - The plant run passes (26 plants).
+  - The no-plant 300-seed sweep, with all fixes, is clean.

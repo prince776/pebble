@@ -931,6 +931,30 @@ sub('db.go', '''			// True when a flush is in progress.
 			// Consecutive failed flushes (the background-backoff fix).
 			dstFlushErrs int
 ''')
+# The same fix for compactions (handleCompactFailure's TODO): a failed
+# compaction waits before giving up its slot, 1ms doubling to 1s, so the
+# picker doesn't run it again at once; a success resets it.
+sub('compaction.go', '''			if compactErr != nil {
+				d.handleCompactFailure(c, compactErr)
+			}''', '''			if compactErr != nil {
+				d.handleCompactFailure(c, compactErr)
+				if dstbugs.Fix("background-backoff") && !dstbugs.Bug("background-no-backoff") {
+					d.mu.compact.dstCompactErrs++
+					delay := min(time.Second, time.Millisecond<<min(d.mu.compact.dstCompactErrs-1, 10))
+					d.mu.Unlock()
+					dstworld.Or(d.opts.World).Sleep(delay)
+					d.mu.Lock()
+				}
+			} else {
+				d.mu.compact.dstCompactErrs = 0
+			}''')
+sub('db.go', '''			// Consecutive failed flushes (the background-backoff fix).
+			dstFlushErrs int
+''', '''			// Consecutive failed flushes (the background-backoff fix).
+			dstFlushErrs int
+			// Consecutive failed compactions (the same fix).
+			dstCompactErrs int
+''')
 imports('compaction.go', DW, 'time')
 # C6 (strict) checkpoint-wal-unflushed: the checkpoint's WAL copy keeps
 # only the batches the harness's model holds durable (below
@@ -1716,6 +1740,41 @@ sub('snapshot.go', '''	if !es.db.equal(iter.Key(), key) {
 		return v, iter, nil
 	}
 	return iter.Value(), iter, nil''')
+
+# C4 merge-older-wins: a forward merge of a key's operands takes each older
+# operand as a newer one: the oldest wins, not the newest.
+sub('iterator.go', '''		case InternalKeyKindMerge:
+			// We've hit another Merge value. Merge with the existing value and
+			// continue looping.
+			var iterValue []byte
+			iterValue, _, i.err = i.iterKV.Value(nil)
+			if i.err != nil {
+				return
+			}
+			i.err = valueMerger.MergeOlder(iterValue)''', '''		case InternalKeyKindMerge:
+			// We've hit another Merge value. Merge with the existing value and
+			// continue looping.
+			var iterValue []byte
+			iterValue, _, i.err = i.iterKV.Value(nil)
+			if i.err != nil {
+				return
+			}
+			if dstbugs.Bug("merge-older-wins") {
+				i.err = valueMerger.MergeNewer(iterValue)
+			} else {
+				i.err = valueMerger.MergeOlder(iterValue)
+			}''')
+# C4 singledel-keeps-set: a compaction that finds a SingleDelete over its
+# Set drops the SingleDelete but keeps the Set: the key comes back.
+sub('internal/compact/iterator.go', '''		case base.InternalKeyKindSet, base.InternalKeyKindMerge:
+			// This SingleDelete deletes the Set/Merge, and we can now elide the
+			// SingleDel as well.''', '''		case base.InternalKeyKindSet, base.InternalKeyKindMerge:
+			if dstbugs.Bug("singledel-keeps-set") {
+				return false // the SingleDel is dropped; the Set is yielded next
+			}
+			// This SingleDelete deletes the Set/Merge, and we can now elide the
+			// SingleDel as well.''')
+imports('internal/compact/iterator.go', DB_)
 
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its

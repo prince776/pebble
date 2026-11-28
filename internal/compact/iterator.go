@@ -6,6 +6,7 @@ package compact
 
 import (
 	"encoding/binary"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"strconv"
 
@@ -1037,6 +1038,9 @@ func (i *Iter) singleDeleteNext() bool {
 			return true
 
 		case base.InternalKeyKindSet, base.InternalKeyKindMerge:
+			if dstbugs.Bug("singledel-keeps-set") {
+				return false // the SingleDel is dropped; the Set is yielded next
+			}
 			// This SingleDelete deletes the Set/Merge, and we can now elide the
 			// SingleDel as well. We advance past the Set and return false to
 			// indicate to the main compaction loop that we should NOT yield the

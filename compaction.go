@@ -2290,6 +2290,15 @@ func (d *DB) compact(c compaction, errChannel dst.Chan[error]) {
 			}
 			if compactErr != nil {
 				d.handleCompactFailure(c, compactErr)
+				if dstbugs.Fix("background-backoff") && !dstbugs.Bug("background-no-backoff") {
+					d.mu.compact.dstCompactErrs++
+					delay := min(time.Second, time.Millisecond<<min(d.mu.compact.dstCompactErrs-1, 10))
+					d.mu.Unlock()
+					dstworld.Or(d.opts.World).Sleep(delay)
+					d.mu.Lock()
+				}
+			} else {
+				d.mu.compact.dstCompactErrs = 0
 			}
 			if c.IsDownload() {
 				d.mu.compact.downloadingCount--

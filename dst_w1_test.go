@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -106,6 +107,15 @@ type w1cfg struct {
 	// bloom puts a bloom filter (10 bits a key) on every level's tables,
 	// for Get and SeekPrefixGE.
 	bloom bool
+	// sdBand is the number of bottom keys written only by SingleDelete's
+	// discipline (0: none): writer 0 alone writes them, a Set when the key
+	// is absent and a SingleDelete when it is present, so each SingleDelete
+	// meets exactly one Set (its contract). Nothing else writes them.
+	sdBand int
+	// merges makes a share of the writers' sets Merges, under a merger
+	// whose result is the newest operand (w1Merger): the model reads a
+	// Merge as a Set, and Pebble's merging must still pick the newest.
+	merges bool
 
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
 }
@@ -143,6 +153,10 @@ func drawW1(seed uint64) w1cfg {
 	}
 	c.walLayout = []int{walNone, walNone, walOwnDisk, walFailover}[r.IntN(4)]
 	c.bloom = r.IntN(2) == 0
+	if r.IntN(2) == 0 {
+		c.sdBand = max(4, c.keys/8) &^ 3 // whole roach keys under crdbKeys
+	}
+	c.merges = r.IntN(2) == 0
 	if c.crdbKeys = r.IntN(3) == 0; c.crdbKeys {
 		c.keys &^= 3 // whole roach keys, so a bound at a multiple of 4 is a bare key
 		if c.ingestBand > 0 {
@@ -198,6 +212,7 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 		EventListener:               el,
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
+	o.Merger = w1Merger
 	if c.bloom {
 		for i := range o.Levels {
 			o.Levels[i].TableFilterPolicy = func() TableFilterPolicy { return bloom.FilterPolicy(10) }
@@ -506,9 +521,9 @@ func (m *w1Model) sequenced() []*w1Batch {
 func apply(state []uint32, b *w1Batch) {
 	for _, op := range b.ops {
 		switch op.kind {
-		case 's':
+		case 's', 'm': // a Merge's result is its newest operand (w1Merger)
 			state[op.key] = op.id
-		case 'd':
+		case 'd', 'x': // 'x' a SingleDelete: it meets exactly one Set (sdBand)
 			state[op.key] = 0
 		case 'r':
 			for k := op.key; k < op.end; k++ {
@@ -532,9 +547,22 @@ func (m *w1Model) stateAt(s base.SeqNum) []uint32 {
 
 // statesIn returns the states at every batch boundary in [lo, hi] (and at
 // lo), each with the boundary it is at.
+//
+// An ingest in flight (sequenced, not acknowledged) may still fail, and a
+// failed one leaves its sequence number a gap that later batches publish
+// past: so the states without it are candidates too.
 func (m *w1Model) statesIn(lo, hi base.SeqNum) (states [][]uint32, at []base.SeqNum) {
-	state := make([]uint32, m.cfg.keys)
 	seq := m.sequenced()
+	states, at = statesOf(m.cfg.keys, seq, lo, hi)
+	if slices.ContainsFunc(seq, func(b *w1Batch) bool { return b.ingest && !b.acked }) {
+		s2, a2 := statesOf(m.cfg.keys, slices.DeleteFunc(slices.Clone(seq), func(b *w1Batch) bool { return b.ingest && !b.acked }), lo, hi)
+		states, at = append(states, s2...), append(at, a2...)
+	}
+	return states, at
+}
+
+func statesOf(n int, seq []*w1Batch, lo, hi base.SeqNum) (states [][]uint32, at []base.SeqNum) {
+	state := make([]uint32, n)
 	i := 0
 	for ; i < len(seq) && seq[i].seq < lo; i++ {
 		apply(state, seq[i])
@@ -715,7 +743,7 @@ func (m *w1Model) whoWrote(id uint32) string {
 	}
 	for _, b := range m.batches {
 		for _, op := range b.ops {
-			if op.kind == 's' && op.id == id {
+			if (op.kind == 's' || op.kind == 'm') && op.id == id {
 				return fmt.Sprintf("%d was written by %s, seq %d, acked %v", id, b.name, b.seq, b.acked)
 			}
 		}
@@ -1093,6 +1121,9 @@ type w1Events struct {
 	fail     func(format string, args ...any)
 	errTimes []time.Time
 
+	// sdMisuse is the first SingleDelete misuse Pebble reported (C17).
+	sdMisuse string
+
 	// sometimes (h.Sometimes) marks WAL failover's moves.
 	sometimes   func(string)
 	onSecondary bool
@@ -1125,6 +1156,15 @@ func (e *w1Events) backgroundError(err error) {
 	}
 }
 
+// sdCheck is C17, after a state check passed: no SingleDelete misuse
+// reported since the run began.
+func (e *w1Events) sdCheck() error {
+	if e.sdMisuse != "" {
+		return fmt.Errorf("C17: Pebble reported %s, but W1 keeps SingleDelete's contract", e.sdMisuse)
+	}
+	return nil
+}
+
 func (e *w1Events) listener() *EventListener {
 	return &EventListener{
 		FlushBegin:      func(FlushInfo) { e.flushing++ },
@@ -1133,6 +1173,15 @@ func (e *w1Events) listener() *EventListener {
 		CompactionEnd:   func(CompactionInfo) { e.compacting--; e.compactions++ },
 		ManifestCreated: func(ManifestCreateInfo) { e.manifests++ },
 		BackgroundError: e.backgroundError,
+		// C17: W1 keeps SingleDelete's contract (sdBand), so Pebble must
+		// never see a SingleDelete meet anything but its one Set. Judged at
+		// the next state check (sdCheck): a history that broke (C1, C2)
+		// breaks the discipline too, and that is the failure to report.
+		PossibleAPIMisuse: func(info PossibleAPIMisuseInfo) {
+			if e.sdMisuse == "" && (info.Kind == IneffectualSingleDelete || info.Kind == NondeterministicSingleDelete) {
+				e.sdMisuse = info.String()
+			}
+		},
 		WALCreated: func(info WALCreateInfo) {
 			if info.RecycledFileNum != 0 {
 				e.walRecycled++
@@ -1272,6 +1321,10 @@ func w1(h *dsttest.Harness) {
 			if ackedAfter < ackedBefore {
 				h.Sometimes("unsynced acknowledged writes lost")
 			}
+		}
+		if err := ev.sdCheck(); err != nil {
+			c.chk.failf(h, "after recovery (boot %d): %v", boots, err)
+			return
 		}
 		w.Logf("model: recovered the batches below %d (durable %d): %s", s, m.durable, m.describe(m.stateAt(s)))
 		// C6: the checkpoints taken before this crash open and hold what
@@ -1518,6 +1571,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	cur := d
 	nextIngest := 0
 	efos := snapshots && h.Feature(featEFOS)
+	sdStopped := false // band writes stop after a disk error (c.sdBand)
 	ratchets := h.Feature(featRatchet)
 	var excised [][2]int // the spans of the excises that returned, in order
 	var life dst.RWMutex // ops share it; a clean close and reopen takes it
@@ -1544,10 +1598,36 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			mb := &w1Batch{b: b}
 			var names []string
 			n := 1 + r.IntN(c.maxBatch)
+			bandBatch := wid == 0 && c.sdBand > 0 && !sdStopped && r.IntN(4) == 0
+			if bandBatch {
+				n = 0 // a SingleDelete-discipline batch instead
+				k := r.IntN(c.sdBand)
+				var err error
+				if m.stateAt(visible(cur))[k] != 0 {
+					mb.ops = append(mb.ops, w1Op{kind: 'x', key: k})
+					names = append(names, fmt.Sprintf("singledel k%03d", k))
+					err = b.SingleDelete(m.key(k), nil)
+					h.Sometimes("SingleDelete")
+				} else {
+					id := m.newValue(k, valueSize())
+					mb.ops = append(mb.ops, w1Op{kind: 's', key: k, id: id})
+					names = append(names, fmt.Sprintf("k%03d=%d", k, id))
+					err = b.Set(m.key(k), m.value(id), nil)
+				}
+				if err != nil {
+					fail("batch op: %v", err)
+				}
+			}
 			for range n {
-				k := r.IntN(c.keys - c.ingestBand)
+				k := c.sdBand + r.IntN(c.keys-c.ingestBand-c.sdBand)
 				var err error
 				switch x := r.IntN(20); {
+				case x < 14 && c.merges && r.IntN(3) == 0:
+					id := m.newValue(k, valueSize())
+					mb.ops = append(mb.ops, w1Op{kind: 'm', key: k, id: id})
+					names = append(names, fmt.Sprintf("merge k%03d=%d", k, id))
+					err = b.Merge(m.key(k), m.value(id), nil)
+					h.Sometimes("Merge")
 				case x < 14:
 					id := m.newValue(k, valueSize())
 					mb.ops = append(mb.ops, w1Op{kind: 's', key: k, id: id})
@@ -1596,6 +1676,11 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				b.Close()
 			case diskErr(err):
 				h.Sometimes("commit failed with a disk error")
+				if bandBatch {
+					// It may or may not be applied: no more band writes this
+					// boot, so a SingleDelete never meets two Sets.
+					sdStopped = true
+				}
 			default:
 				fail("%s: %v", mb.name, err)
 			}
@@ -1841,7 +1926,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	// withEFOS makes it an excise under an eventually file-only snapshot
 	// of its span, where the format allows.
 	ingestOnce := func(withEFOS bool) {
-		lo := r.IntN(c.keys)
+		lo := c.sdBand + r.IntN(c.keys-c.sdBand) // never the SingleDelete band
 		inBand := c.ingestBand > 0 && r.IntN(4) != 0
 		if inBand {
 			lo = c.keys - c.ingestBand + r.IntN(c.ingestBand)
@@ -1910,7 +1995,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			sp := [2]int{max(0, lo-1-r.IntN(4)), min(c.keys, hi+1+r.IntN(4))}
 			var outside []int
 			for k := sp[0]; k < sp[1]; k++ {
-				if k < lo || k >= hi {
+				if (k < lo || k >= hi) && k >= c.sdBand {
 					outside = append(outside, k)
 				}
 			}
@@ -2190,7 +2275,11 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	if failed {
 		return
 	}
-	done(w1Quiet(h, w, mach, m, cur, c))
+	err := w1Quiet(h, w, mach, m, cur, c)
+	if err == nil {
+		err = ev.sdCheck()
+	}
+	done(err)
 }
 
 // filterGet keeps the candidate states a Get's result agrees with; a
@@ -2254,7 +2343,8 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	}
 	done := dst.MakeChan[error](w, 1)
 	w.Go(func() {
-		for k := range min(c.keys, 10) {
+		for i := range min(c.keys-c.sdBand, 10) {
+			k := c.sdBand + i // never the SingleDelete band
 			b := d.NewBatch()
 			id := m.newValue(k, 64)
 			mb := &w1Batch{name: fmt.Sprintf("quiet k%03d=%d", k, id), ops: []w1Op{{kind: 's', key: k, id: id}}, b: b}
@@ -2324,10 +2414,11 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 		return err
 	}
 	b := d.NewBatch()
-	id := m.newValue(0, 64)
-	mb := &w1Batch{name: fmt.Sprintf("probe k000=%d", id), ops: []w1Op{{kind: 's', key: 0, id: id}}, b: b}
+	pk := c.sdBand // never the SingleDelete band
+	id := m.newValue(pk, 64)
+	mb := &w1Batch{name: fmt.Sprintf("probe k%03d=%d", pk, id), ops: []w1Op{{kind: 's', key: pk, id: id}}, b: b}
 	m.batches = append(m.batches, mb)
-	b.Set(m.key(0), m.value(id), nil)
+	b.Set(m.key(pk), m.value(id), nil)
 	if err := b.Commit(Sync); err != nil {
 		return fmt.Errorf("quiet run: synced probe: %v", err)
 	}
@@ -2335,6 +2426,24 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	m.markDurable(mb.seq + 1)
 	b.Close()
 	return nil
+}
+
+// w1Merger's Merge result is the newest operand: order-sensitive (merging
+// in the wrong order picks an older one), and a result the model decodes
+// as the write it came from.
+var w1Merger = &Merger{
+	Name: "w1.newest",
+	Merge: func(key, value []byte) (ValueMerger, error) {
+		return &w1Newest{v: slices.Clone(value)}, nil
+	},
+}
+
+type w1Newest struct{ v []byte }
+
+func (n *w1Newest) MergeNewer(value []byte) error { n.v = slices.Clone(value); return nil }
+func (n *w1Newest) MergeOlder(value []byte) error { return nil }
+func (n *w1Newest) Finish(includesBase bool) ([]byte, io.Closer, error) {
+	return n.v, nil, nil
 }
 
 // w1Faults are the faults W1 runs under: crashes (power loss and kills),
