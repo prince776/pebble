@@ -69,20 +69,11 @@ func TestTry(t *testing.T) {
 		attempts++
 		attemptsMu.Unlock()
 
-		{
-			var sel1 int
-			dst.Select(realworld.Default(),
-				dst.Default(func() { sel1 = 1 }),
-				dst.OnRecv(c, func(_ struct{}, _ bool) { sel1 = 2 }),
-			)
-			switch sel1 {
-			case 1:
-				return errors.New("timed out")
-			case 2:
-				return nil
-			default:
-				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-			}
+		if _, _, got := c.TryRecv(); got {
+			return nil
+		} else {
+			return errors.New("timed out")
+
 		}
 	})
 	require.NoError(t, err)
@@ -1722,16 +1713,16 @@ func TestMemtableIngestInversion(t *testing.T) {
 	breakLoop := false
 	for !breakLoop {
 		{
-			var sel2 int
-			var sel2v1 dst.Chan[struct{}]
+			var sel1 int
+			var sel1v1 dst.Chan[struct{}]
 			dst.Select(realworld.Default(),
-				dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel2 = 1; sel2v1 = v }),
-				dst.OnRecv(timeoutSem, func(_ time.Time, _ bool) { sel2 = 2 }),
-				dst.Default(func() { sel2 = 3 }),
+				dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel1 = 1; sel1v1 = v }),
+				dst.OnRecv(timeoutSem, func(_ time.Time, _ bool) { sel1 = 2 }),
+				dst.Default(func() { sel1 = 3 }),
 			)
-			switch sel2 {
+			switch sel1 {
 			case 1:
-				sem := sel2v1
+				sem := sel1v1
 				baseCompactionSem = sem
 				breakLoop = true
 			case 2:
@@ -1836,15 +1827,15 @@ func TestMemtableIngestInversion(t *testing.T) {
 	require.NoError(t, d.Set([]byte("g"), []byte("bar2"), nil))
 	_, _ = d.AsyncFlush()
 	{
-		var sel3 int
-		var sel3v1 dst.Chan[struct{}]
+		var sel2 int
+		var sel2v1 dst.Chan[struct{}]
 		dst.Select(realworld.Default(),
-			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel3 = 1; sel3v1 = v }),
-			dst.OnRecv(realworld.Default().After(channelTimeout), func(_ time.Time, _ bool) { sel3 = 2 }),
+			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel2 = 1; sel2v1 = v }),
+			dst.OnRecv(realworld.Default().After(channelTimeout), func(_ time.Time, _ bool) { sel2 = 2 }),
 		)
-		switch sel3 {
+		switch sel2 {
 		case 1:
-			sem := sel3v1
+			sem := sel2v1
 			flushSem = sem
 		case 2:
 			t.Fatal("did not get blocked on a flush")
@@ -1975,15 +1966,15 @@ func TestMemtableIngestInversion(t *testing.T) {
 	printLSM()
 
 	{
-		var sel4 int
-		var sel4v1 dst.Chan[struct{}]
+		var sel3 int
+		var sel3v1 dst.Chan[struct{}]
 		dst.Select(realworld.Default(),
-			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel4 = 1; sel4v1 = v }),
-			dst.OnRecv(realworld.Default().After(channelTimeout), func(_ time.Time, _ bool) { sel4 = 2 }),
+			dst.OnRecv(nextSem, func(v dst.Chan[struct{}], _ bool) { sel3 = 1; sel3v1 = v }),
+			dst.OnRecv(realworld.Default().After(channelTimeout), func(_ time.Time, _ bool) { sel3 = 2 }),
 		)
-		switch sel4 {
+		switch sel3 {
 		case 1:
-			sem := sel4v1
+			sem := sel3v1
 			intraL0Sem = sem
 		case 2:
 			t.Fatal("did not get blocked on an intra L0 compaction")
@@ -2368,12 +2359,12 @@ func TestElevateThresholdAfterWriteStallUnblocksStall(t *testing.T) {
 		timeout = time.Minute
 	}
 	{
-		var sel5 int
+		var sel4 int
 		dst.Select(realworld.Default(),
-			dst.OnRecv(realworld.Default().After(timeout), func(_ time.Time, _ bool) { sel5 = 1 }),
-			dst.OnRecv(done, func(_ struct{}, _ bool) { sel5 = 2 }),
+			dst.OnRecv(realworld.Default().After(timeout), func(_ time.Time, _ bool) { sel4 = 1 }),
+			dst.OnRecv(done, func(_ struct{}, _ bool) { sel4 = 2 }),
 		)
-		switch sel5 {
+		switch sel4 {
 		case 1:
 			t.Fatalf("write stall did not terminate")
 		case 2:

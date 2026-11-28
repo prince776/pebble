@@ -147,28 +147,17 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 		// Fast path: check if already initialized without involving ctx.Done()
 		// to avoid the allocation overhead of reading ctx.Done() in the common
 		// case where the value is already ready.
+		if _, _, got := v.initialized.TryRecv(); got {
+			return v
+		}
+		// Slow path: value is still initializing; wait with cancellation.
 		{
 			var sel1 int
 			dst.Select(dstworld.Or(s.world),
 				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel1 = 1 }),
-				dst.Default(func() { sel1 = 2 }),
+				dst.OnDone(ctx, func() { sel1 = 2 }),
 			)
 			switch sel1 {
-			case 1:
-				return v
-			case 2:
-			default:
-				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-			}
-		}
-		// Slow path: value is still initializing; wait with cancellation.
-		{
-			var sel2 int
-			dst.Select(dstworld.Or(s.world),
-				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel2 = 1 }),
-				dst.OnDone(ctx, func() { sel2 = 2 }),
-			)
-			switch sel2 {
 			case 1:
 				return v
 			case 2:
@@ -207,27 +196,16 @@ func (s *shard[K, V, InitOpts]) findOrCreateValue(
 		s.hits.Add(1)
 		s.mu.Unlock()
 		// Same fast/slow path as the read-lock hit above.
-		{
-			var sel3 int
-			dst.Select(dstworld.Or(s.world),
-				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel3 = 1 }),
-				dst.Default(func() { sel3 = 2 }),
-			)
-			switch sel3 {
-			case 1:
-				return v
-			case 2:
-			default:
-				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-			}
+		if _, _, got := v.initialized.TryRecv(); got {
+			return v
 		}
 		{
-			var sel4 int
+			var sel2 int
 			dst.Select(dstworld.Or(s.world),
-				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel4 = 1 }),
-				dst.OnDone(ctx, func() { sel4 = 2 }),
+				dst.OnRecv(v.initialized, func(_ struct{}, _ bool) { sel2 = 1 }),
+				dst.OnDone(ctx, func() { sel2 = 2 }),
 			)
-			switch sel4 {
+			switch sel2 {
 			case 1:
 				return v
 			case 2:

@@ -206,19 +206,7 @@ func (e *readEntry) waitForReadPermissionOrHandle(
 		if e.mu.ch != (dst.Chan[struct{}]{}) {
 			// Drain the channel, so that no one else mistakenly believes they
 			// should read.
-			{
-				var sel1 int
-				dst.Select(dstworld.Or(e.readShard.shard.world),
-					dst.OnRecv(e.mu.ch, func(_ struct{}, _ bool) { sel1 = 1 }),
-					dst.Default(func() { sel1 = 2 }),
-				)
-				switch sel1 {
-				case 1:
-				case 2:
-				default:
-					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-				}
-			}
+			e.mu.ch.TryRecv()
 		}
 		e.mu.readStart = dstworld.Or(e.readShard.shard.world).Now()
 	}
@@ -249,21 +237,21 @@ func (e *readEntry) waitForReadPermissionOrHandle(
 		ch := e.mu.ch
 		e.mu.Unlock()
 		{
-			var sel2 int
-			var sel2v2 struct{}
-			var sel2ok2 bool
+			var sel1 int
+			var sel1v2 struct{}
+			var sel1ok2 bool
 			dst.Select(dstworld.Or(e.readShard.shard.world),
-				dst.OnDone(ctx, func() { sel2 = 1 }),
-				dst.OnRecv(ch, func(v struct{}, ok bool) { sel2 = 2; sel2v2, sel2ok2 = v, ok }),
+				dst.OnDone(ctx, func() { sel1 = 1 }),
+				dst.OnRecv(ch, func(v struct{}, ok bool) { sel1 = 2; sel1v2, sel1ok2 = v, ok }),
 			)
-			switch sel2 {
+			switch sel1 {
 			case 1:
 				e.mu.RLock()
 				errorDuration = e.mu.errorDuration
 				e.mu.RUnlock()
 				return nil, errorDuration, ctx.Err()
 			case 2:
-				_, ok := sel2v2, sel2ok2
+				_, ok := sel1v2, sel1ok2
 				if !ok {
 					// Channel closed, so value was read.
 					e.mu.RLock()
@@ -352,19 +340,9 @@ func (e *readEntry) setReadError(err error) {
 	}
 	e.mu.isReading = false
 	if e.mu.ch != (dst.Chan[struct{}]{}) {
-		{
-			var sel3 int
-			dst.Select(dstworld.Or(e.readShard.shard.world),
-				dst.OnSend(e.mu.ch, struct{}{}, func() { sel3 = 1 }),
-				dst.Default(func() { sel3 = 2 }),
-			)
-			switch sel3 {
-			case 1:
-			case 2:
-				panic(errors.AssertionFailedf("channel is not empty"))
-			default:
-				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-			}
+		if e.mu.ch.TrySend(struct{}{}) {
+		} else {
+			panic(errors.AssertionFailedf("channel is not empty"))
 		}
 	}
 	e.mu.errorDuration += dstworld.Or(e.readShard.shard.world).Since(e.mu.readStart)

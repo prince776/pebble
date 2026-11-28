@@ -350,21 +350,10 @@ func (d *DB) makeEventuallyFileOnlySnapshot(keyRanges []KeyRange) *EventuallyFil
 // d.mu must be held when calling this method.
 func (es *EventuallyFileOnlySnapshot) transitionToFileOnlySnapshot(vers *manifest.Version) error {
 	es.mu.Lock()
-	{
-		var sel1 int
-		dst.Select(es.db.opts.World,
-			dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel1 = 1 }),
-			dst.Default(func() { sel1 = 2 }),
-		)
-		switch sel1 {
-		case 1:
-			vers.UnrefLocked()
-			es.mu.Unlock()
-			return ErrClosed
-		case 2:
-		default:
-			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-		}
+	if _, _, got := es.closed.TryRecv(); got {
+		vers.UnrefLocked()
+		es.mu.Unlock()
+		return ErrClosed
 	}
 	if es.mu.snap == nil {
 		es.mu.Unlock()
@@ -388,20 +377,10 @@ func (es *EventuallyFileOnlySnapshot) hasTransitioned() bool {
 }
 
 func (es *EventuallyFileOnlySnapshot) isClosed() bool {
-	{
-		var sel2 int
-		dst.Select(es.db.opts.World,
-			dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel2 = 1 }),
-			dst.Default(func() { sel2 = 2 }),
-		)
-		switch sel2 {
-		case 1:
-			return true
-		case 2:
-			return false
-		default:
-			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-		}
+	if _, _, got := es.closed.TryRecv(); got {
+		return true
+	} else {
+		return false
 	}
 }
 
@@ -417,13 +396,13 @@ func (es *EventuallyFileOnlySnapshot) waitForFlush(ctx context.Context, dur time
 	earliestUnflushedSeqNum := es.db.getEarliestUnflushedSeqNumLocked()
 	for earliestUnflushedSeqNum < es.seqNum {
 		{
-			var sel3 int
+			var sel1 int
 			dst.Select(es.db.opts.World,
-				dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel3 = 1 }),
-				dst.OnDone(ctx, func() { sel3 = 2 }),
-				dst.Default(func() { sel3 = 3 }),
+				dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel1 = 1 }),
+				dst.OnDone(ctx, func() { sel1 = 2 }),
+				dst.Default(func() { sel1 = 3 }),
 			)
-			switch sel3 {
+			switch sel1 {
 			case 1:
 				return ErrClosed
 			case 2:
@@ -534,19 +513,8 @@ func (es *EventuallyFileOnlySnapshot) NewIter(o *IterOptions) (*Iterator, error)
 func (es *EventuallyFileOnlySnapshot) NewIterWithContext(
 	ctx context.Context, o *IterOptions,
 ) (*Iterator, error) {
-	{
-		var sel4 int
-		dst.Select(es.db.opts.World,
-			dst.OnRecv(es.closed, func(_ struct{}, _ bool) { sel4 = 1 }),
-			dst.Default(func() { sel4 = 2 }),
-		)
-		switch sel4 {
-		case 1:
-			panic(ErrClosed)
-		case 2:
-		default:
-			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-		}
+	if _, _, got := es.closed.TryRecv(); got {
+		panic(ErrClosed)
 	}
 
 	es.mu.Lock()

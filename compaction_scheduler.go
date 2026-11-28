@@ -360,19 +360,7 @@ func (s *ConcurrencyLimitScheduler) UpdateGetAllowedWithoutPermission() {
 	s.mu.lastAllowedWithoutPermission = allowedWithoutPermission
 	s.mu.Unlock()
 	if tryGrant {
-		{
-			var sel1 int
-			dst.Select(dstworld.Or(s.world),
-				dst.OnSend(s.pokePeriodicGranterCh, struct{}{}, func() { sel1 = 1 }),
-				dst.Default(func() { sel1 = 2 }),
-			)
-			switch sel1 {
-			case 1:
-			case 2:
-			default:
-				panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-			}
-		}
+		s.pokePeriodicGranterCh.TrySend(struct{}{})
 	}
 }
 
@@ -425,13 +413,13 @@ func (s *ConcurrencyLimitScheduler) periodicGranter() {
 	ticker := s.ts.newTicker(100 * time.Millisecond)
 	for {
 		{
-			var sel2 int
+			var sel1 int
 			dst.Select(dstworld.Or(s.world),
-				dst.OnRecv(ticker.ch(), func(_ time.Time, _ bool) { sel2 = 1 }),
-				dst.OnRecv(s.pokePeriodicGranterCh, func(_ struct{}, _ bool) { sel2 = 2 }),
-				dst.OnRecv(s.stopPeriodicGranterCh, func(_ struct{}, _ bool) { sel2 = 3 }),
+				dst.OnRecv(ticker.ch(), func(_ time.Time, _ bool) { sel1 = 1 }),
+				dst.OnRecv(s.pokePeriodicGranterCh, func(_ struct{}, _ bool) { sel1 = 2 }),
+				dst.OnRecv(s.stopPeriodicGranterCh, func(_ struct{}, _ bool) { sel1 = 3 }),
 			)
-			switch sel2 {
+			switch sel1 {
 			case 1:
 				s.mu.Lock()
 				s.tryGrantLockedAndUnlock()

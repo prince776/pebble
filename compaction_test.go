@@ -1299,19 +1299,8 @@ func runCompactionTest(
 
 			// Wait until the manual compaction is queued.
 			err := try(100*time.Microsecond, 20*time.Second, func() error {
-				{
-					var sel1 int
-					dst.Select(realworld.Default(),
-						dst.OnRecv(ch, func(_ error, _ bool) { sel1 = 1 }),
-						dst.Default(func() { sel1 = 2 }),
-					)
-					switch sel1 {
-					case 1:
-						td.Fatalf(t, "manual compaction did not block for ongoing\n%s", s)
-					case 2:
-					default:
-						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-					}
+				if _, _, got := ch.TryRecv(); got {
+					td.Fatalf(t, "manual compaction did not block for ongoing\n%s", s)
 				}
 
 				d.mu.Lock()
@@ -1327,12 +1316,12 @@ func runCompactionTest(
 
 			// Make sure the manual compaction doesn't complete.
 			{
-				var sel2 int
+				var sel1 int
 				dst.Select(realworld.Default(),
-					dst.OnRecv(ch, func(_ error, _ bool) { sel2 = 1 }),
-					dst.OnRecv(realworld.Default().After(10*time.Millisecond), func(_ time.Time, _ bool) { sel2 = 2 }),
+					dst.OnRecv(ch, func(_ error, _ bool) { sel1 = 1 }),
+					dst.OnRecv(realworld.Default().After(10*time.Millisecond), func(_ time.Time, _ bool) { sel1 = 2 }),
 				)
-				switch sel2 {
+				switch sel1 {
 				case 1:
 					td.Fatalf(t, "manual compaction did not block for ongoing\n%s", s)
 				case 2:
@@ -1386,15 +1375,15 @@ func runCompactionTest(
 			var compDone bool
 			err := try(100*time.Microsecond, 20*time.Second, func() error {
 				{
-					var sel3 int
-					var sel3v1 error
+					var sel2 int
+					var sel2v1 error
 					dst.Select(realworld.Default(),
-						dst.OnRecv(ch, func(v error, _ bool) { sel3 = 1; sel3v1 = v }),
-						dst.Default(func() { sel3 = 2 }),
+						dst.OnRecv(ch, func(v error, _ bool) { sel2 = 1; sel2v1 = v }),
+						dst.Default(func() { sel2 = 2 }),
 					)
-					switch sel3 {
+					switch sel2 {
 					case 1:
-						compErr = sel3v1
+						compErr = sel2v1
 						// Unexpected, since compaction should be blocked.
 						compDone = true
 						return nil
@@ -2879,12 +2868,12 @@ func TestCompaction_UpdateVersionFails(t *testing.T) {
 				panic(err)
 			}
 			{
-				var sel4 int
+				var sel3 int
 				dst.Select(realworld.Default(),
-					dst.OnRecv(flushDone, func(_ struct{}, _ bool) { sel4 = 1 }),
-					dst.OnRecv(stopCh, func(_ struct{}, _ bool) { sel4 = 2 }),
+					dst.OnRecv(flushDone, func(_ struct{}, _ bool) { sel3 = 1 }),
+					dst.OnRecv(stopCh, func(_ struct{}, _ bool) { sel3 = 2 }),
 				)
-				switch sel4 {
+				switch sel3 {
 				case 1:
 				case 2:
 				default:
@@ -3029,12 +3018,12 @@ func TestSharedObjectDeletePacing(t *testing.T) {
 	})
 
 	{
-		var sel5 int
+		var sel4 int
 		dst.Select(realworld.Default(),
-			dst.OnRecv(realworld.Default().After(60*time.Second), func(_ time.Time, _ bool) { sel5 = 1 }),
-			dst.OnRecv(done, func(_ struct{}, _ bool) { sel5 = 2 }),
+			dst.OnRecv(realworld.Default().After(60*time.Second), func(_ time.Time, _ bool) { sel4 = 1 }),
+			dst.OnRecv(done, func(_ struct{}, _ bool) { sel4 = 2 }),
 		)
-		switch sel5 {
+		switch sel4 {
 		case 1:
 			// Don't close the DB in this case (the goroutine above might panic).
 			t.Fatalf("compaction timed out, possibly due to incorrect deletion pacing")

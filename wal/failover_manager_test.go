@@ -111,19 +111,9 @@ func (m *manualTime) advance(duration time.Duration) {
 	for e := m.mu.tickers.Front(); e != nil; e = e.Next() {
 		t := e.Value.(*manualTicker)
 		for !t.nextTick.After(now) {
-			{
-				var sel1 int
-				dst.Select(realworld.Default(),
-					dst.OnSend(t.channel, t.nextTick, func() { sel1 = 1 }),
-					dst.Default(func() { sel1 = 2 }),
-				)
-				switch sel1 {
-				case 1:
-				case 2:
-					panic("ticker channel full")
-				default:
-					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-				}
+			if t.channel.TrySend(t.nextTick) {
+			} else {
+				panic("ticker channel full")
 			}
 			t.nextTick = t.nextTick.Add(t.duration)
 		}
@@ -154,12 +144,12 @@ func (t *manualTicker) reset(duration time.Duration) {
 loop:
 	for {
 		{
-			var sel2 int
+			var sel1 int
 			dst.Select(realworld.Default(),
-				dst.OnRecv(t.channel, func(_ time.Time, _ bool) { sel2 = 1 }),
-				dst.Default(func() { sel2 = 2 }),
+				dst.OnRecv(t.channel, func(_ time.Time, _ bool) { sel1 = 1 }),
+				dst.Default(func() { sel1 = 2 }),
 			)
-			switch sel2 {
+			switch sel1 {
 			case 1:
 			case 2:
 				break loop
@@ -575,12 +565,12 @@ func TestManagerFailover(t *testing.T) {
 func sendWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch dst.Chan[struct{}]) {
 	timer := realworld.Default().NewTimer(20 * time.Second)
 	{
-		var sel3 int
+		var sel2 int
 		dst.Select(realworld.Default(),
-			dst.OnSend(ch, struct{}{}, func() { sel3 = 1 }),
-			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel3 = 2 }),
+			dst.OnSend(ch, struct{}{}, func() { sel2 = 1 }),
+			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel2 = 2 }),
 		)
-		switch sel3 {
+		switch sel2 {
 		case 1:
 			timer.Stop()
 		case 2:
@@ -594,12 +584,12 @@ func sendWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch 
 func recvWithDeadline(t *testing.T, td *datadriven.TestData, waitStr string, ch dst.Chan[struct{}]) {
 	timer := realworld.Default().NewTimer(20 * time.Second)
 	{
-		var sel4 int
+		var sel3 int
 		dst.Select(realworld.Default(),
-			dst.OnRecv(ch, func(_ struct{}, _ bool) { sel4 = 1 }),
-			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel4 = 2 }),
+			dst.OnRecv(ch, func(_ struct{}, _ bool) { sel3 = 1 }),
+			dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel3 = 2 }),
 		)
-		switch sel4 {
+		switch sel3 {
 		case 1:
 			timer.Stop()
 		case 2:

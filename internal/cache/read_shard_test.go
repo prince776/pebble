@@ -17,6 +17,7 @@ import (
 	"github.com/cockroachdb/datadriven"
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/realworld"
 	"github.com/stretchr/testify/require"
@@ -57,7 +58,7 @@ func (r *testReader) getAsync(shard *shard) *string {
 		return &str
 	}
 	r.re = re
-	realworld.Default().Go(func() {
+	dstworld.Or(shard.world).Go(func() {
 		v, _, err := re.waitForReadPermissionOrHandle(r.ctx)
 
 		r.mu.Lock()

@@ -167,19 +167,9 @@ func TestFailoverWriter(t *testing.T) {
 		resetStateAfterClose := func(t *testing.T) {
 			done := false
 			for !done {
-				{
-					var sel1 int
-					dst.Select(realworld.Default(),
-						dst.OnRecv(queueSemChan, func(_ struct{}, _ bool) { sel1 = 1 }),
-						dst.Default(func() { sel1 = 2 }),
-					)
-					switch sel1 {
-					case 1:
-					case 2:
-						done = true
-					default:
-						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-					}
+				if _, _, got := queueSemChan.TryRecv(); got {
+				} else {
+					done = true
 				}
 			}
 			syncs = nil

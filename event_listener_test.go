@@ -281,19 +281,7 @@ func TestWriteStallEvents(t *testing.T) {
 				},
 				WriteStallEnd: func() {
 					log.Infof("%s", writeStallEnd)
-					{
-						var sel1 int
-						dst.Select(realworld.Default(),
-							dst.OnSend(stallEnded, struct{}{}, func() { sel1 = 1 }),
-							dst.Default(func() { sel1 = 2 }),
-						)
-						switch sel1 {
-						case 1:
-						case 2:
-						default:
-							panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-						}
-					}
+					stallEnded.TrySend(struct{}{})
 				},
 			}
 			d, err := Open("db", &Options{

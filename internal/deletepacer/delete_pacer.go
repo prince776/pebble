@@ -129,19 +129,7 @@ func (dp *DeletePacer) Close() {
 	dp.mu.Lock()
 	dp.mu.closed = true
 	dp.mu.Unlock()
-	{
-		var sel1 int
-		dst.Select(dstworld.Or(dp.world),
-			dst.OnSend(dp.notifyCh, struct{}{}, func() { sel1 = 1 }),
-			dst.Default(func() { sel1 = 2 }),
-		)
-		switch sel1 {
-		case 1:
-		case 2:
-		default:
-			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-		}
-	}
+	dp.notifyCh.TrySend(struct{}{})
 	dp.waitGroup.Wait()
 }
 
@@ -206,12 +194,12 @@ func (dp *DeletePacer) mainLoop() {
 			waitTime = min(waitTime, 10*time.Second)
 			timer.Reset(waitTime)
 			{
-				var sel2 int
+				var sel1 int
 				dst.Select(dstworld.Or(dp.world),
-					dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel2 = 1 }),
-					dst.OnRecv(dp.notifyCh, func(_ struct{}, _ bool) { sel2 = 2 }),
+					dst.OnRecv(timer.C, func(_ time.Time, _ bool) { sel1 = 1 }),
+					dst.OnRecv(dp.notifyCh, func(_ struct{}, _ bool) { sel1 = 2 }),
 				)
-				switch sel2 {
+				switch sel1 {
 				case 1:
 				case 2:
 					timer.Stop()
@@ -268,19 +256,7 @@ func (dp *DeletePacer) Enqueue(jobID int, files ...ObsoleteFile) {
 			JobID:        jobID,
 		})
 	}
-	{
-		var sel3 int
-		dst.Select(dstworld.Or(dp.world),
-			dst.OnSend(dp.notifyCh, struct{}{}, func() { sel3 = 1 }),
-			dst.Default(func() { sel3 = 2 }),
-		)
-		switch sel3 {
-		case 1:
-		case 2:
-		default:
-			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-		}
-	}
+	dp.notifyCh.TrySend(struct{}{})
 }
 
 // Metrics returns the current metrics.

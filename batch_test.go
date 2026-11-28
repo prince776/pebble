@@ -1413,20 +1413,10 @@ func TestBatchCommitStats(t *testing.T) {
 			commitSemaphoreReserved := 0
 			done := false
 			for !done {
-				{
-					var sel1 int
-					dst.Select(realworld.Default(),
-						dst.OnSend(commitPipeline.commitQueueSem, struct{}{}, func() { sel1 = 1 }),
-						dst.Default(func() { sel1 = 2 }),
-					)
-					switch sel1 {
-					case 1:
-						commitSemaphoreReserved++
-					case 2:
-						done = true
-					default:
-						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-					}
+				if commitPipeline.commitQueueSem.TrySend(struct{}{}) {
+					commitSemaphoreReserved++
+				} else {
+					done = true
 				}
 				if done {
 					break

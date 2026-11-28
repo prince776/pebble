@@ -588,7 +588,7 @@ func runBuildRemoteCmd(td *datadriven.TestData, d *DB, storage remote.Storage) e
 	// Use d.TableFormat() here and downgrade after, if necessary. This ensures
 	// that all fields are set.
 	writeOpts := d.opts.MakeWriterOptions(0 /* level */, d.TableFormat())
-	if realworld.Default().Rand().IntN(4) == 0 {
+	if d.opts.World.Rand().IntN(4) == 0 {
 		// If block size is not specified (in which case these fields will be
 		// overridden by ParseWriterOptions), force two-level indexes some of the
 		// time.
@@ -798,7 +798,7 @@ func runCompactCmdFn(
 func runCompactCmd(t *testing.T, td *datadriven.TestData, d *DB) error {
 	ctx := context.Background()
 	// Set up a 1-minute deadline to detect stuck compactions.
-	ctx, cancelFn := dst.WithDeadline(realworld.Default(), ctx, realworld.Default().Now().Add(time.Minute))
+	ctx, cancelFn := dst.WithDeadline(d.opts.World, ctx, d.opts.World.Now().Add(time.Minute))
 	defer cancelFn()
 	compactFunc := runCompactCmdFn(ctx, t, td, d)
 	err := compactFunc()

@@ -348,39 +348,27 @@ func (d *DB) tryLaunchDownloadCompaction(
 		b := &download.bookmarks[i]
 		if b.downloadDoneCh != (dst.Chan[error]{}) {
 			// First check if the compaction we launched completed.
-			{
-				var sel2 int
-				var sel2v1 error
-				dst.Select(d.opts.World,
-					dst.OnRecv(b.downloadDoneCh, func(v error, _ bool) { sel2 = 1; sel2v1 = v }),
-					dst.Default(func() { sel2 = 2 }),
-				)
-				switch sel2 {
-				case 1:
-					compactionErr := sel2v1
-					if compactionErr != nil && !errors.Is(compactionErr, ErrCancelledCompaction) {
-						download.taskCompletedChan.Send(compactionErr)
-						return downloadTaskCompleted
-					}
-					b.downloadDoneCh = (dst.Chan[error]{})
-
-					// Even if the compaction finished without an error, we still want to
-					// check the rest of the bookmark range for external files.
-					//
-					// For example, say that we encounter a file ["a", "f"] and start a
-					// download (creating a bookmark). Then that file gets excised into new
-					// files ["a", "b"] and ["e", "f"] and the excise causes the download
-					// compaction to be cancelled. We will start another download compaction
-					// for ["a", "c"]; once that is complete, we still need to look at the
-					// rest of the bookmark range (i.e. up to "f") to discover the
-					// ["e", "f"] file.
-
-				case 2:
-					// The compaction is still running, go to the next bookmark.
-					continue
-				default:
-					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
+			if compactionErr, _, got := b.downloadDoneCh.TryRecv(); got {
+				if compactionErr != nil && !errors.Is(compactionErr, ErrCancelledCompaction) {
+					download.taskCompletedChan.Send(compactionErr)
+					return downloadTaskCompleted
 				}
+				b.downloadDoneCh = (dst.Chan[error]{})
+
+				// Even if the compaction finished without an error, we still want to
+				// check the rest of the bookmark range for external files.
+				//
+				// For example, say that we encounter a file ["a", "f"] and start a
+				// download (creating a bookmark). Then that file gets excised into new
+				// files ["a", "b"] and ["e", "f"] and the excise causes the download
+				// compaction to be cancelled. We will start another download compaction
+				// for ["a", "c"]; once that is complete, we still need to look at the
+				// rest of the bookmark range (i.e. up to "f") to discover the
+				// ["e", "f"] file.
+
+			} else {
+				// The compaction is still running, go to the next bookmark.
+				continue
 			}
 		}
 

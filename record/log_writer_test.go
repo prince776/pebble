@@ -661,19 +661,8 @@ func TestSyncRecordGeneralized(t *testing.T) {
 	offset, err = w.SyncRecordGeneralized([]byte("world"), &PendingSyncIndex{Index: NoSyncIndex})
 	require.NoError(t, err)
 	realworld.Default().Sleep(5 * time.Millisecond)
-	{
-		var sel1 int
-		dst.Select(realworld.Default(),
-			dst.OnRecv(cbChan, func(_ struct{}, _ bool) { sel1 = 1 }),
-			dst.Default(func() { sel1 = 2 }),
-		)
-		switch sel1 {
-		case 1:
-			t.Fatalf("should not sync")
-		case 2:
-		default:
-			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-		}
+	if _, _, got := cbChan.TryRecv(); got {
+		t.Fatalf("should not sync")
 	}
 	if f.writePos.Load() == offset {
 		require.NotEqual(t, f.writePos.Load(), f.syncPos.Load())
@@ -727,19 +716,8 @@ func TestSyncRecordGeneralizedWithCloseError(t *testing.T) {
 	offset, err = w.SyncRecordGeneralized([]byte("world"), &PendingSyncIndex{Index: NoSyncIndex})
 	require.NoError(t, err)
 	realworld.Default().Sleep(5 * time.Millisecond)
-	{
-		var sel2 int
-		dst.Select(realworld.Default(),
-			dst.OnRecv(cbChan, func(_ struct{}, _ bool) { sel2 = 1 }),
-			dst.Default(func() { sel2 = 2 }),
-		)
-		switch sel2 {
-		case 1:
-			t.Fatalf("should not sync")
-		case 2:
-		default:
-			panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-		}
+	if _, _, got := cbChan.TryRecv(); got {
+		t.Fatalf("should not sync")
 	}
 	if f.writePos.Load() == offset {
 		require.NotEqual(t, f.writePos.Load(), f.syncPos.Load())

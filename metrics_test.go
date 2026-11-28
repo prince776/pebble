@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/cockroachdb/errors"
 	"math/rand/v2"
 	"runtime"
 	"strconv"
@@ -690,19 +689,8 @@ func TestMetricsWALBytesWrittenMonotonicity(t *testing.T) {
 
 			buf := make([]byte, ks.MaxLen())
 			for i := 0; ; i++ {
-				{
-					var sel1 int
-					dst.Select(realworld.Default(),
-						dst.OnRecv(stopCh, func(_ struct{}, _ bool) { sel1 = 1 }),
-						dst.Default(func() { sel1 = 2 }),
-					)
-					switch sel1 {
-					case 1:
-						return
-					case 2:
-					default:
-						panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-					}
+				if _, _, got := stopCh.TryRecv(); got {
+					return
 				}
 				n := testkeys.WriteKey(buf, ks, uint64(i)%ks.Count())
 				require.NoError(t, d.Set(buf[:n], data, NoSync))
@@ -715,19 +703,8 @@ func TestMetricsWALBytesWrittenMonotonicity(t *testing.T) {
 		abort := realworld.Default().After(time.Second)
 		var prevWALBytesWritten uint64
 		for {
-			{
-				var sel2 int
-				dst.Select(realworld.Default(),
-					dst.OnRecv(abort, func(_ time.Time, _ bool) { sel2 = 1 }),
-					dst.Default(func() { sel2 = 2 }),
-				)
-				switch sel2 {
-				case 1:
-					return
-				case 2:
-				default:
-					panic(errors.AssertionFailedf("dstmigrate: no select case ran"))
-				}
+			if _, _, got := abort.TryRecv(); got {
+				return
 			}
 
 			m := d.Metrics()
