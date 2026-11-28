@@ -11,6 +11,7 @@
 package pebble
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -23,12 +24,28 @@ import (
 	"github.com/cockroachdb/pebble/wal"
 )
 
-// TestFailoverRecoversAfterBothDirsFail checks that WAL failover makes
-// progress again once its directories work again. Fails if a synced
-// commit made while every WAL create, write and sync failed (both disks
-// full, say) is still blocked 10s after the errors stop: the monitor stops
-// switching on the primary once the secondary has failed twice for the
-// current writer, and the primary's writer, with its error, never writes.
+// f21Logger records Fatalf instead of exiting.
+type f21Logger struct {
+	fatal chan string
+}
+
+func (l f21Logger) Infof(string, ...any)  {}
+func (l f21Logger) Errorf(string, ...any) {}
+func (l f21Logger) Fatalf(format string, args ...any) {
+	select {
+	case l.fatal <- fmt.Sprintf(format, args...):
+	default:
+	}
+}
+
+// TestFailoverRecoversAfterBothDirsFail checks that a WAL failover whose
+// directories both fail either makes progress once they work again or
+// stops the process (Fatalf), as the standalone WAL does on a write error.
+// Fails if a synced commit made while every WAL create, write and sync
+// failed (both disks full, say) is still blocked 10s after the errors
+// stop, with no Fatalf: the monitor stops switching on the primary once
+// the secondary has failed twice for the current writer, and the
+// primary's writer, with its error, never writes again.
 func TestFailoverRecoversAfterBothDirsFail(t *testing.T) {
 	dir := t.TempDir()
 	var armed atomic.Bool
@@ -43,8 +60,10 @@ func TestFailoverRecoversAfterBothDirsFail(t *testing.T) {
 		return nil
 	})
 	fs := errorfs.Wrap(vfs.Default, inj)
+	logger := f21Logger{fatal: make(chan string, 1)}
 	d, err := Open(filepath.Join(dir, "db"), &Options{
-		FS: fs,
+		FS:     fs,
+		Logger: logger,
 		WALFailover: &WALFailoverOptions{
 			Secondary: wal.Dir{FS: fs, Dirname: filepath.Join(dir, "secondary")},
 			FailoverOptions: wal.FailoverOptions{
@@ -67,6 +86,8 @@ func TestFailoverRecoversAfterBothDirsFail(t *testing.T) {
 	case err := <-done:
 		t.Logf("the commit returned: %v", err)
 		d.Close()
+	case msg := <-logger.fatal:
+		t.Logf("the process stopped: %s", msg) // the DB is left as a stopped process leaves it
 	case <-time.After(10 * time.Second):
 		t.Fatal("a synced commit made while both WAL dirs failed is still blocked 10s after they work again")
 	}

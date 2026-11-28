@@ -307,6 +307,7 @@ type failoverMonitorOptions struct {
 
 	FailoverOptions
 	stopper *stopper
+	logger  base.Logger // for F21's fail-stop (nil: none)
 }
 
 // failoverMonitor monitors the latency and error observed by the
@@ -489,16 +490,11 @@ func (m *failoverMonitor) monitorLoop(shouldQuiesce dst.Chan[struct{}]) {
 						}
 					}
 				}
-				if !switchDir && writerErr != nil && failoverEnabled && dirIndex == primaryDirIndex &&
-					dstbugs.Fix("failover-retries-errored-primary") {
-					// Not switching to the secondary, which failed too often,
-					// but the primary's writer failed: retry the primary.
-					lastWriter.errorCounts[primaryDirIndex]++
-					m.mu.Lock()
-					if m.mu.writer != nil {
-						_ = m.mu.writer.switchToNewDir(m.opts.dirs[primaryDirIndex])
-					}
-					m.mu.Unlock()
+				if !switchDir && writerErr != nil && m.opts.logger != nil && dstbugs.Fix("failover-fail-stops-when-stuck") {
+					// A writer with an error never writes again, and there
+					// is no switch: fail-stop, as the standalone WAL does on a
+					// write error, rather than block every commit forever.
+					m.opts.logger.Fatalf("pebble: WAL %s failed and failover won't switch: %v", m.opts.dirs[dirIndex].Dirname, writerErr)
 				}
 				if switchDir {
 					lastWriter.numSwitches++
@@ -521,7 +517,12 @@ func (m *failoverMonitor) monitorLoop(shouldQuiesce dst.Chan[struct{}]) {
 						m.mu.lastFailBackTime = now
 					}
 					if m.mu.writer != nil {
-						_ = m.mu.writer.switchToNewDir(dir)
+						if err := m.mu.writer.switchToNewDir(dir); err != nil && writerErr != nil && m.opts.logger != nil &&
+							dstbugs.Fix("failover-fail-stops-when-stuck") {
+							m.mu.Unlock()
+							m.opts.logger.Fatalf("pebble: WAL %s failed and failover can't switch: %v (%v)", m.opts.dirs[1-dirIndex].Dirname, writerErr, err)
+							continue
+						}
 					}
 					m.mu.Unlock()
 				}
@@ -643,6 +644,7 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 		dirs:            dirs,
 		FailoverOptions: o.FailoverOptions,
 		stopper:         stopper,
+		logger:          o.Logger,
 	}
 	monitor := newFailoverMonitor(fmOpts)
 	*wm = failoverManager{

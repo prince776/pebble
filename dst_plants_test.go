@@ -16,7 +16,7 @@ import (
 
 // knownFixes are the candidate fixes for findings so far (DST.md): the
 // plant sweeps run with them on, so that a failure is the plant's.
-const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error,checkpoint-close-markers-on-error,marker-durable-before-removing-old,efos-wait-honors-context,checkpoint-drops-wal-dir,failover-init-closes-on-error"
+const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error,checkpoint-close-markers-on-error,marker-durable-before-removing-old,efos-wait-honors-context,checkpoint-drops-wal-dir,failover-init-closes-on-error,failover-fail-stops-when-stuck"
 
 // w1Plants are W1's planted bugs (dsttest.Plants): each must be caught by
 // its own checks.
@@ -44,6 +44,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "checkpoint-leaks-options-file", Checks: w1Check("C13"), Seeds: 200, Why: "a checkpoint leaves the OPTIONS file it copied open (#6197's shape)"},
 	{Bug: "blob-metrics-double-count", Checks: w1Check("C14"), Seeds: 100, Why: "a new table's blob reference counts twice in BlobFiles.ReferencedValueSize"},
 	{Bug: "excise-ignores-efos", Checks: w1Check("C4"), Seeds: 300, Why: "an excise doesn't make an overlapping eventually file-only snapshot file-only first: the snapshot then reads a version the excise has cut"},
+	{Bug: "recovery-skips-wal-secondary", Checks: w1Check("C1", "C2"), Seeds: 300, Why: "recovery doesn't read the WAL failover secondary: what failover wrote there is lost, or leaves a gap, after a crash"},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 

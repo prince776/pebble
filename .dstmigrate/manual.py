@@ -1619,5 +1619,12 @@ sub('wal/failover_manager.go', '''					if m.mu.writer != nil {
 					}
 					m.mu.Unlock()''')
 
+# C1/C2 recovery-skips-wal-secondary: recovery reads the WALs of the primary
+# and the recovery dirs but not the failover secondary: what failover wrote
+# there is lost (or leaves a gap) after a crash.
+sub('open.go', '''	dirs := []wal.Dir{d.WALPrimary}
+	if d.WALSecondary.Dirname != "" {''', '''	dirs := []wal.Dir{d.WALPrimary}
+	if d.WALSecondary.Dirname != "" && !dstbugs.Bug("recovery-skips-wal-secondary") {''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
