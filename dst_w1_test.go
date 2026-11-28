@@ -53,7 +53,10 @@ import (
 //   - C10: Pebble's own assertions (this runs with the invariants tag) and
 //     CheckLevels after every Open.
 //   - C11: a Fatalf is a fail-stop only on an injected disk error in the
-//     WAL or MANIFEST write path; any other fails the seed.
+//     WAL or MANIFEST write path; any other fails the seed. So is
+//     atomicfs.Marker's panic when a directory fsync fails (Pebble's
+//     "fsync errors are unrecoverable" stance): the machine restarts, and
+//     the checks after a crash then judge what the stop left.
 //
 // C6 (checkpoints), C7 (ingest) and C9 (leaked goroutines) come with the
 // next part of the workload.
@@ -214,6 +217,9 @@ var fatalSites = []string{
 // name a MANIFEST), commitWrite's panic with a WAL write's error, or a
 // flushable ingest's Fatalf with one.
 func failStop(v any) bool {
+	if err, ok := v.(error); ok && diskErr(err) && markerPanic(err) {
+		return true
+	}
 	if err, ok := v.(error); ok {
 		// commitWrite panics with the WAL's write error itself: the same
 		// stop as the fatal commit error, so the same rule.
@@ -232,6 +238,13 @@ func failStop(v any) bool {
 	// A flushable ingest's WAL write (handleIngestAsFlushable) stops with
 	// the WAL's error itself, like commitWrite.
 	return strings.Contains(f.msg, "MANIFEST-") || walErrText(f.msg)
+}
+
+// markerPanic reports whether err is atomicfs.Marker's panic on a failed
+// directory fsync (Move's, and SyncDir's under the F13 fixes): its stack,
+// recorded by errors.WithStack, runs through the Marker.
+func markerPanic(err error) bool {
+	return strings.Contains(fmt.Sprintf("%+v", err), "atomicfs.(*Marker)")
 }
 
 // walErrText reports whether s is an operation on a WAL file failing.
