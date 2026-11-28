@@ -994,6 +994,27 @@ sub('excise.go', '''			rightTable = nil
 	}
 	return leftTable, rightTable, nil''')
 imports('excise.go', DB_)
+# C14 blob-metrics-double-count: a new table's blob reference is counted
+# twice in the referenced value size.
+sub('internal/manifest/blob_metadata.go', '''			cbf.referencedValueSize += refSize
+			s.stats.ReferencedValueSize += ref.ValueSize
+			s.stats.ReferencedBackingValueSize += refSize
+			s.stats.ReferencesCount++
+		}
+	}
+
+	// Remove references to blob files from deleted tables.''', '''			cbf.referencedValueSize += refSize
+			s.stats.ReferencedValueSize += ref.ValueSize
+			if dstbugs.Bug("blob-metrics-double-count") {
+				s.stats.ReferencedValueSize += ref.ValueSize
+			}
+			s.stats.ReferencedBackingValueSize += refSize
+			s.stats.ReferencesCount++
+		}
+	}
+
+	// Remove references to blob files from deleted tables.''')
+imports('internal/manifest/blob_metadata.go', DB_)
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
