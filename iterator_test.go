@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2194,7 +2193,7 @@ func TestRangeKeyMaskingRandomized(t *testing.T) {
 		}
 	}
 
-	maxProcs := runtime.GOMAXPROCS(0)
+	maxProcs := realworld.Default().GOMAXPROCS()
 
 	opts1 := &Options{
 		FS:                         vfs.NewCrashableMem(),
@@ -2373,7 +2372,7 @@ func BenchmarkIterator_RangeKeyMasking(b *testing.B) {
 	valBuf := make([]byte, valueSize)
 
 	mem := vfs.NewMem()
-	maxProcs := runtime.GOMAXPROCS(0)
+	maxProcs := realworld.Default().GOMAXPROCS()
 	opts := &Options{
 		FS:                         mem,
 		Comparer:                   testkeys.Comparer,

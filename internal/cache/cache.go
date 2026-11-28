@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"github.com/cockroachdb/pebble/internal/dstworld"
 	"os"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync/atomic"
@@ -89,7 +88,10 @@ type Cache struct {
 //	c := cache.New(...)
 //	defer c.Unref()
 //	d, err := pebble.Open(pebble.Options{Cache: c})
-func New(size int64) *Cache {
+func New(size int64) *Cache { return newCache(nil, size) }
+
+// newCache is New in w (nil: the real World).
+func newCache(w *dst.World, size int64) *Cache {
 	// How many cache shards should we create?
 	//
 	// Note that the probability two processors will try to access the same
@@ -105,7 +107,7 @@ func New(size int64) *Cache {
 	// Experimentally, we've observed contention contributing to tail latencies
 	// at 2 shards per processor. For now we use 4 shards per processor,
 	// recognizing this may not be final word.
-	m := 4 * runtime.GOMAXPROCS(0)
+	m := 4 * dstworld.Or(w).GOMAXPROCS()
 
 	// In tests we can use large CPU machines with small cache sizes and have
 	// many caches in existence at a time. If sharding into m shards would
@@ -114,7 +116,7 @@ func New(size int64) *Cache {
 	if m > 4 && int(size)/m < minimumShardSize {
 		m = 4
 	}
-	return NewWithShards(size, m)
+	return newWithShards(w, size, m)
 }
 
 // NewWithShards creates a new cache with the specified size and number of
@@ -122,16 +124,9 @@ func New(size int64) *Cache {
 func NewWithShards(size int64, shards int) *Cache { return newWithShards(nil, size, shards) }
 
 // NewWithWorld is New for a cache whose readers wait, and whose metrics
-// goroutine runs, in w (nil: the real World). A simulated cache has a
-// fixed number of shards, so its evictions don't depend on GOMAXPROCS.
-func NewWithWorld(w *dst.World, size int64) *Cache {
-	if w != nil && w.Simulated() {
-		return newWithShards(w, size, 4)
-	}
-	c := New(size)
-	c.setWorld(w)
-	return c
-}
+// goroutine runs, in w (nil: the real World). Its shards follow w's
+// GOMAXPROCS (a simulation's is drawn per seed).
+func NewWithWorld(w *dst.World, size int64) *Cache { return newCache(w, size) }
 
 // setWorld gives the cache and its shards w.
 func (c *Cache) setWorld(w *dst.World) {

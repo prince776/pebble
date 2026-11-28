@@ -54,6 +54,8 @@ var _ objstorage.Provider = (*provider)(nil)
 // Settings that must be specified when creating the provider.
 type Settings struct {
 	Logger base.Logger
+	// World is the DB's (nil: the real World).
+	World *dst.World
 
 	// Local filesystem configuration.
 	Local struct {

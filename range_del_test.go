@@ -9,7 +9,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand/v2"
-	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -229,7 +228,7 @@ func TestFlushDelayStress(t *testing.T) {
 			require.NoError(t, err)
 
 			now := realworld.Default().Now().UnixNano()
-			writers := runtime.GOMAXPROCS(0)
+			writers := realworld.Default().GOMAXPROCS()
 			var wg dst.WaitGroup
 			for i := range writers {
 				rng := rand.New(rand.NewPCG(0, uint64(now)+uint64(i)))

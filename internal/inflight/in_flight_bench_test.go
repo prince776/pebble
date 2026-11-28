@@ -6,7 +6,6 @@ package inflight
 
 import (
 	"fmt"
-	"runtime"
 	"testing"
 
 	"github.com/prince776/go-dst-kit/dst"
@@ -24,7 +23,7 @@ import (
 //	Tracker/p=10-10          540ns ±15%       527ns ± 4%    ~     (p=0.690 n=5+5)
 //	Tracker/p=20-10         1.05µs ± 8%      1.07µs ± 1%    ~     (p=0.135 n=5+5)
 func BenchmarkTracker(b *testing.B) {
-	procs := runtime.GOMAXPROCS(0)
+	procs := realworld.Default().GOMAXPROCS()
 	for _, parallelism := range []int{1, procs / 2, procs, 2 * procs} {
 		b.Run(fmt.Sprintf("p=%d", parallelism), func(b *testing.B) {
 			const batchSize = 100

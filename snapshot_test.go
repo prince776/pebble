@@ -9,7 +9,6 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -282,7 +281,7 @@ func TestSnapshotRangeDeletionStress(t *testing.T) {
 	// Check that all the snapshots contain the expected number of keys.
 	// Iterating over so many keys is slow, so do it in parallel.
 	var wg dst.WaitGroup
-	sem := dst.MakeChan[struct{}](realworld.Default(), runtime.GOMAXPROCS(0))
+	sem := dst.MakeChan[struct{}](realworld.Default(), realworld.Default().GOMAXPROCS())
 	for r := range snapshots {
 		wg.Add(1)
 		sem.Send(struct{}{})

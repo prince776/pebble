@@ -11,7 +11,6 @@ import (
 	"github.com/prince776/go-dst-kit/dst"
 	"io"
 	"regexp"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1758,11 +1757,7 @@ func (o *Options) EnsureDefaults() {
 		o.Experimental.TombstoneDenseCompactionThreshold = func() float64 { return 0.10 }
 	}
 	if o.Experimental.FileCacheShards <= 0 {
-		o.Experimental.FileCacheShards = runtime.GOMAXPROCS(0)
-		if o.World != nil && o.World.Simulated() {
-			// Evictions must not depend on the process running the seed.
-			o.Experimental.FileCacheShards = 4
-		}
+		o.Experimental.FileCacheShards = dstworld.Or(o.World).GOMAXPROCS()
 	}
 	if o.Experimental.MultiLevelCompactionHeuristic == nil {
 		o.Experimental.MultiLevelCompactionHeuristic = OptionWriteAmpHeuristic
@@ -2826,6 +2821,7 @@ func (d *DB) makeBlobWriterOptions(level int) blob.FileWriterOptions {
 func (o *Options) MakeObjStorageProviderSettings(dirname string) objstorageprovider.Settings {
 	s := objstorageprovider.Settings{
 		Logger: o.Logger,
+		World:  o.World,
 	}
 	s.Local.FS = o.FS
 	s.Local.FSDirName = dirname

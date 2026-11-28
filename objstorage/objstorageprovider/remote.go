@@ -7,7 +7,7 @@ package objstorageprovider
 import (
 	"context"
 	"fmt"
-	"runtime"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"slices"
 	"sync/atomic"
 
@@ -141,7 +141,7 @@ func (p *provider) remoteInit() error {
 
 		numShards := p.st.Remote.CacheShardCount
 		if numShards == 0 {
-			numShards = 2 * runtime.GOMAXPROCS(0)
+			numShards = 2 * dstworld.Or(p.st.World).GOMAXPROCS()
 		}
 
 		p.remote.cache, err = sharedcache.Open(
