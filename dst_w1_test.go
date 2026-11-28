@@ -722,10 +722,17 @@ func modelMoves(state []uint32, lo, hi int, moves []w1Move) (int, w1Move) {
 // explains every move's result (C4). It returns the candidates that do.
 func checkIter(r dst.Rand, m *w1Model, kind string,
 	newIter func(*IterOptions) (*Iterator, [][]uint32, error)) ([][]uint32, error) {
-	lo := r.IntN(m.cfg.keys)
-	hi := lo + 1 + r.IntN(m.cfg.keys-lo)
+	return checkIterIn(r, m, kind, 0, m.cfg.keys, newIter)
+}
+
+// checkIterIn is checkIter with the iterator's span inside [from, to):
+// bounded, unless that is every key.
+func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
+	newIter func(*IterOptions) (*Iterator, [][]uint32, error)) ([][]uint32, error) {
+	lo := from + r.IntN(to-from)
+	hi := lo + 1 + r.IntN(to-lo)
 	opts := &IterOptions{}
-	if r.IntN(2) == 0 {
+	if r.IntN(2) == 0 || from != 0 || to != m.cfg.keys {
 		opts.LowerBound, opts.UpperBound = w1Key(lo), w1Key(hi)
 	} else {
 		lo, hi = 0, m.cfg.keys
@@ -843,6 +850,10 @@ const (
 	featAdmin     = "flush and compact"
 	featIngest    = "ingest"
 	featCkpt      = "checkpoint"
+	// featEFOS makes the snapshot reads eventually file-only snapshots
+	// (C4 within their protected ranges), which, unlike plain snapshots,
+	// mix with IngestAndExcise.
+	featEFOS = "eventually file-only snapshots"
 )
 
 // A w1Ckpt is a checkpoint taken, to open after a later power loss (C6):
@@ -1242,6 +1253,8 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	r := w.Rand()
 	cur := d
 	nextIngest := 0
+	efos := snapshots && h.Feature(featEFOS)
+	var excised [][2]int // the spans of the excises that returned, in order
 	var life dst.RWMutex // ops share it; a clean close and reopen takes it
 	stop, failed := false, false
 	fail := func(format string, args ...any) {
@@ -1328,9 +1341,100 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		}
 	}
 
+	// efosOnce reads through an eventually file-only snapshot (C4): every
+	// read inside its protected ranges agrees on one state, at a sequence
+	// number between the visible ones before and after it was made,
+	// whether it has become file-only or not, and across an excise of its
+	// ranges (which forces the transition). k is in its first range.
+	efosOnce := func(k int) {
+		var spans [][2]int
+		var ranges []KeyRange
+		for i := range 1 + r.IntN(2) {
+			lo := r.IntN(c.keys)
+			if i == 0 {
+				lo = max(0, k-r.IntN(8))
+			}
+			hi := min(c.keys, lo+1+r.IntN(24))
+			if i == 0 {
+				hi = max(hi, k+1)
+			}
+			spans = append(spans, [2]int{lo, hi})
+		}
+		// The ranges must be ordered and disjoint: merge what overlaps.
+		slices.SortFunc(spans, func(a, b [2]int) int { return cmp.Compare(a[0], b[0]) })
+		for i := 1; i < len(spans); i++ {
+			if spans[i][0] <= spans[i-1][1] {
+				spans[i-1][1] = max(spans[i-1][1], spans[i][1])
+				spans = slices.Delete(spans, i, i+1)
+				i--
+			}
+		}
+		for _, sp := range spans {
+			ranges = append(ranges, KeyRange{Start: w1Key(sp[0]), End: w1Key(sp[1])})
+		}
+		lo := visible(cur)
+		es := cur.NewEventuallyFileOnlySnapshot(ranges)
+		cands, _ := m.statesIn(lo, visible(cur))
+		nExcised := len(excised)
+		defer es.Close()
+		w.Sleep(time.Duration(r.IntN(50)) * time.Millisecond)
+		if r.IntN(3) == 0 {
+			ctx, cancel := dst.WithTimeout(w, context.Background(), time.Second)
+			err := es.WaitForFileOnlySnapshot(ctx, time.Duration(r.IntN(2))*time.Millisecond)
+			cancel()
+			switch {
+			case err == nil:
+				h.Sometimes("efos became file-only")
+			case errors.Is(err, context.DeadlineExceeded) || diskErr(err):
+			default:
+				fail("C4: efos: WaitForFileOnlySnapshot: %v", err)
+				return
+			}
+			w.Sleep(time.Duration(r.IntN(50)) * time.Millisecond)
+		}
+		for range 1 + r.IntN(3) {
+			sp := spans[r.IntN(len(spans))]
+			if r.IntN(2) == 0 {
+				k := sp[0] + r.IntN(sp[1]-sp[0])
+				v, closer, err := es.Get(w1Key(k))
+				var ferr error
+				cands, ferr = filterGet(m, k, v, err, cands)
+				if closer != nil {
+					closer.Close()
+				}
+				if ferr != nil {
+					fail("C4: efos (ranges %v): %v", spans, ferr)
+					return
+				}
+				continue
+			}
+			var err error
+			cands, err = checkIterIn(r, m, fmt.Sprintf("efos (ranges %v)", spans), sp[0], sp[1], func(o *IterOptions) (*Iterator, [][]uint32, error) {
+				it, err := es.NewIter(o)
+				return it, cands, err
+			})
+			if err != nil {
+				if !diskErr(err) {
+					fail("%v", err)
+				}
+				return
+			}
+		}
+		for _, x := range excised[nExcised:] {
+			for _, sp := range spans {
+				if x[0] < sp[1] && sp[0] < x[1] {
+					h.Sometimes("efos read across an excise of its range")
+				}
+			}
+		}
+		h.Sometimes("read at an eventually file-only snapshot")
+	}
+
 	readOnce := func() {
 		k := r.IntN(c.keys)
 		switch x := r.IntN(4); {
+		case x == 0 && efos:
+			efosOnce(k)
 		case x == 0 && snapshots:
 			// A snapshot reads one state, at some sequence number between
 			// the visible ones before and after it was taken: every read
@@ -1393,8 +1497,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		}
 	}
 	// ingestOnce ingests one sstable of sets and deletions over a span,
-	// sometimes excising the span first (C7). Snapshots and excises don't
-	// mix: an excise removes data below it that an older snapshot may read.
+	// sometimes excising the span first (C7). Plain snapshots and excises
+	// don't mix (an excise removes data below it that an older snapshot may
+	// read); eventually file-only snapshots do, by contract.
 	ingestOnce := func() {
 		lo := r.IntN(c.keys)
 		inBand := c.ingestBand > 0 && r.IntN(4) != 0
@@ -1402,7 +1507,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			lo = c.keys - c.ingestBand + r.IntN(c.ingestBand)
 		}
 		hi := min(c.keys, lo+1+r.IntN(16))
-		excise := !snapshots && cur.FormatMajorVersion() >= FormatMinForSharedObjects && r.IntN(3) == 0
+		excise := (!snapshots || efos) && cur.FormatMajorVersion() >= FormatMinForSharedObjects && r.IntN(3) == 0
 		mb := &w1Batch{ingest: true, excise: excise}
 		var names []string
 		if excise {
@@ -1460,6 +1565,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			h.Sometimes("ingest")
 			if excise {
 				h.Sometimes("ingest and excise")
+				excised = append(excised, [2]int{lo, hi})
 			}
 			if stats.MemtableOverlappingFiles > 0 {
 				h.Sometimes("ingest overlapping a memtable")

@@ -876,6 +876,18 @@ sub('ingest.go', '''		if mem == nil {
 		if mem == nil {
 			// No overlap with any of the queued flushables, so no need to queue
 			// after them.''')
+# C4 excise-ignores-efos: an excise neither waits for the memtables an
+# overlapping eventually file-only snapshot reads (which would make it
+# file-only first) nor checks for one after: the snapshot later becomes
+# file-only on a version the excise has already cut.
+sub('ingest.go', '''			overlapBounds = append(overlapBounds, exciseOverlapBounds(
+				d.cmp, &d.mu.snapshots.snapshotList, args.ExciseSpan, seqNum)...)''', '''			if !dstbugs.Bug("excise-ignores-efos") {
+				overlapBounds = append(overlapBounds, exciseOverlapBounds(
+					d.cmp, &d.mu.snapshots.snapshotList, args.ExciseSpan, seqNum)...)
+			}''')
+sub('ingest.go', '''	if exciseSpan.Valid() {
+		for s := d.mu.snapshots.root.next; s != &d.mu.snapshots.root; s = s.next {''', '''	if exciseSpan.Valid() && !dstbugs.Bug("excise-ignores-efos") {
+		for s := d.mu.snapshots.root.next; s != &d.mu.snapshots.root; s = s.next {''')
 imports('ingest.go', DB_)
 # C8 flush-stops-retrying: after a failed flush, no flush runs again.
 sub('compaction.go', '''			// TODO(peter): count consecutive flush errors and backoff.
