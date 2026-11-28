@@ -1820,7 +1820,7 @@ func (o *Options) AddEventListener(l EventListener) {
 // Clone creates a shallow-copy of the supplied options.
 func (o *Options) Clone() *Options {
 	if o == nil {
-		return &Options{}
+		return &Options{} //dst:ok o is nil: there is no World to carry over
 	}
 	n := *o
 	if o.WALFailover != nil {

@@ -674,6 +674,16 @@ sub('ingest.go', '''	prepare := func(seqNum base.SeqNum) {
 		}
 ''')
 
+# dstlint [flags-unset-world]: Clone of a nil *Options has no World to
+# carry over.
+sub('options.go', '''	if o == nil {
+		return &Options{}
+	}
+	n := *o''', '''	if o == nil {
+		return &Options{} //dst:ok o is nil: there is no World to carry over
+	}
+	n := *o''')
+
 # ---- planted bugs (dstbugs.Bug; off unless built with dstbugs; DST.md) ----
 DB_ = 'github.com/cockroachdb/pebble/internal/dstbugs'
 # C1 wal-sync-noop: the WAL reports a sync it didn't do.
