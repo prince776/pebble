@@ -936,6 +936,49 @@ F4 fix, only seed 93 fails.
     Pebble as it is, and returns the deadline error with the fix.
   - Candidate fix (ours): wake the wait when the context is done
     (dst.AfterDone, then Broadcast).
+- **F19 `checkpoint-drops-wal-dir` (no upstream issue found; the same on
+  master).** A checkpoint of a DB with a WALDir won't open with default
+  options. Checkpoint copies the WALs into the checkpoint ("The WAL,
+  MANIFEST, OPTIONS, and sstables will be copied into the snapshot"), and
+  it comments out the OPTIONS' [WAL Failover] section for that reason. It
+  keeps wal_dir, though. Open then refuses: 'directory "wal/primary" may
+  contain relevant WALs but is not in WALRecoveryDirs'.
+  - The ways around it: pass the original WAL directory as a recovery
+    dir, which would replay the live DB's later WALs into the
+    checkpoint, or set Unsafe.AllowMissingWALDirs.
+  - 28 of 300 seeds failed C6 this way once the WAL went on its own disk.
+  - `TestCheckpointOfWALDirOpens` (real disk). Candidate fix (ours):
+    comment out wal_dir as well.
+- **F20 `failover-init-closes-on-error` (no upstream issue found; the same
+  on master).** The failover WAL manager's init leaks on three error paths:
+  - a failed write of the secondary's failover_source file (the file
+    stays open);
+  - a failed OpenDir of the secondary (the primary's handle stays open);
+  - a failed Stat of an initial WAL. This one leaves its monitor and prober
+    goroutines running, with both directory handles open. The standalone
+    manager closes on this path.
+
+  A failed Open leaks them, and a process that retries Open leaks a set
+  per attempt (the prober ticks forever). Seeds 98 and 172 failed C13, and
+  seed 79 failed C9. `TestFailedFailoverOpenLeaksNoFile` (real disk, two
+  cases). Candidate fix (ours): close them on those paths.
+- **F21 `failover-fail-stops-when-stuck` (no upstream issue found; the same
+  on master).** A failover WAL whose writer fails and can't switch stays
+  failed. Commits block forever with no error, even after the disks work
+  again. There are two ways in:
+  - The monitor doesn't consider a switch while on the primary once the
+    secondary has failed twice for the current writer.
+  - A logical WAL switches at most 10 times (maxPhysicalLogs), and an
+    error forces a switch at every sample. Failures on both disks use them
+    up in a few samples.
+
+  Seed 220 hit it: both disks were full, then fine again, and the quiet run
+  never finished (C8). `TestFailoverRecoversAfterBothDirsFail` (real disk,
+  ENOSPC on every WAL operation for 1s) is still blocked 10s later. The
+  standalone WAL fail-stops on a write error. Candidate fix (ours):
+  fail-stop the same way (Fatalf) when the writer has an error and doesn't
+  switch, or its switch fails. A first fix that retried the primary was
+  not enough: the retries ran into the switching limit.
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
@@ -1483,3 +1526,24 @@ some 3.5ms into a 3s phase.
 - Findings: F17 (Marker.Move removes the old marker before the new one is
   durable) and F18 (WaitForFileOnlySnapshot ignores its context while it
   waits), both in 11.1. A 300-seed sweep with all fixes is clean.
+
+## 19. Step 3, the workload: the WAL on a second disk (as built)
+
+- **w1cfg.walLayout**, drawn last, so seeds keep their earlier draws. The
+  WAL stays in the data directory in half the seeds. A quarter have
+  WALDir "wal/primary" on a disk mounted at "wal" (dsttest.Mount), and a
+  quarter have WAL failover with its secondary at "wal/secondary".
+- **Failover's thresholds are scaled to a 3s fault phase:**
+  - the unhealthy latency is 20 to 200ms;
+  - samples come every 5 to 50ms;
+  - probes come every 20 to 200ms, with a healthy interval of 0.2 to 2s.
+
+  Disk stalls and full disks are per disk, so either disk can fail alone.
+  Coverage marks "a WAL written on the secondary" and "back on the
+  primary"; in 300 seeds, 40 seeds failed over and failed back.
+- A checkpoint is opened without WALDir or failover: it holds its own
+  WALs.
+- **Plant `recovery-skips-wal-secondary`** (C1, C2): recovery leaves out
+  the failover secondary. 35 of 300 seeds caught it in its sweep.
+- Findings: F19, F20 and F21 (11.1). A 300-seed sweep with all fixes is
+  clean.

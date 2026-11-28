@@ -575,7 +575,7 @@ type resolvedDirs struct {
 // relevant to recovery.
 func (d *resolvedDirs) WALDirs() []wal.Dir {
 	dirs := []wal.Dir{d.WALPrimary}
-	if d.WALSecondary.Dirname != "" {
+	if d.WALSecondary.Dirname != "" && !dstbugs.Bug("recovery-skips-wal-secondary") {
 		dirs = append(dirs, d.WALSecondary)
 	}
 	dirs = append(dirs, d.WALRecovery...)

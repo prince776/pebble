@@ -1626,5 +1626,12 @@ sub('open.go', '''	dirs := []wal.Dir{d.WALPrimary}
 	if d.WALSecondary.Dirname != "" {''', '''	dirs := []wal.Dir{d.WALPrimary}
 	if d.WALSecondary.Dirname != "" && !dstbugs.Bug("recovery-skips-wal-secondary") {''')
 
+# Migration fix: in failoverManager.init the rewrite resolved time.Now's
+# World as wm.opts.World, but init sets wm only at its end: wm.opts.World is
+# nil there, so it read the real clock (the failover_source file's
+# timestamp, whose length then varied: a nondeterministic disk usage).
+# init's World is o.World.
+in_func('wal/failover_manager.go', 'func (wm *failoverManager) init(', 'wm.opts.World', 'o.World')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
