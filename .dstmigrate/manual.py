@@ -1376,5 +1376,38 @@ sub('checkpoint.go', '''	if err := manifestMarker.Move(base.MakeFilename(base.Fi
 	}
 	if err := manifestMarker.Move(base.MakeFilename(base.FileTypeManifest, manifestFileNum)); err != nil {''')
 
+# F14 (no upstream issue found): Open's error path, after the compaction
+# scheduler is registered and the flush at Open has run, closes the file
+# cache while a compaction that flush triggered is still running: the
+# compaction then panics (a divide by zero on the closed cache's shards,
+# "evicting in-use file") or the close panics ("element has outstanding
+# references"). Candidate fix (ours): before releasing anything, do what
+# Close does: unregister from the scheduler, mark the DB closed, cancel
+# background work and wait for compactions, flushes, table stats and
+# validation to finish.
+sub('open.go', '''		if r := recover(); db == nil {
+			// If there's an unused, recycled memtable, we need to release its memory.''', '''		if r := recover(); db == nil {
+			if compactionSchedulerRegistered && dstbugs.Fix("open-error-waits-for-background-work") {
+				// Stop and wait for background work as Close does, before
+				// releasing what it uses.
+				d.compactionScheduler.Unregister()
+				compactionSchedulerRegistered = false
+				d.mu.Lock()
+				d.closed.Store(errors.WithStack(ErrClosed))
+				d.closedCh.Close()
+				d.bgCtxCancel()
+				for d.mu.compact.compactingCount > 0 || d.mu.compact.downloadingCount > 0 || d.mu.compact.flushing {
+					d.mu.compact.cond.Wait()
+				}
+				for d.mu.tableStats.loading {
+					d.mu.tableStats.cond.Wait()
+				}
+				for d.mu.tableValidation.validating {
+					d.mu.tableValidation.cond.Wait()
+				}
+				d.mu.Unlock()
+			}
+			// If there's an unused, recycled memtable, we need to release its memory.''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
