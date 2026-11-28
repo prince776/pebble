@@ -8,6 +8,7 @@ import (
 	stdcmp "cmp"
 	"container/heap"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"iter"
 	"maps"
 	"slices"
@@ -838,6 +839,9 @@ func (s *CurrentBlobFileSet) ApplyAndUpdateVersionEdit(ve *VersionEdit) error {
 			}
 			cbf.referencedValueSize += refSize
 			s.stats.ReferencedValueSize += ref.ValueSize
+			if dstbugs.Bug("blob-metrics-double-count") {
+				s.stats.ReferencedValueSize += ref.ValueSize
+			}
 			s.stats.ReferencedBackingValueSize += refSize
 			s.stats.ReferencesCount++
 		}
