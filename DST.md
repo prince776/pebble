@@ -1038,8 +1038,9 @@ F4 fix, only seed 93 fails.
     failing read there fails the compaction.
   - Candidate fix (ours): First reads the input's error when it returns
     nil, as iterNext does. Both tests pass with it.
-- **F24 `catalog-rotates-after-write-error` (no upstream issue found; the
-  same on master).** When a remote object catalog write's sync fails, the
+- **F24 `catalog-rotates-after-write-error` (the same on master;
+  invariants builds only, see below; #2894 is the same assertion from
+  another cause).** When a remote object catalog write's sync fails, the
   record has already been appended to the catalog file.
   - The provider then puts the failed batch back (sharedSync) and applies
     it again at its next sync, so the file holds the record twice.
@@ -1055,7 +1056,8 @@ F4 fix, only seed 93 fails.
   - remoteobjcat is now migrated too. Its mutex was a real sync.Mutex
     held across file system calls.
 - **F25 `open-writes-new-manifest` (upstream #984, closed as stale in
-  2022 without a fix; the same on master).** After Pebble stops itself on
+  2022 without a fix; fails on master f546ea14).** F4's root, reached a
+  second way. After Pebble stops itself on
   a failed MANIFEST sync, the next Open reads that MANIFEST, unsynced
   tail and all. The page cache keeps the tail readable, but after the
   failed sync it will never be durable (fsyncgate). Open serves that
@@ -1071,11 +1073,13 @@ F4 fix, only seed 93 fails.
       a synced table, 000074. The version edit's MANIFEST sync fails, and
       Pebble stops: that edit is readable, never durable.
     - Boot 11's Open reads MANIFEST-076 with that edit, so 068 is
-      obsolete and nothing is replayed. There is no version edit, so no
-      new MANIFEST is written. Boot 11 serves 942–951 from table 074 and
-      writes 952–962 (NoSync) into its WAL 000078, and 078 reaches the
-      disk with 952–956.
-    - A power loss at 2.005s takes 076's tail. Boot 12 recovers from the
+      obsolete. Boot 10 died before it created a WAL, so nothing is
+      replayed, and Open makes no version edit and writes no MANIFEST.
+      Boot 11 serves 942–951 from table 074 and writes 952–962 (NoSync)
+      into its WAL 000078. Its first flush rotates the WAL, so 078
+      reaches the disk with 952–956, and starts MANIFEST-082 at 2.0046s.
+    - A power loss at 2.0054s, before 082 is current, takes 076's tail.
+      Boot 12 recovers from the
       MANIFEST without the flush. It replays 068 as it is on disk (596
       bytes, 942–945, the synced part), then 078 (952–956).
     - So 946–951 are gone under 952–956: a recovered state that is no
@@ -1098,21 +1102,46 @@ F4 fix, only seed 93 fails.
     MANIFEST and ensures it is synced." Open writes one only with its
     first version edit. #984 (jbowens, 2022) describes this sequence and
     proposes to "rotate MANIFEST on recovery". It was closed as stale.
+  - Relation to F4. Both are Open trusting a MANIFEST tail that a
+    failed sync left. F4's fix stops Open deleting files on its word.
+    F25 is the other consequence: Open serves that state, and builds
+    durable writes on it.
   - Candidate fix (ours): Open writes a new MANIFEST (a synced snapshot,
     and the marker) before it accepts writes, when no version edit of
-    its own has written one. With it, seed 235 passes; without it, 235
-    fails.
+    its own has written one.
+    - F4's first candidate was a forced rotation inside Open, dropped
+      after three seeds hung on C8. This one runs after Open's flush wait
+      and the new WAL. The 1000-seed hunts with it have no C8.
+    - It doesn't replace F4's fix: Open's own deletions run before it.
+  - `TestOpenDoesNotBuildOnAnUnsyncedManifest` (dst_f25_test.go, MemFS
+    and errorfs, F4's stopped-process logger) scripts seed 235's
+    sequence:
+    1. A's WAL sync fails, and A stops with a=1 written, not
+       acknowledged.
+    2. B's Open replays a=1. Its flush's table sync fails until a move
+       compaction has rotated the MANIFEST. The retried flush's edit is
+       appended, and its sync fails, so B stops inside Open.
+    3. C opens, serves a=1, and writes b=2 with Sync.
+    4. A crash clone has b=2 without a=1.
+
+    Results:
+    - It fails 5/5 with no fixes, and with every other fix.
+    - It passes with the fix, alone or with the rest.
+    - It fails 3/3 on upstream master f546ea14, Go 1.25.3, in a
+      temporary worktree since removed.
+  - Seed 235 fails with the fix off until F26's fix (below) moved its
+    schedule. Since then it passes with the fix off too, so the test is
+    the evidence. 235 passes with F17's fix off.
   - A first candidate, fsyncing the replayed WALs at Open, was wrong and
     has been replaced. Under fsyncgate a re-sync can't make those pages
     durable, and simfs models that faithfully. 235's pass with it was
     another history.
-  - No crash-clone test yet. A MemFS script must reach "a second edit's
-    sync fails inside Open" (a rotation's first sync must succeed). Two
-    attempts passed without the fix and were deleted. The seed is the
-    repro.
-  - The 1000-seed all-fixes hunt with it, and the catalog fix below,
-    leaves only F8b's known C14 signature: seeds 33, 94 and 766, each
-    with excises.
+  - The test needs B's failing edit to be its second. The first edit
+    after Open is a rotation, whose marker moves only after its sync,
+    and B must also die before it creates a WAL.
+    - Earlier scripts missed one of these and passed without the fix.
+    - Two details also had to match the code: table and WAL syncs are
+      SyncData, and a NoSync write reaches the WAL file only later.
 - **Upstream 077bb4f9 backported: `catalog-durable-before-marker`.**
   - Once every run configured remote storage (external ingest), seeds
     384 and 957 failed C3, and seed 562 failed C6 on a checkpoint.
@@ -1122,6 +1151,41 @@ F4 fix, only seed 93 fails.
     createNewCatalogFileLocked and in Checkpoint.
   - Seed 666 (C13: the "db" directory handle open after Close) passes
     since. That may be another history, so it is still unexplained.
+- **F26 `catalog-checkpoint-keeps-numbering` (no upstream issue found;
+  fails on master f546ea14).** A checkpoint of a DB with remote objects
+  stops opening after its catalog's first rotation.
+  - The remote object catalog names its files by its marker's iteration,
+    REMOTE-OBJ-CATALOG-<NextIter>, and removes the file a new one
+    replaces.
+  - Checkpoint copies the catalog under the source's name, with a new
+    marker at iteration 1. When the source's file is ...-000002, the
+    checkpoint's first rotation writes its new file under that same name
+    (Create truncates it), moves the marker, then removes "the old
+    file": its own.
+  - The next Open fails: "could not open remote object catalog file
+    REMOTE-OBJ-CATALOG-000002 ... file does not exist".
+  - Every build is affected, with no crash needed. The source reaches
+    000002 by its second Open that writes a catalog batch.
+  - Found by background-no-backoff's sweep, seed 23 (C6), once every run
+    configured remote storage.
+  - `TestCheckpointCatalogSurvivesReopens` (dst_f26_test.go, MemFS,
+    external ingests):
+    - It fails without the fix, with no fixes or every other fix, in
+      both invariants and plain builds.
+    - It passes with the fix.
+    - It fails on master f546ea14.
+  - Candidate fix (ours): the copy takes the name of the new marker's
+    first iteration, REMOTE-OBJ-CATALOG-000001.
+- **F24 is invariants-only.** Its reopen failure ("version edit adds
+  existing object") is an assertion behind `invariants.Enabled`
+  (remoteobjcat/version_edit.go).
+  - #2894 hit the same assertion in 2023. Upstream judged the duplicate
+    add a no-op and moved the check behind invariants (#2895).
+  - `TestCatalogWriteErrorWritesNoDuplicate` without the invariants tag
+    runs to its end and passes. The duplicate add overwrites.
+  - Severity: an invariants build (CockroachDB's test builds) can't
+    reopen. A production build is unaffected. Worth a line upstream, not
+    a bug report.
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and

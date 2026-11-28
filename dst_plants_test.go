@@ -42,7 +42,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "blob-metrics-double-count", Checks: w1Check("C14"), Seeds: 100, Why: "a new table's blob reference counts twice in BlobFiles.ReferencedValueSize"},
 	{Bug: "excise-ignores-efos", Checks: w1Check("C4"), Seeds: 300, Why: "an excise doesn't make an overlapping eventually file-only snapshot file-only first: the snapshot then reads a version the excise has cut"},
 	{Bug: "recovery-skips-wal-secondary", Checks: w1Check("C1", "C2"), Seeds: 300, Why: "recovery doesn't read the WAL failover secondary: what failover wrote there is lost, or leaves a gap, after a crash"},
-	{Bug: "ratchet-skips-marker", Checks: w1Check("C16", "C3", "C10"), Seeds: 100, Why: "a format upgrade never moves the format-version marker: after a restart the DB is back at the old format (C16), or holds tables that format can't read and doesn't open (C3)"},
+	{Bug: "ratchet-skips-marker", Checks: w1Check("C16", "C3", "C10"), Seeds: 100, Why: "a format upgrade never moves the format-version marker: after a restart the DB is back at the old format (C16), or holds tables that format can't read: it doesn't open (C3), or a Pebble assertion catches it (C10)"},
 	{Bug: "crdb-schema-drops-logical", Checks: w1Check("C2", "C4", "C5", "C7", "C10"), Seeds: 100, Why: "CockroachDB's columnar key writer drops a timestamp's logical part: a key reads back as another version"},
 	{Bug: "clone-drops-bounds", Checks: w1Check("C5", "C4"), Seeds: 50, Why: "an iterator's Clone drops its bounds: the clone reads past them"},
 	{Bug: "bloom-false-negative", Checks: w1Check("C4", "C7"), Seeds: 50, Why: "the bloom filter says a key it holds is absent: a Get or SeekPrefixGE skips the table that has it"},

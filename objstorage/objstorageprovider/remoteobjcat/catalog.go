@@ -398,7 +398,12 @@ func (c *Catalog) Checkpoint(fs vfs.FS, dir string) error {
 	// NB: Every write to recWriter is flushed. We don't need to worry about
 	// this new file descriptor not getting all the saved catalog entries.
 	existingCatalogFilepath := filepath.Join(c.dirname, c.mu.catalogFilename)
-	destPath := filepath.Join(dir, c.mu.catalogFilename)
+	destName := c.mu.catalogFilename
+	if dstbugs.Fix("catalog-checkpoint-keeps-numbering") {
+		// The checkpoint's marker is new: its first Move is iteration 1.
+		destName = makeCatalogFilename(1)
+	}
+	destPath := filepath.Join(dir, destName)
 	if err := vfs.CopyAcrossFS(c.fs, existingCatalogFilepath, fs, destPath); err != nil {
 		return err
 	}
@@ -412,7 +417,7 @@ func (c *Catalog) Checkpoint(fs vfs.FS, dir string) error {
 			return err
 		}
 	}
-	if err := catalogMarker.Move(c.mu.catalogFilename); err != nil {
+	if err := catalogMarker.Move(destName); err != nil {
 		return err
 	}
 	return catalogMarker.Close()
