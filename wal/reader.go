@@ -382,10 +382,6 @@ func (r *virtualWALReader) nextFile() error {
 	return nil
 }
 
-// DSTCopyBelow, if not zero, makes Copy leave out the batches (not the
-// ingests) at or above it (the plant checkpoint-wal-unflushed).
-var DSTCopyBelow base.SeqNum
-
 // Copy copies the contents of the provided LogicalLog to a new WAL file on fs
 // within dstDir. The copy will be a logical copy and will not include the
 // source WAL's structure if split across multiple physical segment files. Copy
@@ -444,7 +440,7 @@ func Copy(
 		if err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
-		if limit := DSTCopyBelow; limit != 0 && h.SeqNum >= limit {
+		if limit := base.SeqNum(cfg.DSTCopyBelow); limit != 0 && h.SeqNum >= limit {
 			r := batchrepr.Read(b)
 			if kind, _, _, ok, _ := r.Next(); !ok || kind != base.InternalKeyKindIngestSST {
 				continue // the plant checkpoint-wal-unflushed: "still buffered"

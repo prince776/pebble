@@ -498,6 +498,10 @@ type WALFileOpHistogram = prometheus.Histogram
 
 // LogWriterConfig is a struct used for configuring new LogWriters
 type LogWriterConfig struct {
+	// DSTCopyBelow, if not zero, makes wal.Copy leave out the batches (not
+	// the ingests) at or above it (the plant checkpoint-wal-unflushed).
+	DSTCopyBelow uint64
+
 	WALMinSyncInterval durationFunc
 
 	// WAL file operation latency histogram for this directory

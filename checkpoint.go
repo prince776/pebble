@@ -463,12 +463,13 @@ func (d *DB) Checkpoint(
 	//
 	// TODO(jackson): It would be desirable to copy all recycling and obsolete
 	// WALs to aid corruption postmortem debugging should we need them.
+	var dstCopyBelow uint64
 	if dstbugs.Bug("checkpoint-wal-unflushed") && !opt.flushWAL && d.opts.private.dstCheckpointFloor != nil {
-		wal.DSTCopyBelow = max(1, d.opts.private.dstCheckpointFloor())
-		defer func() { wal.DSTCopyBelow = 0 }()
+		dstCopyBelow = uint64(max(1, d.opts.private.dstCheckpointFloor()))
 	}
 	for _, log := range allLogicalLogs {
 		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{
+			DSTCopyBelow:        dstCopyBelow,
 			World:               d.opts.World,
 			WriteWALSyncOffsets: func() bool { return formatVers > FormatWALSyncChunks },
 		})
