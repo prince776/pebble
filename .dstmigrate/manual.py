@@ -1944,6 +1944,43 @@ sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	return writeRec
 }''')
 imports('objstorage/objstorageprovider/remoteobjcat/catalog.go', DB_)
 
+# F25 open-syncs-replayed-wals: Open replays the WALs a killed process
+# left, page cache and all, and never fsyncs them. Their unsynced tail is
+# then visible, and later synced writes (in the new WAL) are acknowledged
+# durable, while a power loss can still take the tail: later writes
+# survive without earlier ones (seed 235: WAL 000068 replayed at 1,726
+# bytes by one boot, 596 bytes after a power loss two boots later).
+# Candidate fix (ours): after replay, fsync every replayed WAL segment and
+# its directory before Open returns.
+sub('open.go', '''	if d.mu.mem.mutable == nil {
+		// Recreate the mutable memtable if replayWAL got rid of it.''', '''	if dstbugs.Fix("open-syncs-replayed-wals") && !d.opts.ReadOnly {
+		for _, w := range rs.walsReplay {
+			for i := range w.NumSegments() {
+				fs, path := w.SegmentLocation(i)
+				f, err := fs.OpenReadWrite(path, vfs.WriteCategoryUnspecified)
+				if err != nil {
+					return nil, err
+				}
+				err = f.Sync()
+				err = firstError(err, f.Close())
+				if err != nil {
+					return nil, err
+				}
+				dir, err := fs.OpenDir(fs.PathDir(path))
+				if err != nil {
+					return nil, err
+				}
+				err = dir.Sync()
+				err = firstError(err, dir.Close())
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if d.mu.mem.mutable == nil {
+		// Recreate the mutable memtable if replayWAL got rid of it.''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are
