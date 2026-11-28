@@ -583,6 +583,24 @@ sub('sstable/test_fixtures.go', '''		f, err := os.Open(filepath.FromSlash("testd
 # simulation draws per seed (dstmigrate writes w.GOMAXPROCS()).
 sub('options.go', '''		o.Experimental.FileCacheShards = __w.GOMAXPROCS()''', '''		o.Experimental.FileCacheShards = dstworld.Or(o.World).GOMAXPROCS()''')
 imports('options.go', DW)
+# The remote objects' cache shards by GOMAXPROCS too: the provider gets
+# the DB's World.
+sub('objstorage/objstorageprovider/provider.go', '''type Settings struct {
+	Logger base.Logger
+''', '''type Settings struct {
+	Logger base.Logger
+	// World is the DB's (nil: the real World).
+	World *dst.World
+''')
+imports('objstorage/objstorageprovider/provider.go', DST)
+sub('objstorage/objstorageprovider/remote.go', '''			numShards = 2 * __w.GOMAXPROCS()''', '''			numShards = 2 * dstworld.Or(p.st.World).GOMAXPROCS()''')
+imports('objstorage/objstorageprovider/remote.go', DW)
+sub('options.go', '''	s := objstorageprovider.Settings{
+		Logger: o.Logger,
+	}''', '''	s := objstorageprovider.Settings{
+		Logger: o.Logger,
+		World:  o.World,
+	}''')
 
 # Every WAL writer runs its flush loop on the DB's World.
 sub('open.go', '''	walOpts := wal.Options{
