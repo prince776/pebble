@@ -1662,6 +1662,15 @@ sub('format_major_version.go', '''func (d *DB) finalizeFormatVersUpgrade(formatV
 	if err := d.writeFormatVersionMarker(formatVers); err != nil {''')
 imports('format_major_version.go', DB_)
 
+# C4/C5 crdb-schema-drops-logical: CockroachDB's columnar key writer drops
+# an MVCC timestamp's logical part: the key read back is another version
+# (2.5 reads as 2.0). Planted in cockroachkvs.go, so the dstcrdb mirror
+# below has it too.
+sub('cockroachkvs/cockroachkvs.go', '''		kw.logicalTimes.Set(row, uint64(binary.BigEndian.Uint32(key[keyPrefixLen+8:keyPrefixLen+12])))''', '''		if !dstbugs.Bug("crdb-schema-drops-logical") {
+			kw.logicalTimes.Set(row, uint64(binary.BigEndian.Uint32(key[keyPrefixLen+8:keyPrefixLen+12])))
+		}''')
+imports('cockroachkvs/cockroachkvs.go', DB_)
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

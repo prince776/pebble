@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/cockroachdb/pebble/internal/dstcrdb"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstcrdb"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
@@ -99,7 +99,7 @@ type w1cfg struct {
 	walLayout int
 	failover  wal.FailoverOptions
 	// crdbKeys runs on CockroachDB's comparer and key schema
-	// (cockroachkvs): key k is version k%4 of roach key "r<k/4>", the bare
+	// (cockroachkvs, via its mirror internal/dstcrdb): key k is version k%4 of roach key "r<k/4>", the bare
 	// key first, then three MVCC timestamps, newest first (w1Model.key).
 	crdbKeys bool
 
@@ -194,9 +194,9 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
 	if c.crdbKeys {
-		o.Comparer = &cockroachkvs.Comparer
-		o.KeySchema = cockroachkvs.KeySchema.Name
-		o.KeySchemas = sstable.MakeKeySchemas(&cockroachkvs.KeySchema)
+		o.Comparer = &dstcrdb.Comparer
+		o.KeySchema = dstcrdb.KeySchema.Name
+		o.KeySchemas = sstable.MakeKeySchemas(&dstcrdb.KeySchema)
 	}
 	switch c.walLayout {
 	case walOwnDisk:
@@ -326,13 +326,13 @@ func w1CRDBKey(i int) []byte {
 	roach := []byte(fmt.Sprintf("r%03d", i/4))
 	switch i % 4 {
 	case 0:
-		return cockroachkvs.EncodeKey(nil, roach, nil)
+		return dstcrdb.EncodeKey(nil, roach, nil)
 	case 1:
-		return cockroachkvs.EncodeMVCCKey(nil, roach, 3, 0)
+		return dstcrdb.EncodeMVCCKey(nil, roach, 3, 0)
 	case 2:
-		return cockroachkvs.EncodeMVCCKey(nil, roach, 2, 5)
+		return dstcrdb.EncodeMVCCKey(nil, roach, 2, 5)
 	default:
-		return cockroachkvs.EncodeMVCCKey(nil, roach, 2, 0)
+		return dstcrdb.EncodeMVCCKey(nil, roach, 2, 0)
 	}
 }
 
@@ -739,18 +739,18 @@ func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
 		return nil, 0, err
 	}
 	got := make([]uint32, m.cfg.keys)
-	var prev []byte
+	prev := -1 // keys sort by index, in either key format
 	for valid := it.First(); valid; valid = it.Next() {
 		k, ok := m.keyIndex(it.Key())
 		if !ok {
 			it.Close()
 			return nil, 0, fmt.Errorf("a key never written: %q", it.Key())
 		}
-		if prev != nil && bytes.Compare(prev, it.Key()) >= 0 {
+		if k <= prev {
 			it.Close()
-			return nil, 0, fmt.Errorf("C5: scan out of order: %q then %q", prev, it.Key())
+			return nil, 0, fmt.Errorf("C5: scan out of order: %q then %q", m.key(prev), it.Key())
 		}
-		prev = slices.Clone(it.Key())
+		prev = k
 		v, err := it.ValueAndErr()
 		if err != nil {
 			it.Close()
@@ -1118,6 +1118,9 @@ func w1(h *dsttest.Harness) {
 			return
 		}
 		kill := boots > 1 && mach.Killed()
+		if c.crdbKeys && d.FormatMajorVersion() >= FormatColumnarBlocks {
+			h.Sometimes("CockroachDB keys in columnar blocks")
+		}
 		if err := m.checkFormat(d, "after Open"); err != nil {
 			c.chk.failf(h, "%v", err)
 			return
@@ -1743,6 +1746,11 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		hi := min(c.keys, lo+1+r.IntN(16))
 		canExcise := (!snapshots || efos) && cur.FormatMajorVersion() >= FormatMinForSharedObjects
 		excise := canExcise && (withEFOS || r.IntN(3) == 0)
+		if excise && c.crdbKeys {
+			// An excise span must be prefix keys (bare roach keys): whole
+			// roach keys, from a multiple of 4.
+			lo, hi = lo&^3, min(c.keys, (hi+3)&^3)
+		}
 		mb := &w1Batch{ingest: true, excise: excise}
 		var names []string
 		if excise {
