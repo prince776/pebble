@@ -1318,5 +1318,63 @@ sub('checkpoint.go', '''	manifestSize := d.mu.versions.manifest.Size()
 ''')
 imports('checkpoint.go', DB_)
 
+# F13 (#5825; upstream's fixes 79b311b8 and 15b500fb, after the base,
+# ported behind switches): a MANIFEST and the marker naming it were made
+# durable by one directory sync after both were created, so a disk with
+# unordered directory changes could keep the marker and drop the MANIFEST.
+# Sync the directory between the two.
+sub('vfs/atomicfs/marker.go', '''	a.obsoleteFiles = nil
+	return nil
+}
+''', '''	a.obsoleteFiles = nil
+	return nil
+}
+
+// SyncDir syncs the directory to ensure that any file creations or removals
+// within the directory are durable (upstream 79b311b8, used behind DSTFIX
+// manifest-durable-before-marker).
+func (a *Marker) SyncDir() error {
+	if err := a.dirFD.Sync(); err != nil {
+		// Fsync errors are unrecoverable.
+		// See https://wiki.postgresql.org/wiki/Fsync_Errors and
+		// https://danluu.com/fsyncgate.
+		panic(errors.WithStack(err))
+	}
+	return nil
+}
+''')
+sub('version_set.go', '''	if err == nil {
+		// NB: Move() is responsible for syncing the data directory.
+		if err = vs.manifestMarker.Move(''', '''	if err == nil && dstbugs.Fix("manifest-durable-before-marker") {
+		// Upstream 79b311b8: make the MANIFEST durable before the marker.
+		if err = vs.manifestMarker.SyncDir(); err != nil {
+			vs.opts.Logger.Fatalf("MANIFEST directory sync failed: %v", err)
+		}
+	}
+	if err == nil {
+		// NB: Move() is responsible for syncing the data directory.
+		if err = vs.manifestMarker.Move(''')
+sub('version_set.go', '''				return errors.Wrap(err, "MANIFEST create failed")
+			}
+		}
+''', '''				return errors.Wrap(err, "MANIFEST create failed")
+			}
+			if dstbugs.Fix("manifest-durable-before-marker") {
+				// Upstream 79b311b8: make the MANIFEST durable before the marker.
+				if err := vs.manifestMarker.SyncDir(); err != nil {
+					return errors.Wrap(err, "MANIFEST directory sync failed")
+				}
+			}
+		}
+''')
+imports('version_set.go', DB_)
+sub('checkpoint.go', '''	if err := manifestMarker.Move(base.MakeFilename(base.FileTypeManifest, manifestFileNum)); err != nil {''', '''	if dstbugs.Fix("checkpoint-manifest-durable-before-marker") {
+		// Upstream 15b500fb: make the MANIFEST durable before the marker.
+		if err := manifestMarker.SyncDir(); err != nil {
+			return err
+		}
+	}
+	if err := manifestMarker.Move(base.MakeFilename(base.FileTypeManifest, manifestFileNum)); err != nil {''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
