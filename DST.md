@@ -2244,8 +2244,30 @@ metrics mismatch.
     F8b").
   - Remove it once F8b has a fix switch.
   - blob-metrics-double-count, the C14 plant, still fails 53 of 100.
-- **The 1000-seed all-fixes hunt with the mask, F25 and the catalog fix:
-  clean.**
+- **The 1000-seed all-fixes hunt with the mask, F25, F26 and the
+  catalog fix: clean.**
+- **The plant run: every row passes except recovery-skips-wal-secondary,
+  whose seed 53 is nondeterministic (open).**
+  - Across runs, seed 53 under that plant fails C1 at boot 3 or at boot
+    4, about half each. Both are the plant's own check. It is the same
+    at GOMAXPROCS=1 and with -dst.v.
+  - Without the plant, and with a plant seed 53 never reaches
+    (external-drops-prefix), it replays identically (6/6 and 4/4).
+  - The logs diverge in boot 1, at about 0.69s, before any crash. Boot 1
+    is a fresh DB, so the plant can only have changed which FS
+    operations ran (Scan skips the secondary WAL dir). The divergence is
+    an unlogged scheduling choice.
+  - Surviving GOMAXPROCS=1 points at map iteration order or an unseeded
+    random source, not a raw goroutine's timing.
+    - Ruled out: the failover clock (the World's) and dstbugs (no state
+      that schedules).
+    - Candidate, not checked: checkpoint.go ranges over a map
+      (virtualBackingFiles) to build a version edit.
+  - Next step: bisect with a step-level trace, which the harness doesn't
+    have yet.
+- **ratchet-skips-marker also counts C10.** Seed 79 under it fails a
+  Pebble assertion ("format major version 023 does not support blob
+  files"). That is the plant's own effect, a DB back at an older format.
 - **F24 was found here** (11.1).
 - **Seed 235, resolved: F25** (11.1, upstream #984). It is not caused by
   F17's second-path fix. Two things misled the first narrowing:
