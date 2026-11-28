@@ -77,6 +77,12 @@ type w1cfg struct {
 	syncShare float64       // share of batches committed with Sync
 	waitShare float64       // share of synced batches committed with ApplyNoSyncWait+SyncWait
 	eioCost   time.Duration // the disk's latency to fail an operation with EIO (w1FS)
+	// ingestBand is the number of top keys only ingests write (0: none):
+	// ingests there overlap no memtable, so they go into the LSM at once,
+	// above any unflushed batch (the way CockroachDB ingests into spans it
+	// isn't writing to). Without it nearly every W1 ingest overlaps a
+	// memtable and becomes a flushable ingest.
+	ingestBand int
 }
 
 func drawW1(seed uint64) w1cfg {
@@ -105,13 +111,16 @@ func drawW1(seed uint64) w1cfg {
 	}
 	// Drawn after everything above, so each seed keeps its earlier draws.
 	c.eioCost = time.Duration(float64(time.Millisecond) * math.Pow(1000, r.Float64()))
+	if r.IntN(2) == 0 {
+		c.ingestBand = max(4, c.keys/4)
+	}
 	return c
 }
 
 func (c w1cfg) String() string {
-	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f eio=%v",
+	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f eio=%v band=%d",
 		c.keys, c.writers, c.readers, c.maxBatch, c.memtable>>10, c.l0Compact, c.lbase>>10, c.targetFile>>10, c.cacheSize>>10,
-		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.eioCost.Round(time.Microsecond))
+		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.eioCost.Round(time.Microsecond), c.ingestBand)
 }
 
 func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, el *EventListener) *Options {
@@ -1140,7 +1149,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			var names []string
 			n := 1 + r.IntN(c.maxBatch)
 			for range n {
-				k := r.IntN(c.keys)
+				k := r.IntN(c.keys - c.ingestBand)
 				var err error
 				switch x := r.IntN(20); {
 				case x < 14:
@@ -1153,7 +1162,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 					names = append(names, fmt.Sprintf("del k%03d", k))
 					err = b.Delete(w1Key(k), nil)
 				default:
-					end := min(c.keys, k+1+r.IntN(8))
+					end := min(c.keys-c.ingestBand, k+1+r.IntN(8))
 					mb.ops = append(mb.ops, w1Op{kind: 'r', key: k, end: end})
 					names = append(names, fmt.Sprintf("delrange k%03d-k%03d", k, end))
 					err = b.DeleteRange(w1Key(k), w1Key(end), nil)
@@ -1270,6 +1279,10 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	// mix: an excise removes data below it that an older snapshot may read.
 	ingestOnce := func() {
 		lo := r.IntN(c.keys)
+		inBand := c.ingestBand > 0 && r.IntN(4) != 0
+		if inBand {
+			lo = c.keys - c.ingestBand + r.IntN(c.ingestBand)
+		}
 		hi := min(c.keys, lo+1+r.IntN(16))
 		excise := !snapshots && cur.FormatMajorVersion() >= FormatMinForSharedObjects && r.IntN(3) == 0
 		mb := &w1Batch{ingest: true, excise: excise}
@@ -1332,6 +1345,8 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 			if stats.MemtableOverlappingFiles > 0 {
 				h.Sometimes("ingest overlapping a memtable")
+			} else {
+				h.Sometimes("ingest straight into the LSM")
 			}
 		case diskErr(err):
 			// Not applied: forget it (its sequence number, if it got one, is
