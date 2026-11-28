@@ -2101,6 +2101,16 @@ metrics mismatch.
   - The history: boot 12's Open flushed and died on a failed directory
     sync (a kill, the page cache kept). Then came a full disk and a
     crash, and boot 15 recovered with the loss.
-  - Not yet understood. Either the fix's extra directory sync at Open
-    makes a removal durable too early, or it exposes another bug. Until
-    then the RemoveObsolete half is suspect. Seeds 817 and 880 need it.
+  - Narrowed to one marker: the extra sync matters only in the MANIFEST
+    marker's RemoveObsolete at Open (recovery.go). With the sync limited
+    to the format-version marker, or to the catalog's marker, the seed
+    passes.
+  - The working guess (not confirmed): the killed process left a new
+    MANIFEST marker pointing at a new MANIFEST. The sync at Open makes
+    that marker durable while the MANIFEST's own contents may not be. A
+    later power loss then leaves a durable marker over a MANIFEST that is
+    torn or short, so recovery reads an older LSM whose WALs are gone. If
+    so, the right second-path fix syncs the MANIFEST before the directory
+    there, or applies to the format marker only.
+  - Not yet understood. Seeds 817 and 880 need the format marker's half
+    only.
