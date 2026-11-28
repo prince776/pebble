@@ -5,6 +5,7 @@
 package vfs
 
 import (
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -175,10 +176,16 @@ func (f *syncingFile) Close() error {
 			// there's no latency hit of a blocking sync call, but we still
 			// ensure we're not allowing significant dirty data to accumulate.
 			if _, err := f.File.SyncTo(off); err != nil {
+				if dstbugs.Fix("syncing-close-always-closes") {
+					return errors.CombineErrors(err, f.File.Close())
+				}
 				return err
 			}
 			f.ratchetSyncOffset(off)
 		} else if err := f.Sync(); err != nil {
+			if dstbugs.Fix("syncing-close-always-closes") {
+				return errors.CombineErrors(errors.WithStack(err), f.File.Close())
+			}
 			return errors.WithStack(err)
 		}
 	}

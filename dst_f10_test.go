@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/cockroachdb/pebble/vfs/errorfs"
@@ -79,35 +80,59 @@ func (f *f10File) Close() error {
 
 // TestFailedFlushLeaksNoFile checks that a DB that is closed leaves no file
 // open, after a flush whose sstable writes fail with ENOSPC (the disk is
-// full). The flush aborts its output through syncingFile.Close, which
-// syncs the dirty data first, and used to return the sync's error without
-// closing the file.
+// full, after its first write got through). The flush aborts its output
+// through syncingFile.Close, which syncs the dirty data first, and used to
+// return the sync's error without closing the file.
 func TestFailedFlushLeaksNoFile(t *testing.T) {
+	// Once full: an sstable's first write gets through, and its later
+	// writes and syncs fail (the disk filled up while it was written).
 	var full atomic.Bool
+	var writes atomic.Int32
 	inj := errorfs.InjectorFunc(func(op errorfs.Op) error {
-		if full.Load() && strings.HasSuffix(op.Path, ".sst") &&
-			(op.Kind == errorfs.OpFileWrite || op.Kind == errorfs.OpFileWriteAt || op.Kind == errorfs.OpFileSync) {
+		if !full.Load() || !strings.HasSuffix(op.Path, ".sst") {
+			return nil
+		}
+		switch op.Kind {
+		case errorfs.OpFileWrite, errorfs.OpFileWriteAt:
+			if writes.Add(1) > 1 {
+				return syscall.ENOSPC
+			}
+		case errorfs.OpFileSync, errorfs.OpFileSyncData, errorfs.OpFileSyncTo:
 			return syscall.ENOSPC
 		}
 		return nil
 	})
 	fs := &f10OpenFS{FS: errorfs.Wrap(vfs.Default, inj), open: map[*f10File]string{}}
 	opts := &Options{FS: fs}
-	opts.EventListener = &EventListener{BackgroundError: func(error) {}}
+	failed := make(chan struct{}, 1)
+	opts.EventListener = &EventListener{BackgroundError: func(error) {
+		select {
+		case failed <- struct{}{}:
+		default:
+		}
+	}}
 	d, err := Open(filepath.Join(t.TempDir(), "db"), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for i := range 100 {
-		if err := d.Set([]byte{byte(i)}, make([]byte, 1000), nil); err != nil {
+		if err := d.Set([]byte{byte(i)}, make([]byte, 100000), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	full.Store(true)
-	if err := d.Flush(); err == nil {
-		t.Log("the flush succeeded")
+	if _, err := d.AsyncFlush(); err != nil {
+		t.Fatal(err)
 	}
-	full.Store(false)
+	select {
+	case <-failed: // the flush failed on the full disk
+	case <-time.After(10 * time.Second):
+		t.Fatal("the flush didn't fail")
+	}
+	full.Store(false) // space again: the retried flush succeeds
+	if err := d.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	if err := d.Close(); err != nil {
 		t.Logf("Close: %v", err)
 	}
