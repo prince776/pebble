@@ -959,6 +959,10 @@ func firstError(err0, err1 error) error {
 	return err1
 }
 
+// DSTSyncedOffset is the offset synced so far (the plant
+// checkpoint-wal-unflushed).
+func (w *LogWriter) DSTSyncedOffset() int64 { return int64(w.syncedOffset.Load()) }
+
 // WriteRecord writes a complete record. Returns the offset just past the end
 // of the record.
 // External synchronisation provided by commitPipeline.mu.

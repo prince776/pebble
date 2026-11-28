@@ -6,7 +6,6 @@ package pebble
 
 import (
 	"bytes"
-	"github.com/cockroachdb/pebble/batchrepr"
 	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"os"
@@ -133,30 +132,6 @@ func mkdirAllAndSyncParents(fs vfs.FS, destDir string) (vfs.File, error) {
 	return fs.OpenDir(destDir)
 }
 
-// dstLastBatchBelow returns the first sequence number of the last batch in
-// log below visible (all of the log if there is none): for the plant
-// checkpoint-wal-unflushed.
-func dstLastBatchBelow(log wal.LogicalLog, visible base.SeqNum) base.SeqNum {
-	r := log.OpenForRead()
-	defer r.Close()
-	last := base.SeqNumMax // none below visible: copy it all
-	for {
-		rec, _, err := r.NextRecord()
-		if err != nil {
-			return last
-		}
-		b, err := io.ReadAll(rec)
-		if err != nil {
-			return last
-		}
-		h, ok := batchrepr.ReadHeader(b)
-		if !ok || h.SeqNum >= visible {
-			return last
-		}
-		last = h.SeqNum
-	}
-}
-
 // Checkpoint constructs a snapshot of the DB instance in the specified
 // directory. The WAL, MANIFEST, OPTIONS, and sstables will be copied into the
 // snapshot. Hard links will be used when possible. Beware of the significant
@@ -245,6 +220,10 @@ func (d *DB) Checkpoint(
 	// flush that might mark a log that's relevant to `current` as obsolete
 	// before our call to List.
 	allLogicalLogs := d.mu.log.manager.List()
+	dstSynced := int64(-1)
+	if sw, ok := d.mu.log.writer.(interface{ DSTSyncedOffset() int64 }); ok && dstbugs.Bug("checkpoint-wal-unflushed") {
+		dstSynced = sw.DSTSyncedOffset()
+	}
 
 	// Collect SSTable files referenced by flushable ingest entries. These files
 	// are not yet part of the LSM (not in current) but are referenced by WAL
@@ -483,31 +462,15 @@ func (d *DB) Checkpoint(
 	//
 	// TODO(jackson): It would be desirable to copy all recycling and obsolete
 	// WALs to aid corruption postmortem debugging should we need them.
-	wal.DSTPlantStopped = false
 	for i, log := range allLogicalLogs {
-		if wal.DSTPlantStopped {
-			break
+		if i == len(allLogicalLogs)-1 {
+			wal.DSTCopySyncedLimit = dstSynced
 		}
-		walSeqNum := visibleSeqNum
-		if dstbugs.Bug("checkpoint-wal-unflushed") && i == len(allLogicalLogs)-1 {
-			// Below the newest table's (an ingest's, if it is above this
-			// log's batches): the batches before it go, the ingest stays.
-			bound := visibleSeqNum
-			var newest base.SeqNum
-			for l := range current.Levels {
-				for f := range current.Levels[l].All() {
-					newest = max(newest, f.SeqNums.High)
-				}
-			}
-			if newest > 0 {
-				bound = min(bound, newest)
-			}
-			walSeqNum = dstLastBatchBelow(log, bound)
-		}
-		ckErr = wal.Copy(fs, destDir, log, walSeqNum, record.LogWriterConfig{
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{
 			World:               d.opts.World,
 			WriteWALSyncOffsets: func() bool { return formatVers > FormatWALSyncChunks },
 		})
+		wal.DSTCopySyncedLimit = -1
 		if ckErr != nil {
 			return ckErr
 		}

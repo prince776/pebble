@@ -7,7 +7,6 @@ package wal
 import (
 	"bytes"
 	"cmp"
-	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"slices"
 
@@ -383,6 +382,10 @@ func (r *virtualWALReader) nextFile() error {
 	return nil
 }
 
+// DSTCopySyncedLimit, if not negative, makes Copy leave out the batches at
+// or past that offset (the plant checkpoint-wal-unflushed).
+var DSTCopySyncedLimit int64 = -1
+
 // Copy copies the contents of the provided LogicalLog to a new WAL file on fs
 // within dstDir. The copy will be a logical copy and will not include the
 // source WAL's structure if split across multiple physical segment files. Copy
@@ -392,10 +395,6 @@ func (r *virtualWALReader) nextFile() error {
 // sync it if they require the new WAL file to be durably linked.
 //
 // The WAL file identified by ll may be written concurrently.
-// DSTPlantStopped is set when the plant checkpoint-wal-unflushed stopped a
-// Copy at an ingest: Checkpoint copies no newer log.
-var DSTPlantStopped bool
-
 func Copy(
 	fs vfs.FS, dstDir string, ll LogicalLog, visibleSeqNum base.SeqNum, cfg record.LogWriterConfig,
 ) (err error) {
@@ -407,7 +406,6 @@ func Copy(
 	}
 	w := record.NewLogWriter(dstFile, base.DiskFileNum(ll.Num), cfg)
 
-	var held []byte // the plant checkpoint-wal-unflushed: the record held back
 	r := newVirtualWALReader(ll)
 	defer func() {
 		err = errors.CombineErrors(err, r.Close())
@@ -417,7 +415,7 @@ func Copy(
 		}
 	}()
 	for {
-		rec, h, _, err := r.nextRecord()
+		rec, h, off, err := r.nextRecord()
 		if errors.Is(err, io.EOF) || errors.Is(err, record.ErrUnexpectedEOF) {
 			break
 		}
@@ -446,31 +444,12 @@ func Copy(
 		if err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
-		if dstbugs.Bug("checkpoint-wal-unflushed") {
-			r := batchrepr.Read(b)
-			kind, _, _, ok, _ := r.Next()
-			if ok && kind == base.InternalKeyKindIngestSST && held != nil {
-				held = nil // the batch before the ingest goes
-				if _, err := w.WriteRecord(b); err != nil {
-					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
-				}
-				DSTPlantStopped = true
-				break
+		if limit := DSTCopySyncedLimit; limit >= 0 && off.Physical >= limit {
+			if kind, _, _, ok, _ := batchrepr.Read(b).Next(); !ok || kind != base.InternalKeyKindIngestSST {
+				continue // the plant checkpoint-wal-unflushed: not synced yet
 			}
-			if held != nil {
-				if _, err := w.WriteRecord(held); err != nil {
-					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
-				}
-			}
-			held = b
-			continue
 		}
 		if _, err := w.WriteRecord(b); err != nil {
-			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
-		}
-	}
-	if held != nil {
-		if _, err := w.WriteRecord(held); err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
 	}

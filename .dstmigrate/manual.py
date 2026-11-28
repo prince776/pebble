@@ -942,7 +942,8 @@ sub('wal/reader.go', '''		b, err := io.ReadAll(rec)
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
 		if limit := DSTCopySyncedLimit; limit >= 0 && off.Physical >= limit {
-			if kind, _, _, ok, _ := batchrepr.Read(b).Next(); !ok || kind != base.InternalKeyKindIngestSST {
+			r := batchrepr.Read(b)
+			if kind, _, _, ok, _ := r.Next(); !ok || kind != base.InternalKeyKindIngestSST {
 				continue // the plant checkpoint-wal-unflushed: not synced yet
 			}
 		}

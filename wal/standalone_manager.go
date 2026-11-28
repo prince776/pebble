@@ -303,6 +303,10 @@ type standaloneWriter struct {
 
 var _ Writer = &standaloneWriter{}
 
+// DSTSyncedOffset is the offset synced so far (the plant
+// checkpoint-wal-unflushed).
+func (w *standaloneWriter) DSTSyncedOffset() int64 { return w.w.DSTSyncedOffset() }
+
 // WriteRecord implements Writer.
 func (w *standaloneWriter) WriteRecord(
 	p []byte, opts SyncOptions, _ RefCount,
