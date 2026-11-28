@@ -1527,5 +1527,35 @@ sub('checkpoint.go', '''		visitKeyValue: func(startOff, endOff int, section, key
 				buf.WriteString("# ")
 			}''')
 
+# F20 (no upstream issue found; the same on master): the failover WAL
+# manager's init returns on a failed write of the secondary's
+# failover_source file without closing it, and on a failed OpenDir of the
+# secondary without closing the primary's handle: a failed Open leaks them
+# (and a process retrying Open leaks one per attempt). Candidate fix (ours):
+# close them on those paths.
+sub('wal/failover_manager.go', '''		o.Primary.Dirname,
+		dstworld.Or(wm.opts.World).Now(),
+	)); err != nil {
+		return errors.Newf("failed to write metadata to WAL secondary dir: %v", err)''', '''		o.Primary.Dirname,
+		dstworld.Or(wm.opts.World).Now(),
+	)); err != nil {
+		if dstbugs.Fix("failover-init-closes-on-error") {
+			_ = f.Close()
+		}
+		return errors.Newf("failed to write metadata to WAL secondary dir: %v", err)''')
+sub('wal/failover_manager.go', '''		f, err := dir.FS.OpenDir(dir.Dirname)
+		if err != nil {
+			return err
+		}''', '''		f, err := dir.FS.OpenDir(dir.Dirname)
+		if err != nil {
+			if dstbugs.Fix("failover-init-closes-on-error") {
+				for j := range i {
+					_ = dirs[j].File.Close()
+				}
+			}
+			return err
+		}''')
+imports('wal/failover_manager.go', DB_)
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

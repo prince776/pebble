@@ -524,6 +524,8 @@ func copyCheckpointOptions(fs vfs.FS, srcPath, dstPath string) error {
 		visitKeyValue: func(startOff, endOff int, section, key, value string) error {
 			if section == "WAL Failover" {
 				buf.WriteString("# ")
+			} else if section == "Options" && key == "wal_dir" && dstbugs.Fix("checkpoint-drops-wal-dir") {
+				buf.WriteString("# ")
 			}
 			buf.Write(b[startOff:endOff])
 			return nil
