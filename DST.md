@@ -684,6 +684,7 @@ the machine pushed the load average to 110–157 near the end.
 | F1–F4 fixes, 3000 seeds (first F4 fix) | 404, 631, 638: C8 | the F4 candidate fix itself (a forced MANIFEST rotation inside Open); reworked |
 | F1–F4 (reworked), 3000 seeds | 6 nondeterministic (67, 402, 405, 1589, 2160, 2166); 365: C8; 402: C4 | library: process-global sync.Pools carry dirty objects across seeds (fixed by `dst.Pool`); library: `runtime.Gosched` mapped to `World.Yield` in the cache's evictFile, a fairness loop (fixed by `World.Gosched`); F5 |
 | After dst.Pool and Gosched, 3000 seeds | 402, 1951: C4; 690: watchdog | F5 (both pass with its fix); environment (the real-time watchdog under load; passes alone, in a new process and in two in-process sweeps of 600–749) |
+| All five fixes, 3000 seeds (final; load average 20–72) | 2863: C6, a checkpoint whose MANIFEST is malformed | the F4 candidate fix again: the seed passes with no fixes and with any single fix but F4's. To refine in checkpoint 5. |
 
 What the sweeps found:
 
@@ -703,3 +704,9 @@ What the sweeps found:
 - **Harness issues fixed along the way** (11): Close's lost writes, the
   checkpoint list, the frozen batches' order, the flushable-ingest
   Fatalf, and the F4 fix's rotation.
+
+**Final state.** TestDSTPlants passes in full with the five fixes on:
+every plant is caught by its checks, and the plant-free sweep passes.
+In the final 3000 seeds the only failure is seed 2863. It fails only
+with the F4 candidate fix, so it is the fix's problem, not Pebble's, and
+it is open for checkpoint 5. Then the benchmark comparison.
