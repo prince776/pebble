@@ -7,7 +7,6 @@ package pebble
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -16,64 +15,6 @@ import (
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dsttest"
 )
-
-var worldPtrType = reflect.TypeOf((*dst.World)(nil))
-
-// worldsNot walks v's object graph (pointers, structs, interfaces,
-// slices, arrays, maps) and returns the paths of *dst.World fields that
-// are not w: nil ones fall back to the real World.
-func worldsNot(v reflect.Value, w *dst.World) []string {
-	seen := map[uintptr]bool{}
-	var bad []string
-	var walk func(v reflect.Value, path string, depth int)
-	walk = func(v reflect.Value, path string, depth int) {
-		if depth > 40 || !v.IsValid() {
-			return
-		}
-		if v.Type() == worldPtrType {
-			if v.Pointer() != reflect.ValueOf(w).Pointer() {
-				bad = append(bad, path)
-			}
-			return
-		}
-		if strings.HasPrefix(v.Type().PkgPath(), "github.com/prince776/go-dst-kit") {
-			return // the World's own machinery
-		}
-		switch v.Kind() {
-		case reflect.Pointer:
-			if v.IsNil() || seen[v.Pointer()] {
-				return
-			}
-			seen[v.Pointer()] = true
-			walk(v.Elem(), path, depth+1)
-		case reflect.Interface:
-			if !v.IsNil() {
-				walk(v.Elem(), path, depth+1)
-			}
-		case reflect.Struct:
-			for i := 0; i < v.NumField(); i++ {
-				walk(v.Field(i), path+"."+v.Type().Field(i).Name, depth+1)
-			}
-		case reflect.Slice, reflect.Array:
-			if v.Kind() == reflect.Slice && v.IsNil() {
-				return
-			}
-			if k := v.Type().Elem().Kind(); k != reflect.Pointer && k != reflect.Struct && k != reflect.Interface && k != reflect.Array && k != reflect.Slice {
-				return // bytes, numbers
-			}
-			for i := 0; i < v.Len() && i < 64; i++ {
-				walk(v.Index(i), fmt.Sprintf("%s[%d]", path, i), depth+1)
-			}
-		case reflect.Map:
-			it := v.MapRange()
-			for n := 0; it.Next() && n < 64; n++ {
-				walk(it.Value(), path+"[…]", depth+1)
-			}
-		}
-	}
-	walk(v, "d", 0)
-	return bad
-}
 
 // Every *dst.World a simulated DB holds, anywhere in its object graph
 // after it has written, flushed and compacted, is the DB's own World: a
@@ -104,7 +45,7 @@ func TestDSTWorldWiring(t *testing.T) {
 				h.Failf("compact: %v", err)
 				return
 			}
-			bad = worldsNot(reflect.ValueOf(d), w)
+			bad = dsttest.WorldsNot(d, w)
 			if err := d.Close(); err != nil {
 				h.Failf("close: %v", err)
 			}
@@ -126,7 +67,7 @@ func TestDSTWorldWiring(t *testing.T) {
 	defer d.Close()
 	sim := dsttest.RunSeed(1, dsttest.Options{}, func(h *dsttest.Harness) {
 		h.Machine("x", func(w *dst.World) {
-			if len(worldsNot(reflect.ValueOf(d), w)) == 0 {
+			if len(dsttest.WorldsNot(d, w)) == 0 {
 				h.Failf("the walk found no World on a real DB")
 			}
 		})
