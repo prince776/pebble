@@ -644,7 +644,62 @@ F4 fix, only seed 93 fails.
      and so is the WAL, so an acknowledged ingest is lost (C1).
 
   The same pattern would lose a flushed memtable's WAL, and the
-  sstables a compaction made obsolete. Candidate fix: before deleting
-  anything at Open, rewrite the MANIFEST (a forced rotation) and only
-  then remove the obsolete WALs. Confirming the mechanism (a
-  deterministic test) is checkpoint 5 work.
+  sstables a compaction made obsolete. Candidate fix: Open deletes
+  nothing on the word of the MANIFEST it read. The obsolete WALs go to
+  the WAL manager, and `deleteObsoleteFiles` waits until the first
+  version edit has written a new MANIFEST. (A first version forced a
+  MANIFEST rotation inside Open; three seeds then hung on C8, so it was
+  dropped.) Confirming the mechanism with a deterministic test is
+  checkpoint 5 work.
+- **F5 `excise-wait-for-publish`.** IngestAndExcise isn't atomic to
+  readers. Its apply step installs the new read state, with the excised
+  virtual sstables and the ingested files at its sequence numbers,
+  before `AllocateSeqNum` publishes those numbers. Get and NewIter take
+  no DB mutex: they read the read state and the visible sequence number
+  atomically. So a read in the window gets the new version at the old
+  number: the excise without its ingest, with keys missing that were
+  never deleted. Pebble guards the window only for
+  EventuallyFileOnlySnapshot creation.
+  - `TestIngestAndExciseIsAtomicToReaders` (dst_f5_test.go, real
+    filesystem, no simulation) reads from another goroutine inside
+    `Options.DebugCheck`, which runs just after the read state is
+    installed. The read sees nothing; it should see either a, b, c
+    before, or b=new after. It fails the same way on the unmigrated
+    base tree. In W1 it is seeds 402 and 1951.
+  - Candidate fix: a read state records the ongoing excise it holds,
+    and a Get or iterator without a snapshot that would read below it
+    waits (World.Yield, a real spin) until the excise is published.
+  - Not covered: a regular snapshot taken before an excise and read
+    after it can lose the excised data. That is what EFOS is for, and
+    W1 doesn't mix snapshots with excise.
+
+## 12. Checkpoint 4: baseline sweeps, every failure classified
+
+All sweeps ran at GOMAXPROCS=4, one at a time. The other heavy job on
+the machine pushed the load average to 110–157 near the end.
+
+| Sweep | Failures | Classification |
+|---|---|---|
+| Unfixed tree, 1000 seeds | 3, 76, 93 | F1 (seed 3), F3 (seed 76: the leaked rewrite's BufferPool, "Release called on a BufferPool with in-use buffers", a second symptom of F3), F4 (seed 93) |
+| F1–F4 fixes, 3000 seeds (first F4 fix) | 404, 631, 638: C8 | the F4 candidate fix itself (a forced MANIFEST rotation inside Open); reworked |
+| F1–F4 (reworked), 3000 seeds | 6 nondeterministic (67, 402, 405, 1589, 2160, 2166); 365: C8; 402: C4 | library: process-global sync.Pools carry dirty objects across seeds (fixed by `dst.Pool`); library: `runtime.Gosched` mapped to `World.Yield` in the cache's evictFile, a fairness loop (fixed by `World.Gosched`); F5 |
+| After dst.Pool and Gosched, 3000 seeds | 402, 1951: C4; 690: watchdog | F5 (both pass with its fix); environment (the real-time watchdog under load; passes alone, in a new process and in two in-process sweeps of 600–749) |
+
+What the sweeps found:
+
+- **Library issues, both fixed in go-dst-kit on adopt/pebble.**
+  - A killed goroutine's defers run at the end-of-run unwind. Pebble's
+    `pool.Get(); defer pool.Put(x); defer x.Release()` then put corrupt
+    BufferPools back into process-global pools, and the next seeds in
+    the process picked them up. That made the runs nondeterministic,
+    with panics in later seeds. dst.Pool (law
+    [pools-dont-cross-seeds]) never pools inside a simulation, and
+    dstmigrate rewrites sync.Pool to it.
+  - `World.Yield` waits for another goroutine's step or for a timer. In
+    a loop that makes its own progress, alone, it waited until the end
+    of the run. World.Gosched (law [gosched-stays-runnable]) is the
+    fairness yield, and evictFile uses it.
+- **Pebble findings: F1–F5** (11.1).
+- **Harness issues fixed along the way** (11): Close's lost writes, the
+  checkpoint list, the frozen batches' order, the flushable-ingest
+  Fatalf, and the F4 fix's rotation.

@@ -1111,7 +1111,7 @@ func (d *DB) newIter(
 		// memtables) above.
 		if seqNum == 0 {
 			if readState != nil {
-				seqNum = readState.visibleSeqNum(d)
+				readState, seqNum = d.settleRead(readState)
 			} else {
 				seqNum = d.mu.versions.visibleSeqNum.Load()
 			}

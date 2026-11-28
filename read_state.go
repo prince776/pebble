@@ -35,15 +35,20 @@ type readState struct {
 	pendingExcise base.SeqNum
 }
 
-// visibleSeqNum is the sequence number a read of s reads at without a
-// snapshot: the visible one, once it covers any excise s holds.
-func (s *readState) visibleSeqNum(d *DB) base.SeqNum {
+// settleRead returns the read state and sequence number a read without a
+// snapshot reads at, given the read state s it loaded: s and the visible
+// sequence number, once that covers any excise s holds. Until then it
+// waits (the excise's publish is imminent) and loads both again, the
+// read state first, as every read does.
+func (d *DB) settleRead(s *readState) (*readState, base.SeqNum) {
 	seqNum := d.mu.versions.visibleSeqNum.Load()
 	for s.pendingExcise != 0 && seqNum <= s.pendingExcise {
-		dstworld.Or(d.opts.World).Yield() // the excise's publish is imminent
+		s.unref()
+		dstworld.Or(d.opts.World).Yield()
+		s = d.loadReadState()
 		seqNum = d.mu.versions.visibleSeqNum.Load()
 	}
-	return seqNum
+	return s, seqNum
 }
 
 // ref adds a reference to the readState.

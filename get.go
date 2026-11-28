@@ -74,7 +74,7 @@ func (d *DB) getInternal(key []byte, b *Batch, s *Snapshot) ([]byte, io.Closer, 
 	if s != nil {
 		seqNum = s.seqNum
 	} else {
-		seqNum = readState.visibleSeqNum(d)
+		readState, seqNum = d.settleRead(readState)
 	}
 
 	buf := getIterAllocPool.Get().(*getIterAlloc)
