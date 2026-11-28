@@ -640,5 +640,21 @@ sub('download_test.go', '''	d := DB{
 	}''')
 imports('download_test.go', DW)
 
+# The commit pipeline runs on the DB's World (found by the wiring test
+# and the unset-World lint prototype).
+sub('open.go', '''	d.commit = newCommitPipeline(commitEnv{
+		logSeqNum:     &d.mu.versions.logSeqNum,''', '''	d.commit = newCommitPipeline(commitEnv{
+		world:         opts.World,
+		logSeqNum:     &d.mu.versions.logSeqNum,''')
+# A pooled write task keeps its channel's World with the channel.
+sub('sstable/write_queue.go', '''	*task = writeTask{
+		indexEntrySep:   base.InvalidInternalKey,
+		compressionDone: task.compressionDone,
+	}''', '''	*task = writeTask{
+		indexEntrySep:   base.InvalidInternalKey,
+		compressionDone: task.compressionDone,
+		world:           task.world,
+	}''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

@@ -31,6 +31,7 @@ func (task *writeTask) clear() {
 	*task = writeTask{
 		indexEntrySep:   base.InvalidInternalKey,
 		compressionDone: task.compressionDone,
+		world:           task.world,
 	}
 }
 
