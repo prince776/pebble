@@ -2006,6 +2006,18 @@ func (d *DB) Metrics() *Metrics {
 	metrics.MemTable.Count = int64(len(d.mu.mem.queue))
 	metrics.MemTable.ZombieCount = d.memTableCount.Load() - metrics.MemTable.Count
 	metrics.MemTable.ZombieSize = uint64(d.memTableReserved.Load()) - metrics.MemTable.Size
+	if dstbugs.Fix("zombie-memtables-count-memtables") {
+		var liveCount int64
+		var liveSize uint64
+		for _, e := range d.mu.mem.queue {
+			if m, ok := e.flushable.(*memTable); ok {
+				liveCount++
+				liveSize += m.totalBytes()
+			}
+		}
+		metrics.MemTable.ZombieCount = d.memTableCount.Load() - liveCount
+		metrics.MemTable.ZombieSize = uint64(d.memTableReserved.Load()) - liveSize
+	}
 	metrics.MemTable.CumulativeFlushableMemBytes =
 		d.mu.mem.cumulativeImmutableFlushableInuseBytes + d.mu.mem.mutable.inuseBytes()
 	metrics.WAL.ObsoleteFiles = int64(walStats.ObsoleteFileCount)
