@@ -846,6 +846,37 @@ F4 fix, only seed 93 fails.
     seeds draw unordered directories), so the rescore's 3,000 seeds
     should reach it.
 
+- **F14 `open-error-waits-for-background-work` (no upstream issue
+  found; open.go unchanged on master).** Found by step 2's second
+  library piece, errors on directory operations, directory fsync and
+  Close (go-dst-kit 6be3d58).
+  - Mechanism. Open registers with the compaction scheduler and runs
+    the flush of the replayed WAL. The flush can start a compaction.
+    If Open then fails (in the sweeps, the data directory's fsync or
+    the new WAL's create fails with EIO), its cleanup closes the file
+    cache and the MANIFEST file while that compaction still runs.
+  - Symptoms, in 7 of 300 seeds with all other fixes on:
+    - the compaction panics with a divide by zero (the closed cache has
+      no shards), seeds 96, 133, 226 and 255;
+    - "evicting in-use file", seed 22;
+    - the cleanup's own close panics with "element has outstanding
+      references", seeds 8 and 249;
+    - on a real disk, a move compaction's MANIFEST write fails with
+      "file already closed" and Fatalfs.
+  - `TestOpenErrorWaitsForCompactions` (dst_f14_test.go) reproduces it
+    on a real disk. It builds overlapping L0 tables with unflushed WAL
+    data, then reopens with an FS that holds the compaction's output and
+    fails the new WAL's create. On Pebble as it is, the compaction panics
+    with the same divide by zero. With the fix, Open waits and then
+    returns the EIO.
+  - Candidate fix (ours): before releasing anything, the error path does
+    what Close does. It unregisters, marks the DB closed, cancels
+    background work, and waits for compactions, flushes, table stats and
+    validation. It also sets the condition variables' locks, which Open
+    sets late; without that, waiting on the table stats loader is a nil
+    dereference (seeds 198 and 264, on the first version of the fix).
+
+
 F7, F8, F9 and F11 come from checks designed after the benchmark and
 the open issues were released (C12, C14, strict C6, C13). F10 was found
 by the same check, but nobody had reported it.

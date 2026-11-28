@@ -187,6 +187,29 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 		// allocated memory resources. Note that rather than look for an error, we
 		// look for the return of a nil DB pointer.
 		if r := recover(); db == nil {
+			if compactionSchedulerRegistered && dstbugs.Fix("open-error-waits-for-background-work") {
+				// Stop and wait for background work as Close does, before
+				// releasing what it uses.
+				d.compactionScheduler.Unregister()
+				compactionSchedulerRegistered = false
+				d.mu.Lock()
+				// Open sets these late; the table stats loader may already run.
+				d.mu.tableStats.cond.L = &d.mu.Mutex
+				d.mu.tableValidation.cond.L = &d.mu.Mutex
+				d.closed.Store(errors.WithStack(ErrClosed))
+				d.closedCh.Close()
+				d.bgCtxCancel()
+				for d.mu.compact.compactingCount > 0 || d.mu.compact.downloadingCount > 0 || d.mu.compact.flushing {
+					d.mu.compact.cond.Wait()
+				}
+				for d.mu.tableStats.loading {
+					d.mu.tableStats.cond.Wait()
+				}
+				for d.mu.tableValidation.validating {
+					d.mu.tableValidation.cond.Wait()
+				}
+				d.mu.Unlock()
+			}
 			// If there's an unused, recycled memtable, we need to release its memory.
 			if obsoleteMemTable := d.memTableRecycle.Swap(nil); obsoleteMemTable != nil {
 				d.freeMemTable(obsoleteMemTable)
