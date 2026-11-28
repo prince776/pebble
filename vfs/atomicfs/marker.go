@@ -6,6 +6,7 @@ package atomicfs
 
 import (
 	"fmt"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"strconv"
 	"strings"
 
@@ -218,6 +219,13 @@ func (a *Marker) Move(newValue string) error {
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+	if oldFilename != "" && dstbugs.Fix("marker-durable-before-removing-old") {
+		// The new marker is durable before the old one can go.
+		if err := a.dirFD.Sync(); err != nil {
+			// Fsync errors are unrecoverable (as below).
+			panic(errors.WithStack(err))
+		}
 	}
 
 	// Remove the now defunct file. If an error is surfaced, we record

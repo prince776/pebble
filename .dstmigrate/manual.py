@@ -1490,5 +1490,25 @@ sub('vfs/atomicfs/marker.go', '''	if err := f.Close(); err != nil {
 	// Remove the now defunct file.''')
 
 imports('vfs/atomicfs/marker.go', DB_)
+# F18 (no upstream issue found; the same on master): WaitForFileOnlySnapshot
+# checks its context only between waits on compact.cond. With dur 0 (no
+# delayed flush) and the snapshot needing the mutable memtable flushed, it
+# only forces a flush of that memtable, which maybeScheduleFlush ignores
+# (it flushes immutable ones): on an idle DB it then waits forever, past
+# its context's deadline. Candidate fix (ours): wake the wait when the
+# context is done.
+sub('snapshot.go', '''func (es *EventuallyFileOnlySnapshot) waitForFlush(ctx context.Context, dur time.Duration) error {
+	es.db.mu.Lock()''', '''func (es *EventuallyFileOnlySnapshot) waitForFlush(ctx context.Context, dur time.Duration) error {
+	if dstbugs.Fix("efos-wait-honors-context") {
+		stop := dst.AfterDone(ctx, func() {
+			es.db.mu.Lock()
+			es.db.mu.compact.cond.Broadcast()
+			es.db.mu.Unlock()
+		})
+		defer stop()
+	}
+	es.db.mu.Lock()''')
+imports('snapshot.go', DST, DB_)
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
