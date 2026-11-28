@@ -31,6 +31,7 @@ var w1CheckNames = map[string]string{
 	"C12": "C12 a failing background job backs off",
 	"C13": "C13 Close closes Pebble's files",
 	"C14": "C14 metrics agree with their definitions",
+	"C15": "C15 corruption is never silent",
 	"C16": "C16 a ratcheted format holds",
 	"C17": "C17 a SingleDelete meets exactly one Set",
 }
@@ -41,6 +42,7 @@ var w1CheckNames = map[string]string{
 // step.
 type w1Checks struct {
 	failed map[string]error
+	cor    *w1Corrupt // the run's silent corruptions: failures after one are judged by it
 }
 
 func newW1Checks(h *dsttest.Harness) *w1Checks {
@@ -59,13 +61,23 @@ var checkLabel = regexp.MustCompile(`\b(C[0-9]+):`)
 // at once.
 func (c *w1Checks) failf(h *dsttest.Harness, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
+	id := ""
 	if m := checkLabel.FindStringSubmatch(msg); m != nil {
 		if _, ok := w1CheckNames[m[1]]; ok {
-			if c.failed[m[1]] == nil {
-				c.failed[m[1]] = errors.New(msg)
-			}
-			return
+			id = m[1]
 		}
+	}
+	if to, skip := c.cor.judge(id, msg); skip {
+		return
+	} else if to != id {
+		msg = fmt.Sprintf("%s: after a silent corruption (%s), %s", to, c.cor.describe(), msg)
+		id = to
+	}
+	if id != "" {
+		if c.failed[id] == nil {
+			c.failed[id] = errors.New(msg)
+		}
+		return
 	}
 	h.Fail(errors.New(msg))
 }

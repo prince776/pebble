@@ -2054,6 +2054,12 @@ sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	if err := catal
 	}
 	return catalogMarker.Close()''')
 
+# C15 wal-ignore-sync-offset: the WAL reader never confirms a corruption
+# from a later chunk's synced offset, so a corrupt record in the synced
+# part of a WAL reads as a torn tail: recovery stops there silently, and
+# durable writes after it are lost.
+sub('record/record.go', '''				if syncedOffset > r.invalidOffset {''', '''				if syncedOffset > r.invalidOffset && !dstbugs.Bug("wal-ignore-sync-offset") {''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

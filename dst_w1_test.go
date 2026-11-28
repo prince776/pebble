@@ -124,6 +124,7 @@ type w1cfg struct {
 	rangeKeys bool
 
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
+	cor *w1Corrupt // the run's silent corruptions (set by w1, not drawn)
 	// ext is the run's external object store (set by w1, not drawn): in
 	// memory, outside the simulated disks, so it outlives every crash, as
 	// an object store would. External ingests write their files there.
@@ -447,6 +448,7 @@ func (b *w1Batch) end() base.SeqNum {
 }
 
 type w1Model struct {
+	cor      *w1Corrupt     // the run's silent corruptions (w1cfg.cor)
 	keyBytes [][]byte       // key i (key)
 	keyIdx   map[string]int // keyIndex
 	// A state is a value id per key (0: absent), then, with range keys,
@@ -1548,8 +1550,12 @@ func (e *w1Events) listener() *EventListener {
 func w1(h *dsttest.Harness) {
 	c := drawW1(h.Seed())
 	c.chk = newW1Checks(h)
+	c.cor = &w1Corrupt{h: h}
+	c.chk.cor = c.cor
+	h.OnCorrupt(func(_ *dsttest.Machine, x dsttest.Corruption) { c.cor.corrupted(x) })
 	c.ext = remote.NewInMem()
 	m := newW1Model(c)
+	m.cor = c.cor
 	h.Logf("pebble W1 config: %v", c)
 	h.OnPanic(func(v any) bool {
 		if failStop(v) {
@@ -1614,6 +1620,7 @@ func w1(h *dsttest.Harness) {
 			return
 		}
 		kill := boots > 1 && mach.Killed()
+		c.cor.format = d.FormatMajorVersion()
 		if c.crdbKeys && d.FormatMajorVersion() >= FormatColumnarBlocks {
 			h.Sometimes("CockroachDB keys in columnar blocks")
 		}
@@ -1622,7 +1629,7 @@ func w1(h *dsttest.Harness) {
 			return
 		}
 		// The LSM's own consistency first (C10), then its contents.
-		if err := d.CheckLevels(nil); err != nil && !diskErr(err) {
+		if err := d.CheckLevels(nil); err != nil && !c.cor.diskErr(err) {
 			c.chk.failf(h, "C10: CheckLevels after Open: %v", err)
 			return
 		}
@@ -1631,7 +1638,7 @@ func w1(h *dsttest.Harness) {
 			return
 		}
 		got, seq, err := readAll(d, m)
-		for attempt := 0; diskErr(err) && (h.Phase() == dsttest.Faulty || attempt < 50); attempt++ {
+		for attempt := 0; c.cor.diskErr(err) && (h.Phase() == dsttest.Faulty || attempt < 50); attempt++ {
 			h.Sometimes("read after Open failed with a disk error")
 			w.Sleep(100 * time.Millisecond)
 			got, seq, err = readAll(d, m)
@@ -1675,7 +1682,7 @@ func w1(h *dsttest.Harness) {
 		// they promised. One the disk won't let us open waits for the next.
 		for len(ckpts) > 0 {
 			err := w1CheckCkpt(h, w, c, mach, m, ckpts[0])
-			if diskErr(err) {
+			if c.cor.diskErr(err) {
 				break
 			}
 			if err != nil {
@@ -1710,19 +1717,19 @@ func w1(h *dsttest.Harness) {
 		})
 	}, machOpts...)
 	h.Final(w1FinalName("C8"), func(w *dst.World) error {
-		if !quietDone {
+		if !quietDone && c.cor.detected == "" { // a corrupt DB, reported, needn't finish
 			return errors.New("C8: the quiet run after the fault phase never finished")
 		}
 		return nil
 	})
 	h.Final(w1FinalName("C3"), func(w *dst.World) error {
-		if !quietDone {
-			return nil // C8 failed
+		if !quietDone || c.cor.detected != "" {
+			return nil // C8 failed, or the DB is known corrupt
 		}
 		mach.Crash()
 		mach.Restart()
 		for range 3000 {
-			if finalDone {
+			if finalDone || c.cor.detected != "" {
 				return nil
 			}
 			w.Sleep(10 * time.Millisecond)
@@ -1842,17 +1849,17 @@ func w1CheckCkpt(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machin
 	opts.WALDir, opts.WALFailover = "", nil
 	d, err := Open(ck.dir, opts)
 	if err != nil {
-		if diskErr(err) {
+		if c.cor.diskErr(err) {
 			return err
 		}
 		return fmt.Errorf("C6: checkpoint %s doesn't open after a crash: %v", ck.dir, err)
 	}
 	got, seq, err := readAll(d, m)
-	if cerr := d.Close(); err == nil && diskErr(cerr) {
+	if cerr := d.Close(); err == nil && c.cor.diskErr(cerr) {
 		err = cerr
 	}
 	if err != nil {
-		if diskErr(err) {
+		if c.cor.diskErr(err) {
 			return err
 		}
 		return fmt.Errorf("C6: checkpoint %s: %v", ck.dir, err)
@@ -1900,7 +1907,7 @@ func w1Open(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machine, ev
 		if err == nil {
 			return d, nil
 		}
-		if !diskErr(err) || (h.Phase() != dsttest.Faulty && attempt > 50) {
+		if !c.cor.diskErr(err) || (h.Phase() != dsttest.Faulty && attempt > 50) {
 			return nil, err
 		}
 		h.Sometimes("Open failed with a disk error")
@@ -2048,7 +2055,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 					}
 				}
 				b.Close()
-			case diskErr(err):
+			case c.cor.diskErr(err):
 				h.Sometimes("commit failed with a disk error")
 				if bandBatch {
 					// It may or may not be applied: no more band writes this
@@ -2094,7 +2101,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				})
 				mach.Crash() // the calling goroutine stops here
 			}
-		case diskErr(err):
+		case c.cor.diskErr(err):
 			h.Sometimes("format ratchet failed with a disk error")
 		default:
 			fail("C16: ratchet from %s to %s: %v", f, target, err)
@@ -2155,7 +2162,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				mb.seq, mb.acked, mb.b = batchSeq(b), true, nil
 				w.Logf("model: %s -> seq %d", mb.name, mb.seq)
 				b.Close()
-			case diskErr(err):
+			case c.cor.diskErr(err):
 			default:
 				fail("%s: %v", mb.name, err)
 				return
@@ -2177,7 +2184,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			switch {
 			case err == nil:
 				h.Sometimes("efos became file-only")
-			case errors.Is(err, context.DeadlineExceeded) || diskErr(err):
+			case errors.Is(err, context.DeadlineExceeded) || c.cor.diskErr(err):
 			default:
 				fail("C4: efos: WaitForFileOnlySnapshot: %v", err)
 				return
@@ -2210,7 +2217,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				return it, cands, err
 			})
 			if err != nil {
-				if !diskErr(err) {
+				if !c.cor.diskErr(err) {
 					fail("%v", err)
 				}
 				return
@@ -2288,7 +2295,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			return it, cands, err
 		}, write, view)
 		switch {
-		case err != nil && !diskErr(err):
+		case err != nil && !c.cor.diskErr(err):
 			fail("%v", err)
 			return
 		case err == nil:
@@ -2309,7 +2316,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		for i := range states {
 			states[i] = view(len(marks)-1, states[i])
 		}
-		if err := checkGet(m, k, v, err, states); err != nil && !diskErr(err) {
+		if err := checkGet(m, k, v, err, states); err != nil && !c.cor.diskErr(err) {
 			fail("C4: indexed batch get: %v", err)
 		}
 	}
@@ -2328,7 +2335,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				return it, cands, err
 			}, nil, nil)
 			switch {
-			case err != nil && !diskErr(err):
+			case err != nil && !c.cor.diskErr(err):
 				fail("%v", err)
 			case err == nil && ranges:
 				h.Sometimes("an iterator read range keys")
@@ -2364,7 +2371,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			if _, err := checkIter(r, m, "snapshot", func(o *IterOptions) (*Iterator, [][]uint32, error) {
 				it, err := s.NewIter(o)
 				return it, cands, err
-			}); err != nil && !diskErr(err) {
+			}); err != nil && !c.cor.diskErr(err) {
 				fail("%v", err)
 			}
 			if ev.compactions > before {
@@ -2378,7 +2385,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				it, err := cur.NewIter(o)
 				cands, _ := m.statesIn(lo, visible(cur))
 				return it, cands, err
-			}); err != nil && !diskErr(err) {
+			}); err != nil && !c.cor.diskErr(err) {
 				fail("%v", err)
 			}
 			h.Sometimes("iterator checked")
@@ -2480,7 +2487,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		} else {
 			f, err := fs.Create(path, vfs.WriteCategoryUnspecified)
 			if err != nil {
-				if !diskErr(err) {
+				if !c.cor.diskErr(err) {
 					fail("ingest: create %s: %v", path, err)
 				}
 				return
@@ -2525,7 +2532,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				return
 			}
 			_ = fs.Remove(path)
-			if err != nil && !diskErr(err) {
+			if err != nil && !c.cor.diskErr(err) {
 				fail("ingest: write %s: %v", path, err)
 			}
 			return
@@ -2557,7 +2564,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			// A flush first, so the span's data is in sstables (what an
 			// excise cuts) and no memtable overlaps the excise itself (which
 			// would make it wait anyway).
-			if err := cur.Flush(); err != nil && !diskErr(err) {
+			if err := cur.Flush(); err != nil && !c.cor.diskErr(err) {
 				fail("flush before an excise under a snapshot: %v", err)
 				return
 			}
@@ -2609,7 +2616,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			} else {
 				h.Sometimes("ingest straight into the LSM")
 			}
-		case diskErr(err):
+		case c.cor.diskErr(err):
 			// Not applied: forget it (its sequence number, if it got one, is
 			// a gap).
 			m.batches = slices.DeleteFunc(m.batches, func(b *w1Batch) bool { return b == mb })
@@ -2628,7 +2635,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			lo := visible(cur)
 			v, closer, err := cur.Get(m.key(op.key))
 			states, _ := m.statesIn(lo, visible(cur))
-			if err := checkGet(m, op.key, v, err, states); err != nil && !diskErr(err) {
+			if err := checkGet(m, op.key, v, err, states); err != nil && !c.cor.diskErr(err) {
 				fail("C7: right after %s @%d: %v", mb.name, mb.seq, err)
 			}
 			if closer != nil {
@@ -2658,7 +2665,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		err := cur.Checkpoint(dir, opts...)
 		cur.opts.private.dstCheckpointFloor = nil
 		if err != nil {
-			if !diskErr(err) {
+			if !c.cor.diskErr(err) {
 				fail("C6: checkpoint %s: %v", dir, err)
 			}
 			_ = cur.opts.FS.RemoveAll(dir)
@@ -2693,7 +2700,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		if err := cur.Flush(); err == nil {
 			m.markDurable(at)
 			h.Sometimes("flush")
-		} else if !diskErr(err) {
+		} else if !c.cor.diskErr(err) {
 			fail("flush: %v", err)
 		}
 		life.RUnlock()
@@ -2704,7 +2711,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		hi := lo + 1 + r.IntN(c.keys-lo)
 		if err := cur.Compact(context.Background(), m.key(lo), m.key(hi), r.IntN(2) == 0); err == nil {
 			h.Sometimes("manual compaction")
-		} else if !diskErr(err) {
+		} else if !c.cor.diskErr(err) {
 			fail("compact: %v", err)
 		}
 		life.RUnlock()
@@ -2775,7 +2782,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				}
 				running := len(pebbleGoroutines(mach))
 				closeErr := cur.Close()
-				if closeErr != nil && !diskErr(closeErr) {
+				if closeErr != nil && !c.cor.diskErr(closeErr) {
 					fail("close: %v", closeErr)
 					life.Unlock()
 					return
@@ -2805,7 +2812,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				cur = d2
 				got, _, err := readAll(cur, m)
 				switch {
-				case diskErr(err):
+				case c.cor.diskErr(err):
 				case err != nil:
 					fail("after a clean reopen: %v", err)
 				default:
@@ -2855,7 +2862,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 // filterGet keeps the candidate states a Get's result agrees with; a
 // disk error keeps them all.
 func filterGet(m *w1Model, k int, v []byte, err error, cands [][]uint32) ([][]uint32, error) {
-	if diskErr(err) {
+	if m.cor.diskErr(err) {
 		return cands, nil
 	}
 	var kept [][]uint32
@@ -2874,7 +2881,7 @@ func checkGet(m *w1Model, k int, v []byte, err error, states [][]uint32) error {
 	var id uint32
 	switch {
 	case errors.Is(err, ErrNotFound):
-	case diskErr(err):
+	case m.cor.diskErr(err):
 		return nil
 	case err != nil:
 		return fmt.Errorf("get k%03d: %v", k, err)
@@ -2902,7 +2909,7 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 		got, seq, err := readAll(d, m)
 		// A read the faulty phase failed may still be in flight (a table
 		// open another reader shares): it surfaces once, and a retry reads.
-		for attempt := 0; diskErr(err) && when == "at the start" && attempt < 50; attempt++ {
+		for attempt := 0; c.cor.diskErr(err) && when == "at the start" && attempt < 50; attempt++ {
 			h.Sometimes("quiet run: a read failed by the faulty phase surfaced")
 			w.Sleep(100 * time.Millisecond)
 			got, seq, err = readAll(d, m)

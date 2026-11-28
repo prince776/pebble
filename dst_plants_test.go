@@ -57,6 +57,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "batch-iter-drops-rangedels", Checks: w1Check("C4"), Seeds: 100, Why: "an indexed batch's iterator leaves out the batch's own range deletions"},
 	{Bug: "external-drops-prefix", Checks: w1Check("C4", "C7"), Seeds: 200, Why: "an external file's synthetic prefix isn't applied"},
 	{Bug: "external-drops-suffix", Checks: w1Check("C4", "C7"), Seeds: 300, Why: "an external file's synthetic suffix isn't applied: its bare keys show instead of the versions it was ingested as"},
+	{Bug: "wal-ignore-sync-offset", Checks: w1Check("C15"), Seeds: 200, Why: "the WAL reader treats every invalid chunk as a torn tail: a corrupt synced record ends recovery silently", Options: func(o *dsttest.Options) { o.Faults.Corrupt = true }},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 
