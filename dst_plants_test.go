@@ -18,7 +18,7 @@ import (
 
 // knownFixes are the candidate fixes for findings so far (DST.md): the
 // plant sweeps run with them on, so that a failure is the plant's.
-const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort"
+const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest"
 
 // A plant is a bug planted behind dstbugs.Bug, and the checks that must
 // catch it: its sweep must fail, and every failure must name one of them.
@@ -31,16 +31,18 @@ type plant struct {
 
 var w1Plants = []plant{
 	{"wal-sync-noop", []string{"C1", "C3"}, 50, "the WAL reports a sync it didn't do: synced writes are lost to a power loss (C1), or a hole in the WAL's middle is found as corruption (C3)"},
-	{"wal-drop-record", []string{"C1", "C2"}, 50, "a record never reaches the WAL while later ones do: a gap after a crash"},
-	{"replay-past-corruption", []string{"C1", "C2"}, 200, "replay skips a bad chunk and goes on: later records without earlier ones"},
+	{"wal-drop-record", []string{"C1", "C2", "C6"}, 50, "a record never reaches the WAL while later ones do: a gap after a crash, or in a checkpoint's copy of the WAL"},
+	{"replay-past-corruption", []string{"C1", "C2", "C6"}, 300, "replay skips a bad chunk and goes on: later records without earlier ones"},
 	{"replay-partial-batch", []string{"C2"}, 50, "replay applies part of a batch"},
 	{"strict-tail", []string{"C3"}, 50, "a torn tail of the newest WAL is taken for corruption: Open fails"},
 	{"snapshot-off-by-one", []string{"C4"}, 50, "a snapshot reads one sequence number short: part of a batch"},
 	{"iter-skips-memtable-tombstone", []string{"C4", "C5"}, 50, "the memtable iterator steps over point deletions going forward (not back)"},
 	{"seekge-skips-equal", []string{"C4", "C5"}, 50, "SeekGE lands past a key equal to its target"},
-	{"flush-stops-retrying", []string{"C8"}, 50, "after a failed flush no flush runs again: writes stall for good"},
+	{"checkpoint-no-dir-sync", []string{"C6"}, 200, "a checkpoint's directory isn't synced: a power loss takes its files"},
+	{"ingest-ignores-memtable-overlap", []string{"C7", "C4"}, 50, "an ingest overlapping a memtable goes beneath it: reads find the memtable's older data"},
+	{"flush-stops-retrying", []string{"C8"}, 200, "after a failed flush no flush runs again: writes stall for good"},
 	{"blob-liveness-size", []string{"C10"}, 50, "sstables record a wrong size for their live blob values: invisible to reads"},
-	{"fatalf-on-read-eio", []string{"C11"}, 50, "a read error in table stats stops the process"},
+	{"fatalf-on-read-eio", []string{"C11"}, 200, "a read error in table stats stops the process"},
 }
 
 // w1Sweep sweeps W1 with the given plant (none: "") and the known fixes.

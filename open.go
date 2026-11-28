@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"math"
 	"os"
@@ -435,6 +436,22 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 		}
 		if err := d.dirs.DataDir.Sync(); err != nil {
 			return nil, err
+		}
+
+		if dstbugs.Fix("open-trusts-unsynced-manifest") {
+			// The MANIFEST just read may hold edits that never reached the
+			// disk. Rewrite it before deleting anything on its word.
+			if _, err := d.mu.versions.UpdateVersionLocked(func() (versionUpdate, error) {
+				return versionUpdate{
+					VE:                      &manifest.VersionEdit{},
+					JobID:                   jobID,
+					ForceManifestRotation:   true,
+					InProgressCompactionsFn: func() []compactionInfo { return d.getInProgressCompactionInfoLocked(nil) },
+				}, nil
+			}); err != nil {
+				return nil, err
+			}
+			rs.removeObsoleteWALs(opts)
 		}
 
 		// Delete any obsolete files.

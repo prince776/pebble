@@ -656,6 +656,24 @@ sub('sstable/write_queue.go', '''	*task = writeTask{
 		world:           task.world,
 	}''')
 
+# The DST harness's model learns an ingest's sequence number as it is
+# allocated, before its data can be seen or made durable (test-only hook,
+# nil outside dst_w1_test.go).
+sub('options.go', '''		testingBeforeIngestApplyFunc func()
+''', '''		testingBeforeIngestApplyFunc func()
+		// dstIngestSeqNum, if set, is told each ingest's sequence number as
+		// it is allocated (the DST harness).
+		dstIngestSeqNum func(base.SeqNum)
+''')
+sub('ingest.go', '''	prepare := func(seqNum base.SeqNum) {
+		assignedSeqNum = seqNum
+''', '''	prepare := func(seqNum base.SeqNum) {
+		assignedSeqNum = seqNum
+		if d.opts.private.dstIngestSeqNum != nil {
+			d.opts.private.dstIngestSeqNum(seqNum)
+		}
+''')
+
 # ---- planted bugs (dstbugs.Bug; off unless built with dstbugs; DST.md) ----
 DB_ = 'github.com/cockroachdb/pebble/internal/dstbugs'
 # C1 wal-sync-noop: the WAL reports a sync it didn't do.
@@ -747,6 +765,25 @@ sub('iterator.go', '''func (i *Iterator) SeekGE(key []byte) bool {
 	}
 	return i.SeekGEWithLimit(key, nil) == IterValid''')
 imports('iterator.go', DB_)
+# C6 checkpoint-no-dir-sync: a checkpoint doesn't sync its directory, so
+# a power loss after it returns may take its files' names.
+sub('checkpoint.go', '''	// Sync and close the checkpoint directory.
+	ckErr = dir.Sync()''', '''	// Sync and close the checkpoint directory.
+	if !dstbugs.Bug("checkpoint-no-dir-sync") {
+		ckErr = dir.Sync()
+	}''')
+imports('checkpoint.go', DB_)
+# C7 ingest-ignores-memtable-overlap: an ingest that overlaps a memtable
+# goes into the LSM at once, beneath the memtable's older data.
+sub('ingest.go', '''		if mem == nil {
+			// No overlap with any of the queued flushables, so no need to queue
+			// after them.''', '''		if dstbugs.Bug("ingest-ignores-memtable-overlap") {
+			mem = nil
+		}
+		if mem == nil {
+			// No overlap with any of the queued flushables, so no need to queue
+			// after them.''')
+imports('ingest.go', DB_)
 # C8 flush-stops-retrying: after a failed flush, no flush runs again.
 sub('compaction.go', '''			// TODO(peter): count consecutive flush errors and backoff.
 			d.opts.EventListener.BackgroundError(err)
@@ -888,6 +925,57 @@ sub('blob_rewrite.go', '''	// Perform the rewrite.
 		return objstorage.ObjectMetadata{}, nil, err
 	}''')
 imports('blob_rewrite.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+
+# F4: Open deletes obsolete WALs (and, later in Open, other obsolete files)
+# on the word of the MANIFEST it just read. After a failed fsync of the
+# MANIFEST and a restart on the same host, that MANIFEST may hold edits
+# that never reached the disk (Linux keeps them readable after the EIO);
+# a power loss before the next MANIFEST is written then takes the edits,
+# while the WALs they made obsolete are gone: acknowledged writes lost.
+# Candidate fix: rewrite the MANIFEST before deleting anything.
+sub('recovery.go', '''	// Remove any WAL files that are already obsolete. Pebble keeps some old WAL
+	// files around for recycling.
+	for _, w := range rs.walsObsolete {''', '''	if !dstbugs.Fix("open-trusts-unsynced-manifest") {
+		rs.removeObsoleteWALs(opts)
+	}
+	return err
+}
+
+// removeObsoleteWALs removes the WAL files that are already obsolete.
+func (rs *recoveredState) removeObsoleteWALs(opts *Options) {
+	// Remove any WAL files that are already obsolete. Pebble keeps some old WAL
+	// files around for recycling.
+	for _, w := range rs.walsObsolete {''')
+sub('recovery.go', '''				Err:     rmErr,
+			})
+		}
+	}
+	return err
+}''', '''				Err:     rmErr,
+			})
+		}
+	}
+}''')
+sub('open.go', '''		// Delete any obsolete files.
+		d.scanObsoleteFiles(rs.ls, flushableIngests)''', '''		if dstbugs.Fix("open-trusts-unsynced-manifest") {
+			// The MANIFEST just read may hold edits that never reached the
+			// disk. Rewrite it before deleting anything on its word.
+			if _, err := d.mu.versions.UpdateVersionLocked(func() (versionUpdate, error) {
+				return versionUpdate{
+					VE:                      &manifest.VersionEdit{},
+					JobID:                   jobID,
+					ForceManifestRotation:   true,
+					InProgressCompactionsFn: func() []compactionInfo { return d.getInProgressCompactionInfoLocked(nil) },
+				}, nil
+			}); err != nil {
+				return nil, err
+			}
+			rs.removeObsoleteWALs(opts)
+		}
+
+		// Delete any obsolete files.
+		d.scanObsoleteFiles(rs.ls, flushableIngests)''')
+imports('open.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

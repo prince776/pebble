@@ -504,3 +504,137 @@ within one tree than between the two; both are randomized.
    - TestDownloadTask's bare `DB{}` now has options.
    - World reads in ingest, stats and disk-space reporting are nil-safe.
    - Pebble's lint passes on the generated code.
+
+## 11. Checkpoint 3: the W1 harness, its checks and plants
+
+`dst_w1_test.go` (TestDSTW1) is the contract workload. Per seed it draws
+a configuration: key count, writers, readers, batch sizes, memtable and
+level sizes, cache, compaction concurrency, bytes-per-sync, format major
+version, Sync/SyncWait shares. It also draws features: clean reopen,
+flush and compact, ingest, checkpoint, snapshots. Writers commit batches
+of sets, deletes and range deletes with NoSync, Sync, or
+ApplyNoSyncWait+SyncWait. Readers do Gets, snapshots and iterators. The
+administrator flushes, compacts, closes and reopens, ingests (sometimes
+with an excise), and takes checkpoints. The faults are crashes, kills,
+torn writes, holes, power loss inside an I/O call, ENOSPC and EIO.
+
+**The model.** Every write is a batch at a sequence number. A batch's
+number comes from its header. An ingest's number comes from a test-only
+hook in `ingest`'s prepare (`opts.private.dstIngestSeqNum`), called
+before its data can be seen or made durable. The checks:
+
+- **Recovery (C1, C2).** A recovered state must be the WAL's batches
+  below a boundary S at least the durable floor. It also holds every
+  acknowledged ingest, and possibly the one that was in flight. An
+  ingest's durability is the MANIFEST's: it survives on its own, not as
+  part of a WAL prefix. That is a modelling choice. Pebble documents an
+  ingest as equivalent to a batch, but not its durability relative to
+  earlier unsynced writes.
+- **A clean close and reopen** is judged the same way. If Close
+  returned nil, nothing acknowledged may be lost. If Close failed with
+  a disk error, unsynced writes may be lost.
+- **Live reads (C4, C5)** are black-box. A Get, a snapshot or an
+  iterator is judged against every state visible between just before
+  and just after it was created. An iterator's moves (First, Last,
+  SeekGE, SeekLT, Next, Prev, and steps back and forth) are replayed on
+  a model iterator over each candidate state. A snapshot's Get and its
+  iterator must agree on one state.
+- **C6.** A checkpoint must open at the next boot (after a crash; a
+  third of checkpoints get a power loss as soon as they return). It must
+  hold a prefix at least to its floor. With WithFlushedWAL, the floor is
+  everything acknowledged before the checkpoint began; without it, the
+  durable floor.
+- **C7.** Right after an ingest returns, a Get of each ingested key must
+  see it.
+- **C8.** A quiet run after the fault phase must finish within 60 s of
+  simulated time.
+- **C10.** CheckLevels runs at every boot.
+- **C11.** A Fatalf is allowed only at the WAL and MANIFEST stop sites
+  (including a flushable ingest's WAL write). It is modelled as os.Exit:
+  the machine is killed on the spot and restarted 200 ms later.
+
+A failed disk operation costs 1 ms of simulated time. DB.flush retries
+without backoff (its TODO), and on a full disk that made a loop of a
+million attempts in zero time.
+
+**Plants** (`.dstmigrate/manual.py`, behind `dstbugs.Bug`;
+`TestDSTPlants`, built with `-tags dstbugs`). Each plant's sweep must
+fail, and every failing seed must name one of that plant's checks. The
+subtest `none`, the same sweep without a plant, is the negative case.
+All of them pass. The whole test takes about 3 minutes.
+
+| Plant | Check | Seeds failing |
+|---|---|---|
+| wal-sync-noop | C1 (or C3: a hole mid-WAL is corruption) | 36/50 |
+| wal-drop-record | C1, C2 (or C6, through the checkpoint's WAL copy) | 38/50 |
+| replay-past-corruption | C1, C2, C6 | 2/300 |
+| replay-partial-batch | C2 | 32/50 |
+| strict-tail | C3 | 25/50 |
+| snapshot-off-by-one | C4 | 14/50 |
+| iter-skips-memtable-tombstone | C4, C5 | 30/50 |
+| seekge-skips-equal | C4, C5 | 27/50 |
+| checkpoint-no-dir-sync | C6 | 9/200 |
+| ingest-ignores-memtable-overlap | C7 (C4) | 17/50 |
+| flush-stops-retrying | C8 | 25/200 |
+| blob-liveness-size | C10 | 19/50 |
+| fatalf-on-read-eio | C11 | 9/200 |
+
+Changes from the plan:
+
+- **C10.** The proposed hand break (zeroing sequence numbers in a
+  compaction that isn't bottommost) is caught first by the content
+  checks in every seed. It is replaced by a wrong live-value size in
+  the blob reference liveness block, which reads never see.
+- **Not built.** The second C1 plant, `ingest-manifest-nosync`, is not
+  built; wal-sync-noop shows C1. C9 waits on the Goroutines API
+  question.
+- **Excise and snapshots don't mix in W1.** An excise removes data that
+  an older regular snapshot may still read.
+
+**Coverage** (50 seeds, every marker in `h.Expect`): 232 recoveries
+after a crash and 146 after a kill; 192 crashes with a commit in flight;
+28 crashes during a flush and 26 during a compaction; 77 recoveries that
+lost unsynced acknowledged writes; 143 fail-stops; 62 ingests (4 with
+an excise, 60 overlapping a memtable); 18 checkpoints opened after a
+crash (6 lost power as soon as they returned); 576 snapshot reads (127
+across a compaction); 3664 iterators checked.
+
+**Baseline.** 50 seeds pass on the correct tree, in 8 s, with the four
+candidate fixes on (DSTFIX=blob-abort-after-finish,
+checklevels-iter-error, blob-rewrite-abort,
+open-trusts-unsynced-manifest). So do 200 seeds, in 29 s. Without the
+F4 fix, only seed 93 fails.
+
+### 11.1 Findings so far (candidate fixes behind dstbugs.Fix)
+
+- **F1 `blob-abort-after-finish`.** `blob.FileWriter.Close` calls Abort
+  after a failed Finish, against the Writable contract ("No further
+  calls are allowed after calling Finish"). Abort then closes a nil
+  file. The nil-pointer panic kills the process when a flush or
+  compaction hits a disk error.
+- **F2 `checklevels-iter-error`.** `gatherBlobHandles` never checks
+  `iter.Error()`. A read EIO is reported by CheckLevels as corruption
+  ("dangling refID").
+- **F3 `blob-rewrite-abort`.** A blob-file rewrite that fails (a read
+  EIO in CopyBlock) returns without closing its FileRewriter. It leaks
+  the input file's file-cache reference. When the file becomes
+  obsolete, `Evict` panics ("element has outstanding references"); the
+  panic is unconditional. The output writer's queue goroutine also
+  leaks.
+- **F4 `open-trusts-unsynced-manifest`.** After a failed fsync, Linux
+  keeps the failed writes readable until the host loses power, and the
+  next fsync succeeds. Seed 93 runs into this:
+  1. A flush's MANIFEST edit fails to sync, so Pebble stops on purpose
+     (Fatalf).
+  2. The process restarts on the same host. Open reads the MANIFEST
+     with the edit still in it, and `RemoveObsolete` deletes the WALs
+     that edit made obsolete. One of them is the intermediary WAL that
+     holds a flushable ingest's only record.
+  3. Power fails before any new MANIFEST is written. The edit is gone,
+     and so is the WAL, so an acknowledged ingest is lost (C1).
+
+  The same pattern would lose a flushed memtable's WAL, and the
+  sstables a compaction made obsolete. Candidate fix: before deleting
+  anything at Open, rewrite the MANIFEST (a forced rotation) and only
+  then remove the obsolete WALs. Confirming the mechanism (a
+  deterministic test) is checkpoint 5 work.

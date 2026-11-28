@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"bytes"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"os"
 
@@ -457,7 +458,9 @@ func (d *DB) Checkpoint(
 	}
 
 	// Sync and close the checkpoint directory.
-	ckErr = dir.Sync()
+	if !dstbugs.Bug("checkpoint-no-dir-sync") {
+		ckErr = dir.Sync()
+	}
 	if ckErr != nil {
 		return ckErr
 	}

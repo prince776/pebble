@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"context"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"slices"
 	"sort"
 	"time"
@@ -1803,6 +1804,9 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 	var assignedSeqNum SeqNum
 	prepare := func(seqNum base.SeqNum) {
 		assignedSeqNum = seqNum
+		if d.opts.private.dstIngestSeqNum != nil {
+			d.opts.private.dstIngestSeqNum(seqNum)
+		}
 		// Note that d.commit.mu is held by commitPipeline when calling prepare.
 
 		// Determine the set of bounds we care about for the purpose of checking
@@ -1892,6 +1896,9 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 			}, overlapBounds...)
 		}
 
+		if dstbugs.Bug("ingest-ignores-memtable-overlap") {
+			mem = nil
+		}
 		if mem == nil {
 			// No overlap with any of the queued flushables, so no need to queue
 			// after them.

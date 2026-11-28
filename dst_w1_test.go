@@ -6,9 +6,11 @@ package pebble
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -19,6 +21,8 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
+	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dsttest"
@@ -181,7 +185,8 @@ var fatalSites = []string{
 // failStop reports whether a panic is Pebble stopping on purpose, caused
 // by an injected disk error: a Fatalf at one of fatalSites, or the
 // version-set update's (whose message is the error itself, so it must
-// name a MANIFEST), or commitWrite's panic with a WAL write's error.
+// name a MANIFEST), commitWrite's panic with a WAL write's error, or a
+// flushable ingest's Fatalf with one.
 func failStop(v any) bool {
 	if err, ok := v.(error); ok {
 		// commitWrite panics with the WAL's write error itself: the same
@@ -198,7 +203,14 @@ func failStop(v any) bool {
 			return true
 		}
 	}
-	return strings.Contains(f.msg, "MANIFEST-")
+	// A flushable ingest's WAL write (handleIngestAsFlushable) stops with
+	// the WAL's error itself, like commitWrite.
+	return strings.Contains(f.msg, "MANIFEST-") || walErrText(f.msg)
+}
+
+// walErrText reports whether s is an operation on a WAL file failing.
+func walErrText(s string) bool {
+	return regexp.MustCompile(`^[a-z]+ \S*/[0-9]+\.log: `).MatchString(s)
 }
 
 func diskErrText(s string) bool {
@@ -248,9 +260,27 @@ type w1Batch struct {
 	seq    base.SeqNum
 	acked  bool
 	synced bool
+	// ingest: an ingested sstable (C7), at one sequence number (two with
+	// an excise). Its durability is the MANIFEST's, not the WAL's: an
+	// acknowledged ingest survives on its own, and one in flight at a
+	// crash may or may not.
+	ingest bool
+	excise bool
+}
+
+// end is the first sequence number after b's.
+func (b *w1Batch) end() base.SeqNum {
+	switch {
+	case b.ingest && b.excise:
+		return b.seq + 2
+	case b.ingest:
+		return b.seq + 1
+	}
+	return b.seq + base.SeqNum(len(b.ops))
 }
 
 type w1Model struct {
+	ckpts   int // checkpoints taken (they are named by it)
 	cfg     w1cfg
 	sizes   map[uint32]int // value id -> size
 	keyOf   map[uint32]int
@@ -348,7 +378,7 @@ func (m *w1Model) statesIn(lo, hi base.SeqNum) (states [][]uint32, at []base.Seq
 	states, at = append(states, slices.Clone(state)), append(at, lo)
 	for ; i < len(seq) && seq[i].seq < hi; i++ {
 		apply(state, seq[i])
-		states, at = append(states, slices.Clone(state)), append(at, seq[i].seq+base.SeqNum(len(seq[i].ops)))
+		states, at = append(states, slices.Clone(state)), append(at, seq[i].end())
 	}
 	return states, at
 }
@@ -363,27 +393,101 @@ func (m *w1Model) describe(state []uint32) string {
 	return "{" + strings.Join(parts, " ") + "}"
 }
 
+// A w1Match is a way a recovered state is explained: the WAL's batches
+// below s, the acknowledged ingests, and the one in flight if withLast.
+type w1Match struct {
+	s        base.SeqNum
+	withLast bool
+}
+
+func w1Included(b *w1Batch, s base.SeqNum, withLast bool, inFlight *w1Batch) bool {
+	if b.ingest {
+		return b.acked || (b == inFlight && withLast)
+	}
+	return b.end() <= s
+}
+
+// w1Matches returns every way the batches seq (in sequence order) explain
+// got, read at sequence number visible, by boundary; and the ingest in
+// flight, if any.
+func w1Matches(keys int, seq []*w1Batch, got []uint32, visible base.SeqNum) (matches []w1Match, inFlight *w1Batch, err error) {
+	// The recovered state must be the WAL's batches below some boundary,
+	// with every acknowledged ingest, and perhaps the one in flight, each
+	// at its own sequence number.
+	for _, b := range seq {
+		if b.ingest && !b.acked && b.seq < visible {
+			inFlight = b
+		}
+	}
+	for _, b := range seq {
+		if b.ingest && b.acked && b.seq >= visible {
+			return nil, nil, fmt.Errorf("C1: an acknowledged ingest (%s @%d) is above the recovered sequence number %d", b.name, b.seq, visible)
+		}
+	}
+	include := func(b *w1Batch, s base.SeqNum, withLast bool) bool {
+		return w1Included(b, s, withLast, inFlight)
+	}
+	// Incrementally: prefix holds what is included below the boundary;
+	// the ingests above it go on top.
+	for _, withLast := range []bool{false, true} {
+		if withLast && inFlight == nil {
+			continue
+		}
+		prefix := make([]uint32, keys)
+		try := func(s base.SeqNum, from int) {
+			state := slices.Clone(prefix)
+			for _, b := range seq[from:] {
+				if b.seq < visible && b.ingest && include(b, s, withLast) {
+					apply(state, b)
+				}
+			}
+			if slices.Equal(state, got) {
+				matches = append(matches, w1Match{s, withLast})
+			}
+		}
+		try(0, 0)
+		for i, b := range seq {
+			if b.seq >= visible {
+				break
+			}
+			if include(b, b.end(), withLast) {
+				apply(prefix, b)
+			}
+			if !b.ingest {
+				try(b.end(), i+1)
+			}
+		}
+	}
+	slices.SortStableFunc(matches, func(a, b w1Match) int { return cmp.Compare(a.s, b.s) })
+	return matches, inFlight, nil
+}
+
 // recoverAt finds the prefix a recovered state is: the largest batch
 // boundary S <= visible whose state matches (C2), which must be at least
 // the durable floor (C1). It drops the batches at or after S, which the
 // crash took, and every batch that never got a sequence number.
 func (m *w1Model) recoverAt(got []uint32, visible base.SeqNum, kill bool) (base.SeqNum, error) {
-	seq := m.sequenced()
-	state := make([]uint32, m.cfg.keys)
-	matches := []base.SeqNum{}
-	if slices.Equal(state, got) {
-		matches = append(matches, 0)
+	matches, inFlight, err := w1Matches(m.cfg.keys, m.sequenced(), got, visible)
+	if err != nil {
+		return 0, err
 	}
-	for _, b := range seq {
-		if b.seq >= visible {
-			break
-		}
-		apply(state, b)
-		if slices.Equal(state, got) {
-			matches = append(matches, b.seq+base.SeqNum(len(b.ops)))
-		}
+	include := func(b *w1Batch, s base.SeqNum, withLast bool) bool {
+		return w1Included(b, s, withLast, inFlight)
 	}
 	if len(matches) == 0 {
+		// Explained without the acknowledged ingests? Then they were lost.
+		var noIngests []*w1Batch
+		var lost []string
+		for _, b := range m.sequenced() {
+			if !b.ingest {
+				noIngests = append(noIngests, b)
+			} else if b.acked {
+				lost = append(lost, fmt.Sprintf("%s @%d", b.name, b.seq))
+			}
+		}
+		if ms, _, _ := w1Matches(m.cfg.keys, noIngests, got, visible); len(ms) > 0 && len(lost) > 0 {
+			return 0, fmt.Errorf("C1: the recovered state is the batches below %d without the acknowledged ingests (lost one of: %s)", ms[len(ms)-1].s, strings.Join(lost, ", "))
+		}
 		want := m.stateAt(m.durable)
 		var diffs []string
 		for k := range got {
@@ -396,15 +500,17 @@ func (m *w1Model) recoverAt(got []uint32, visible base.SeqNum, kill bool) (base.
 		}
 		return 0, fmt.Errorf("C2: the recovered state is no prefix of the batches (whole batches by sequence number, no gaps): %s", strings.Join(diffs, "; "))
 	}
-	s := matches[len(matches)-1]
+	mt := matches[len(matches)-1]
+	s := mt.s
 	if s < m.durable {
 		return 0, fmt.Errorf("C1: the recovered state is the batches below %d, but everything below %d was acknowledged durable (%s)",
 			s, m.durable, m.lostDurable(s))
 	}
 	var kept []*w1Batch
 	for _, b := range m.batches {
-		if b.seq != 0 && b.seq < s {
+		if b.seq != 0 && b.seq < visible && include(b, s, mt.withLast) {
 			b.b = nil
+			b.acked = b.acked || b.ingest // recovered: durable now
 			kept = append(kept, b)
 		}
 	}
@@ -689,7 +795,19 @@ const (
 	featReopen    = "clean reopen"
 	featSnapshots = "snapshots"
 	featAdmin     = "flush and compact"
+	featIngest    = "ingest"
+	featCkpt      = "checkpoint"
 )
+
+// A w1Ckpt is a checkpoint taken, to open after a later power loss (C6):
+// it must hold the batches below some boundary at least floor (all
+// acknowledged before it began with WithFlushedWAL, else all synced), as
+// the model knew them when it returned.
+type w1Ckpt struct {
+	dir     string
+	floor   base.SeqNum
+	batches []*w1Batch
+}
 
 // w1Events counts what the event listener sees, for coverage markers.
 type w1Events struct {
@@ -722,7 +840,8 @@ func w1(h *dsttest.Harness) {
 	m := newW1Model(c)
 	h.Logf("pebble W1 config: %v", c)
 	h.OnPanic(failStop)
-	reopen, snapshots, admin := h.Feature(featReopen), h.Feature(featSnapshots), h.Feature(featAdmin)
+	reopen, snapshots, admin, ingest, ckpt := h.Feature(featReopen), h.Feature(featSnapshots), h.Feature(featAdmin), h.Feature(featIngest), h.Feature(featCkpt)
+	var ckpts []*w1Ckpt
 	boots := 0
 	quietDone, finalDone := false, false
 	var quietErr error
@@ -796,12 +915,30 @@ func w1(h *dsttest.Harness) {
 			}
 		}
 		w.Logf("model: recovered the batches below %d (durable %d): %s", s, m.durable, m.describe(m.stateAt(s)))
+		// C6: the checkpoints taken before this crash open and hold what
+		// they promised. One the disk won't let us open waits for the next.
+		for len(ckpts) > 0 {
+			err := w1CheckCkpt(h, w, c, mach, m, ckpts[0])
+			if diskErr(err) {
+				break
+			}
+			if err != nil {
+				h.Failf("%v", err)
+				return
+			}
+			h.Sometimes("checkpoint opened after a crash")
+			dir := ckpts[0].dir
+			ckpts = ckpts[1:]
+			// Checked: forget it first, so a crash inside the removal
+			// leaves garbage, not a half-removed checkpoint to check.
+			_ = vfs.NewDSTFS(w.FS()).RemoveAll(dir)
+		}
 		if quietDone {
 			finalDone = true
 			d.Close()
 			return
 		}
-		w1Run(h, w, mach, m, d, c, ev, reopen, snapshots, admin, func(err error) { quietErr, quietDone = err, true })
+		w1Run(h, w, mach, m, d, c, ev, reopen, snapshots, admin, ingest, ckpt, &ckpts, func(err error) { quietErr, quietDone = err, true })
 	})
 	h.Final("the quiet run finished, and a power loss after it kept everything synced", func(w *dst.World) error {
 		if !quietDone {
@@ -820,7 +957,42 @@ func w1(h *dsttest.Harness) {
 		}
 		return errors.New("C3: after the final power loss the database never finished recovering")
 	})
-	h.Expect("recovered after a crash", "crash with a commit in flight", "crash during a flush", "unsynced acknowledged writes lost", "read at a snapshot", "iterator checked")
+	h.Expect("recovered after a crash", "crash with a commit in flight", "crash during a flush", "unsynced acknowledged writes lost", "read at a snapshot", "iterator checked", "ingest", "ingest and excise", "ingest overlapping a memtable",
+		"checkpoint opened after a crash", "checkpoint with a flushed WAL", "power loss right after a checkpoint",
+		"recovered after a kill", "crash during a compaction", "snapshot read across a compaction",
+		"clean reopen", "fail-stop on a disk error")
+}
+
+// w1CheckCkpt opens checkpoint ck and checks it holds a prefix of its
+// batches no shorter than its floor (C6).
+func w1CheckCkpt(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machine, m *w1Model, ck *w1Ckpt) error {
+	opts := c.options(w, h, mach, (&w1Events{}).listener())
+	opts.ErrorIfNotExists = true
+	d, err := Open(ck.dir, opts)
+	if err != nil {
+		if diskErr(err) {
+			return err
+		}
+		return fmt.Errorf("C6: checkpoint %s doesn't open after a crash: %v", ck.dir, err)
+	}
+	got, seq, err := readAll(d, m)
+	if cerr := d.Close(); err == nil && diskErr(cerr) {
+		err = cerr
+	}
+	if err != nil {
+		if diskErr(err) {
+			return err
+		}
+		return fmt.Errorf("C6: checkpoint %s: %v", ck.dir, err)
+	}
+	matches, _, err := w1Matches(c.keys, ck.batches, got, seq)
+	if err != nil {
+		return fmt.Errorf("C6: checkpoint %s: %v", ck.dir, err)
+	}
+	if len(matches) == 0 || matches[len(matches)-1].s < ck.floor {
+		return fmt.Errorf("C6: checkpoint %s holds %s, which is no prefix of the batches at least to %d", ck.dir, m.describe(got), ck.floor)
+	}
+	return nil
 }
 
 // w1Open opens the database, retrying while the disk fails or is full
@@ -841,9 +1013,10 @@ func w1Open(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machine, ev
 
 // w1Run is one incarnation's workload, until the fault phase ends; then
 // the quiet run.
-func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, d *DB, c w1cfg, ev *w1Events, reopen, snapshots, admin bool, done func(error)) {
+func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, d *DB, c w1cfg, ev *w1Events, reopen, snapshots, admin, ingest, ckpt bool, ckpts *[]*w1Ckpt, done func(error)) {
 	r := w.Rand()
 	cur := d
+	nextIngest := 0
 	var life dst.RWMutex // ops share it; a clean close and reopen takes it
 	stop, failed := false, false
 	fail := func(format string, args ...any) {
@@ -912,7 +1085,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				mb.b = nil
 				w.Logf("model: %s -> seq %d", mb.name, mb.seq)
 				if synced {
-					m.markDurable(mb.seq + base.SeqNum(len(mb.ops)))
+					m.markDurable(mb.end())
 					if wait {
 						h.Sometimes("SyncWait")
 					}
@@ -994,11 +1167,166 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 		}
 	}
+	// ingestOnce ingests one sstable of sets and deletions over a span,
+	// sometimes excising the span first (C7). Snapshots and excises don't
+	// mix: an excise removes data below it that an older snapshot may read.
+	ingestOnce := func() {
+		lo := r.IntN(c.keys)
+		hi := min(c.keys, lo+1+r.IntN(16))
+		excise := !snapshots && cur.FormatMajorVersion() >= FormatMinForSharedObjects && r.IntN(3) == 0
+		mb := &w1Batch{ingest: true, excise: excise}
+		var names []string
+		if excise {
+			mb.ops = append(mb.ops, w1Op{kind: 'r', key: lo, end: hi})
+			names = append(names, fmt.Sprintf("excise k%03d-k%03d", lo, hi))
+		}
+		path := fmt.Sprintf("ingest-%d.sst", nextIngest)
+		nextIngest++
+		fs := cur.opts.FS
+		f, err := fs.Create(path, vfs.WriteCategoryUnspecified)
+		if err != nil {
+			if !diskErr(err) {
+				fail("ingest: create %s: %v", path, err)
+			}
+			return
+		}
+		wr := sstable.NewWriter(objstorageprovider.NewFileWritable(f), cur.opts.MakeWriterOptions(0, cur.TableFormat()))
+		for k := lo; k < hi && err == nil; k++ {
+			switch x := r.IntN(4); {
+			case x < 2:
+				id := m.newValue(k, valueSize())
+				mb.ops = append(mb.ops, w1Op{kind: 's', key: k, id: id})
+				names = append(names, fmt.Sprintf("k%03d=%d", k, id))
+				err = wr.Set(w1Key(k), m.value(id))
+			case x == 2:
+				mb.ops = append(mb.ops, w1Op{kind: 'd', key: k})
+				names = append(names, fmt.Sprintf("del k%03d", k))
+				err = wr.Delete(w1Key(k))
+			}
+		}
+		if cerr := wr.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil || len(mb.ops) == 0 || (excise && len(mb.ops) == 1) {
+			_ = fs.Remove(path)
+			if err != nil && !diskErr(err) {
+				fail("ingest: write %s: %v", path, err)
+			}
+			return
+		}
+		mb.name = fmt.Sprintf("ingest[%s]", strings.Join(names, " "))
+		m.batches = append(m.batches, mb)
+		cur.opts.private.dstIngestSeqNum = func(s base.SeqNum) { mb.seq = s }
+		var stats IngestOperationStats
+		if excise {
+			stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: w1Key(lo), End: w1Key(hi)})
+		} else {
+			stats, err = cur.IngestWithStats(context.Background(), []string{path})
+		}
+		cur.opts.private.dstIngestSeqNum = nil
+		switch {
+		case err == nil:
+			mb.acked, mb.synced = true, true
+			w.Logf("model: %s -> seq %d", mb.name, mb.seq)
+			h.Sometimes("ingest")
+			if excise {
+				h.Sometimes("ingest and excise")
+			}
+			if stats.MemtableOverlappingFiles > 0 {
+				h.Sometimes("ingest overlapping a memtable")
+			}
+		case diskErr(err):
+			// Not applied: forget it (its sequence number, if it got one, is
+			// a gap).
+			m.batches = slices.DeleteFunc(m.batches, func(b *w1Batch) bool { return b == mb })
+			_ = fs.Remove(path)
+			h.Sometimes("ingest failed with a disk error")
+			return
+		default:
+			fail("%s: %v", mb.name, err)
+			return
+		}
+		// C7: visible at once, shadowing what was there.
+		for _, op := range mb.ops {
+			if op.kind == 'r' {
+				continue
+			}
+			lo := visible(cur)
+			v, closer, err := cur.Get(w1Key(op.key))
+			states, _ := m.statesIn(lo, visible(cur))
+			if err := checkGet(m, op.key, v, err, states); err != nil && !diskErr(err) {
+				fail("C7: right after %s @%d: %v", mb.name, mb.seq, err)
+			}
+			if closer != nil {
+				closer.Close()
+			}
+		}
+	}
+	// checkpointOnce takes a checkpoint (C6), checked at the next boot.
+	checkpointOnce := func() {
+		flushed := r.IntN(2) == 0
+		m.resolve()
+		floor := m.durable
+		if flushed {
+			for _, b := range m.batches {
+				if b.acked && b.seq != 0 && !b.ingest {
+					floor = max(floor, b.end())
+				}
+			}
+		}
+		m.ckpts++
+		dir := fmt.Sprintf("ckpt-%d", m.ckpts)
+		var opts []CheckpointOption
+		if flushed {
+			opts = append(opts, WithFlushedWAL())
+		}
+		if err := cur.Checkpoint(dir, opts...); err != nil {
+			if !diskErr(err) {
+				fail("C6: checkpoint %s: %v", dir, err)
+			}
+			_ = cur.opts.FS.RemoveAll(dir)
+			return
+		}
+		ck := &w1Ckpt{dir: dir, floor: floor}
+		for _, b := range m.sequenced() { // in sequence order, as w1Matches wants
+			cp := *b
+			cp.b = nil
+			ck.batches = append(ck.batches, &cp)
+		}
+		*ckpts = append(*ckpts, ck)
+		h.Sometimes("checkpoint")
+		if flushed {
+			h.Sometimes("checkpoint with a flushed WAL")
+		}
+		// The adversarial moment for C6: power fails as soon as it returns,
+		// before anything else syncs a directory (which would commit the
+		// directory journal, the checkpoint's names with it).
+		if r.IntN(3) == 0 {
+			h.Sometimes("power loss right after a checkpoint")
+			h.Go(func(w *dst.World) {
+				w.Sleep(200 * time.Millisecond)
+				mach.Restart()
+			})
+			mach.Crash() // the calling goroutine stops here
+		}
+	}
 	administrator := func() {
 		for !stop && h.Phase() == dsttest.Faulty {
-			w.Sleep(time.Duration(20+r.IntN(300)) * time.Millisecond)
+			w.Sleep(time.Duration(5+r.IntN(100)) * time.Millisecond)
 			if stop || h.Phase() != dsttest.Faulty {
 				return
+			}
+			if ckpt && r.IntN(4) == 0 {
+				life.RLock()
+				checkpointOnce()
+				life.RUnlock()
+				continue
+			}
+			if ingest && r.IntN(2) == 0 {
+				life.RLock()
+				ingestOnce()
+				life.RUnlock()
+				continue
 			}
 			switch x := r.IntN(10); {
 			case x < 4 && admin:
@@ -1048,8 +1376,8 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 					m.resolve()
 					var all base.SeqNum
 					for _, b := range m.batches {
-						if b.acked && b.seq != 0 {
-							all = max(all, b.seq+base.SeqNum(len(b.ops)))
+						if b.acked && b.seq != 0 && !b.ingest {
+							all = max(all, b.end())
 						}
 					}
 					s, err := m.recoverAt(got, visible(cur), true)

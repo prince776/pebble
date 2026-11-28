@@ -216,6 +216,14 @@ func (rs *recoveredState) RemoveObsolete(opts *Options) error {
 	for _, filename := range rs.obsoleteTempFilenames {
 		err = errors.CombineErrors(err, rs.fs.Remove(rs.fs.PathJoin(rs.dirname, filename)))
 	}
+	if !dstbugs.Fix("open-trusts-unsynced-manifest") {
+		rs.removeObsoleteWALs(opts)
+	}
+	return err
+}
+
+// removeObsoleteWALs removes the WAL files that are already obsolete.
+func (rs *recoveredState) removeObsoleteWALs(opts *Options) {
 	// Remove any WAL files that are already obsolete. Pebble keeps some old WAL
 	// files around for recycling.
 	for _, w := range rs.walsObsolete {
@@ -230,7 +238,6 @@ func (rs *recoveredState) RemoveObsolete(opts *Options) error {
 			})
 		}
 	}
-	return err
 }
 
 // Close closes resources held by the RecoveredState, including open file

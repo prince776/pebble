@@ -1210,6 +1210,9 @@ type Options struct {
 		// testingBeforeIngestApplyFunc when non-nil, is called when ingesting,
 		// before calling DB.ingestApply.
 		testingBeforeIngestApplyFunc func()
+		// dstIngestSeqNum, if set, is told each ingest's sequence number as
+		// it is allocated (the DST harness).
+		dstIngestSeqNum func(base.SeqNum)
 
 		// timeNow returns the current time. It defaults to time.Now. It's
 		// configurable here so that tests can mock the current time.
