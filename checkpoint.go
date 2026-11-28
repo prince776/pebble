@@ -256,6 +256,11 @@ func (d *DB) Checkpoint(
 	d.mu.versions.logUnlock()
 	d.mu.Unlock()
 	defer current.Unref()
+	if dstbugs.Fix("checkpoint-flush-wal-after-capture") && !d.opts.DisableWAL {
+		if err := d.LogData(nil /* data */, Sync); err != nil {
+			return err
+		}
+	}
 
 	// Wrap the normal filesystem with one which wraps newly created files with
 	// vfs.NewSyncingFile.
