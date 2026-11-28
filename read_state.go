@@ -5,6 +5,9 @@
 package pebble
 
 import (
+	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/internal/manifest"
@@ -27,6 +30,20 @@ type readState struct {
 	refcnt    atomic.Int32
 	current   *manifest.Version
 	memtables flushableList
+	// pendingExcise is the sequence number of an excise current holds that
+	// may not be published yet (0: none).
+	pendingExcise base.SeqNum
+}
+
+// visibleSeqNum is the sequence number a read of s reads at without a
+// snapshot: the visible one, once it covers any excise s holds.
+func (s *readState) visibleSeqNum(d *DB) base.SeqNum {
+	seqNum := d.mu.versions.visibleSeqNum.Load()
+	for s.pendingExcise != 0 && seqNum <= s.pendingExcise {
+		dstworld.Or(d.opts.World).Yield() // the excise's publish is imminent
+		seqNum = d.mu.versions.visibleSeqNum.Load()
+	}
+	return seqNum
 }
 
 // ref adds a reference to the readState.
@@ -90,6 +107,11 @@ func (d *DB) updateReadStateLocked(checker func(*DB) error) {
 		memtables: d.mu.mem.queue,
 	}
 	s.refcnt.Store(1)
+	if dstbugs.Fix("excise-wait-for-publish") {
+		for seqNum := range d.mu.snapshots.ongoingExcises {
+			s.pendingExcise = max(s.pendingExcise, seqNum)
+		}
+	}
 	s.current.Ref()
 	for _, mem := range s.memtables {
 		mem.readerRef()

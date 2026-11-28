@@ -694,6 +694,69 @@ sub('internal/cache/clockpro.go', '''		dstworld.Or(c.world).Yield()
 	}
 }''')
 
+# F5: IngestAndExcise installs its new read state (the excised virtual
+# sstables, the ingested ones at its unpublished sequence numbers) before
+# it publishes those sequence numbers. A Get or iterator created in
+# between reads the new version at the old sequence number: the excise
+# without its ingest (data missing that was never deleted). Candidate fix
+# (excise-wait-for-publish): a read state remembers the ongoing excise
+# its version holds, and a read that would see it unpublished waits for
+# the publish (imminent: the excise holds the commit pipeline's turn).
+sub('read_state.go', '''type readState struct {
+	db        *DB
+	refcnt    atomic.Int32
+	current   *manifest.Version
+	memtables flushableList
+}''', '''type readState struct {
+	db        *DB
+	refcnt    atomic.Int32
+	current   *manifest.Version
+	memtables flushableList
+	// pendingExcise is the sequence number of an excise current holds that
+	// may not be published yet (0: none).
+	pendingExcise base.SeqNum
+}
+
+// visibleSeqNum is the sequence number a read of s reads at without a
+// snapshot: the visible one, once it covers any excise s holds.
+func (s *readState) visibleSeqNum(d *DB) base.SeqNum {
+	seqNum := d.mu.versions.visibleSeqNum.Load()
+	for s.pendingExcise != 0 && seqNum <= s.pendingExcise {
+		dstworld.Or(d.opts.World).Yield() // the excise's publish is imminent
+		seqNum = d.mu.versions.visibleSeqNum.Load()
+	}
+	return seqNum
+}''')
+sub('read_state.go', '''	s.refcnt.Store(1)
+	s.current.Ref()''', '''	s.refcnt.Store(1)
+	if dstbugs.Fix("excise-wait-for-publish") {
+		for seqNum := range d.mu.snapshots.ongoingExcises {
+			s.pendingExcise = max(s.pendingExcise, seqNum)
+		}
+	}
+	s.current.Ref()''')
+imports('read_state.go', 'github.com/cockroachdb/pebble/internal/base', 'github.com/cockroachdb/pebble/internal/dstworld', 'github.com/cockroachdb/pebble/internal/dstbugs')
+sub('get.go', '''	if s != nil {
+		seqNum = s.seqNum
+	} else {
+		seqNum = d.mu.versions.visibleSeqNum.Load()
+	}''', '''	if s != nil {
+		seqNum = s.seqNum
+	} else {
+		seqNum = readState.visibleSeqNum(d)
+	}''')
+sub('db.go', '''		if seqNum == 0 {
+			seqNum = d.mu.versions.visibleSeqNum.Load()
+		}
+		newIters = d.newIters''', '''		if seqNum == 0 {
+			if readState != nil {
+				seqNum = readState.visibleSeqNum(d)
+			} else {
+				seqNum = d.mu.versions.visibleSeqNum.Load()
+			}
+		}
+		newIters = d.newIters''')
+
 # ---- planted bugs (dstbugs.Bug; off unless built with dstbugs; DST.md) ----
 DB_ = 'github.com/cockroachdb/pebble/internal/dstbugs'
 # C1 wal-sync-noop: the WAL reports a sync it didn't do.

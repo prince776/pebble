@@ -1110,7 +1110,11 @@ func (d *DB) newIter(
 		// Determine the seqnum to read at after grabbing the read state (current and
 		// memtables) above.
 		if seqNum == 0 {
-			seqNum = d.mu.versions.visibleSeqNum.Load()
+			if readState != nil {
+				seqNum = readState.visibleSeqNum(d)
+			} else {
+				seqNum = d.mu.versions.visibleSeqNum.Load()
+			}
 		}
 		newIters = d.newIters
 		newIterRangeKey = d.tableNewRangeKeyIter
