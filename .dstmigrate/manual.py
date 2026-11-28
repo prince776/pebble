@@ -1981,6 +1981,19 @@ sub('open.go', '''	if d.mu.mem.mutable == nil {
 	if d.mu.mem.mutable == nil {
 		// Recreate the mutable memtable if replayWAL got rid of it.''')
 
+# External-ingest plants (W1's external ingest; C4, C7):
+# external-drops-prefix: an external file's synthetic prefix isn't applied.
+# external-drops-suffix: its synthetic suffix isn't applied: the file's
+# bare keys show instead of the versions it was ingested as.
+sub('ingest.go', '''	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(e.SyntheticPrefix, e.SyntheticSuffix)''', '''	dstPrefix, dstSuffix := e.SyntheticPrefix, e.SyntheticSuffix
+	if dstbugs.Bug("external-drops-prefix") {
+		dstPrefix = nil
+	}
+	if dstbugs.Bug("external-drops-suffix") {
+		dstSuffix = nil
+	}
+	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(dstPrefix, dstSuffix)''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

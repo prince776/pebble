@@ -58,6 +58,8 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "setoptions-keeps-key-types", Checks: w1Check("C4", "C5"), Seeds: 100, Why: "SetOptions' slow path keeps the old key types"},
 	{Bug: "batch-refresh-skipped", Checks: w1Check("C4"), Seeds: 100, Why: "SetOptions doesn't refresh an iterator's view of its indexed batch"},
 	{Bug: "batch-iter-drops-rangedels", Checks: w1Check("C4"), Seeds: 100, Why: "an indexed batch's iterator leaves out the batch's own range deletions"},
+	{Bug: "external-drops-prefix", Checks: w1Check("C4", "C7"), Seeds: 200, Why: "an external file's synthetic prefix isn't applied"},
+	{Bug: "external-drops-suffix", Checks: w1Check("C4", "C7"), Seeds: 300, Why: "an external file's synthetic suffix isn't applied: its bare keys show instead of the versions it was ingested as"},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 
