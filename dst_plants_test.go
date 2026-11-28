@@ -43,9 +43,9 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "checkpoint-wal-unflushed", Checks: w1Check("C6"), Seeds: 300, Why: "a checkpoint's WAL copy keeps only the durable batches, and every ingest (#6255's shape): a crash's state, no prefix (the strict rule)"},
 	{Bug: "checkpoint-leaks-options-file", Checks: w1Check("C13"), Seeds: 200, Why: "a checkpoint leaves the OPTIONS file it copied open (#6197's shape)"},
 	{Bug: "blob-metrics-double-count", Checks: w1Check("C14"), Seeds: 100, Why: "a new table's blob reference counts twice in BlobFiles.ReferencedValueSize"},
-	{Bug: "excise-ignores-efos", Checks: w1Check("C4"), Seeds: 300, Why: "an excise doesn't make an overlapping eventually file-only snapshot file-only first: the snapshot then reads a version the excise has cut"},
+	{Bug: "excise-ignores-efos", Checks: w1Check("C4"), Seeds: 300, Why: "an excise doesn't make an overlapping eventually file-only snapshot file-only first: the snapshot then reads a version the excise has cut", KnownBase: map[uint64]string{217: w1KnownF8b}},
 	{Bug: "recovery-skips-wal-secondary", Checks: w1Check("C1", "C2"), Seeds: 300, Why: "recovery doesn't read the WAL failover secondary: what failover wrote there is lost, or leaves a gap, after a crash"},
-	{Bug: "ratchet-skips-marker", Checks: w1Check("C16"), Seeds: 100, Why: "a format upgrade never moves the format-version marker: after a restart the DB is back at the old format"},
+	{Bug: "ratchet-skips-marker", Checks: w1Check("C16", "C3"), Seeds: 100, Why: "a format upgrade never moves the format-version marker: after a restart the DB is back at the old format (C16), or holds tables that format can't read and doesn't open (C3)"},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 

@@ -504,6 +504,10 @@ func (d *DB) RatchetFormatMajorVersion(fmv FormatMajorVersion) error {
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if dstbugs.Bug("ratchet-skips-marker") {
+		d.mu.formatVers.dstSkipMarker = true
+		defer func() { d.mu.formatVers.dstSkipMarker = false }()
+	}
 	return d.ratchetFormatMajorVersionLocked(fmv)
 }
 
@@ -548,7 +552,7 @@ func (d *DB) ratchetFormatMajorVersionLocked(formatVers FormatMajorVersion) erro
 //
 // See formatMajorVersionMigrations.
 func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
-	if dstbugs.Bug("ratchet-skips-marker") {
+	if d.mu.formatVers.dstSkipMarker {
 		d.mu.formatVers.vers.Store(uint64(formatVers))
 		d.opts.EventListener.FormatUpgrade(formatVers)
 		return nil

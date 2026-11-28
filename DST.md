@@ -1568,3 +1568,28 @@ some 3.5ms into a 3s phase.
     - With manual.py's exact fix reverted, two in-process runs of seed 4
       match 15 times in 15.
     - The manual.py fix stays.
+
+## 20. Step 3, the workload: format ratchets (as built)
+
+- **Feature "format ratchets"** (half the seeds). RatchetFormatMajorVersion
+  runs early, then in about an eighth of the admin steps, from the current
+  format to a newer one.
+  - A third of the ratchets that return are followed at once by a power
+    loss, the adversarial moment for durability: 59 of 300 seeds.
+  - The features that depend on the format (excise, EFOS, blob files)
+    read the DB's format as it is at each step.
+- **C16 "a ratcheted format holds".** After every Open and every clean
+  reopen, the format is at least the configured one and every one a
+  ratchet returned for. It is also no higher than the highest one asked
+  for. A ratchet that fails with a disk error may or may not have moved
+  the format. Any other error fails C16.
+- **Plant `ratchet-skips-marker`** (C16, C3; 100 seeds): a public
+  ratchet's upgrades update the in-memory version but never move the
+  format-version marker. Open's own ratchet of a new DB still writes it.
+  42 of 100 seeds caught it in its sweep: most by C16, and two by C3
+  (tables of the lost format, in flushable ingests that Open can't load).
+- A 300-seed sweep with all fixes is clean. No new findings.
+- The plant run passes. excise-ignores-efos seed 217 reaches F8's second
+  mechanism: B000014 holds 1,148 bytes of values. A compaction output
+  references 835 of them exactly, and an excised sibling estimates 574, so
+  the references total 1,409. The seed is in that plant's KnownBase.

@@ -351,6 +351,9 @@ type DB struct {
 			// value through finalizeFormatVersUpgrade which requires d.mu is
 			// held.
 			vers atomic.Uint64
+			// dstSkipMarker is the ratchet-skips-marker plant: set by
+			// RatchetFormatMajorVersion while it runs.
+			dstSkipMarker bool
 			// marker is the atomic marker for the format major version.
 			// When a database's version is ratcheted upwards, the
 			// marker is moved in order to atomically record the new
