@@ -57,6 +57,6 @@ func TestDSTPlants(t *testing.T) {
 	}
 	dsttest.Plants(t, dsttest.Options{
 		Seeds: 50, KeepGoing: true, DeterminismChecks: -1, Faults: w1Faults,
-		FaultPhase: 3 * time.Second, RecoveryPhase: 3 * time.Second,
+		FaultPhase: 3 * time.Second, RecoveryPhase: w1Recovery,
 	}, w1, plants)
 }

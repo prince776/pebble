@@ -1776,11 +1776,22 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 }
 
 // w1Faults are the faults W1 runs under: crashes (power loss and kills),
-// torn writes and power loss inside I/O, and disk errors (full disks, EIO
-// on fsync, writes and reads).
-var w1Faults = dsttest.Faults{Crash: true, Kill: true, Disk: true, DiskErrors: true}
+// torn writes, holes, unordered directory changes and power loss inside
+// I/O; disk errors (full disks, EIO on fsync, writes, reads, directory
+// operations, directory fsyncs and closes); and gray failure, for the
+// disk stalls (100ms to 30s, ending with the fault phase), slow disks and
+// a slow machine's short stalls (the network kinds don't apply to one
+// machine).
+var w1Faults = dsttest.Faults{Crash: true, Kill: true, Disk: true, DiskErrors: true, Gray: true}
+
+// w1Recovery is the recovery phase: long enough for C8's quiet run on a
+// slow disk (Gray: fsyncs 10 to 100 times slower, up to about 200ms on
+// average, and slow disks stay slow), which takes dozens of fsyncs. With
+// 3s, 7 of 300 seeds with a slow disk failed C8 only for time; with 30s
+// they pass, and a sweep takes no longer (idle simulated time is free).
+const w1Recovery = 30 * time.Second
 
 // TestDSTW1 is the contract workload's sweep (50 seeds: the quick tier).
 func TestDSTW1(t *testing.T) {
-	dsttest.Run(t, dsttest.Options{Seeds: 50, Faults: w1Faults, FaultPhase: 3 * time.Second, RecoveryPhase: 3 * time.Second}, w1)
+	dsttest.Run(t, dsttest.Options{Seeds: 50, Faults: w1Faults, FaultPhase: 3 * time.Second, RecoveryPhase: w1Recovery}, w1)
 }
