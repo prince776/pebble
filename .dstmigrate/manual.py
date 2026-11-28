@@ -656,6 +656,147 @@ sub('sstable/write_queue.go', '''	*task = writeTask{
 		world:           task.world,
 	}''')
 
+# ---- planted bugs (dstbugs.Bug; off unless built with dstbugs; DST.md) ----
+DB_ = 'github.com/cockroachdb/pebble/internal/dstbugs'
+# C1 wal-sync-noop: the WAL reports a sync it didn't do.
+sub('record/log_writer.go', '''func (w *LogWriter) syncWithLatency() (time.Duration, error) {
+''', '''func (w *LogWriter) syncWithLatency() (time.Duration, error) {
+	if dstbugs.Bug("wal-sync-noop") {
+		return 0, nil
+	}
+''')
+# C2 wal-drop-record: some records never reach the WAL (decided by their
+# bytes, so a seed replays), while later ones do.
+sub('record/log_writer.go', '''	for i := 0; i == 0 || len(p) > 0; i++ {
+		p = w.emitFragment(i, p)
+	}
+
+	if ps.syncRequested() {''', '''	drop := dstbugs.Bug("wal-drop-record") && len(p) > 12 && crc32.ChecksumIEEE(p)%17 == 0
+	for i := 0; !drop && (i == 0 || len(p) > 0); i++ {
+		p = w.emitFragment(i, p)
+	}
+
+	if ps.syncRequested() {''')
+imports('record/log_writer.go', DB_, 'hash/crc32')
+# C2 replay-past-corruption: replay skips a bad chunk's block and goes on.
+sub('record/record.go', '''	r.begin = r.end
+	r.err = r.nextChunk(true)
+	if errors.Is(r.err, ErrInvalidChunk) || errors.Is(r.err, ErrZeroedChunk) {''', '''	r.begin = r.end
+	r.err = r.nextChunk(true)
+	for dstbugs.Bug("replay-past-corruption") && (errors.Is(r.err, ErrInvalidChunk) || errors.Is(r.err, ErrZeroedChunk)) {
+		r.end = r.n // skip the rest of the block
+		r.err = r.nextChunk(true)
+	}
+	if errors.Is(r.err, ErrInvalidChunk) || errors.Is(r.err, ErrZeroedChunk) {''')
+imports('record/record.go', DB_)
+# C2 replay-partial-batch: replay applies only a batch's first entry.
+sub('recovery.go', '''		if err := b.SetRepr(buf.Bytes()); err != nil {
+			return nil, 0, err
+		}
+		seqNum := b.SeqNum()''', '''		if err := b.SetRepr(buf.Bytes()); err != nil {
+			return nil, 0, err
+		}
+		if dstbugs.Bug("replay-partial-batch") && b.Count() > 1 {
+			br := b.Reader()
+			if _, _, _, ok, err := br.Next(); ok && err == nil {
+				part := slices.Clone(buf.Bytes()[:buf.Len()-len(br)])
+				batchrepr.SetCount(part, 1)
+				b = Batch{}
+				b.db = d
+				if err := b.SetRepr(part); err != nil {
+					return nil, 0, err
+				}
+			}
+		}
+		seqNum := b.SeqNum()''')
+# C3 strict-tail: a torn tail of the newest WAL is taken for corruption.
+sub('recovery.go', '''			} else if errors.Is(err, record.ErrUnexpectedEOF) && !strictWALTail {
+				break''', '''			} else if errors.Is(err, record.ErrUnexpectedEOF) && !strictWALTail && !dstbugs.Bug("strict-tail") {
+				break''')
+imports('recovery.go', DB_)
+# C4 snapshot-off-by-one: a snapshot reads one sequence number short.
+sub('db.go', '''		seqNum: d.mu.versions.visibleSeqNum.Load(),''', '''		seqNum: d.mu.versions.visibleSeqNum.Load() - snapshotBug(),''')
+s_snap = '''
+// snapshotBug is the planted snapshot-off-by-one (DST.md).
+func snapshotBug() base.SeqNum {
+	if dstbugs.Bug("snapshot-off-by-one") {
+		return 1
+	}
+	return 0
+}
+'''
+# C4 iter-skips-memtable-tombstone: the memtable's iterator steps over
+# point deletions.
+sub('internal/arenaskl/iterator.go', '''func (it *Iterator) Next() *base.InternalKV {
+	it.nd = it.list.getNext(it.nd, 0)''', '''func (it *Iterator) Next() *base.InternalKV {
+	kv := it.next()
+	for dstbugs.Bug("iter-skips-memtable-tombstone") && kv != nil && kv.K.Kind() == base.InternalKeyKindDelete {
+		kv = it.next()
+	}
+	return kv
+}
+
+func (it *Iterator) next() *base.InternalKV {
+	it.nd = it.list.getNext(it.nd, 0)''')
+imports('internal/arenaskl/iterator.go', DB_)
+# C5 seekge-skips-equal: SeekGE lands past a key equal to its target.
+sub('iterator.go', '''func (i *Iterator) SeekGE(key []byte) bool {
+	return i.SeekGEWithLimit(key, nil) == IterValid''', '''func (i *Iterator) SeekGE(key []byte) bool {
+	if dstbugs.Bug("seekge-skips-equal") {
+		key = append(slices.Clip(key), 0)
+	}
+	return i.SeekGEWithLimit(key, nil) == IterValid''')
+imports('iterator.go', DB_)
+# C8 flush-stops-retrying: after a failed flush, no flush runs again.
+sub('compaction.go', '''			// TODO(peter): count consecutive flush errors and backoff.
+			d.opts.EventListener.BackgroundError(err)
+		}
+		d.mu.compact.flushing = false''', '''			// TODO(peter): count consecutive flush errors and backoff.
+			d.opts.EventListener.BackgroundError(err)
+			if dstbugs.Bug("flush-stops-retrying") {
+				return // flushing stays set: no flush is scheduled again
+			}
+		}
+		d.mu.compact.flushing = false''')
+imports('compaction.go', DB_)
+# C10 blob-liveness-size: an sstable's blob reference liveness records
+# a wrong size for a block's live values. Reads never look at it (only
+# blob file rewrites, to judge garbage); CheckLevels does.
+sub('sstable/blob_reference_index.go', '''	state.currentBlock.valuesSize += valueSize
+''', '''	state.currentBlock.valuesSize += valueSize
+	if dstbugs.Bug("blob-liveness-size") {
+		state.currentBlock.valuesSize++
+	}
+''')
+imports('sstable/blob_reference_index.go', DB_)
+# C11 fatalf-on-read-eio: a table-stats read error stops the process.
+sub('table_stats.go', '''				return fill, wideTombstones, false
+				}
+				// Set `moreRemain` so we'll try again.
+				moreRemain = true
+				d.opts.EventListener.BackgroundError(err)''', '''				return fill, wideTombstones, false
+				}
+				if dstbugs.Bug("fatalf-on-read-eio") {
+					d.opts.Logger.Fatalf("pebble: loading table stats: %v", err)
+				}
+				// Set `moreRemain` so we'll try again.
+				moreRemain = true
+				d.opts.EventListener.BackgroundError(err)''')
+imports('table_stats.go', DB_)
+
+sub('db.go', '''// NewSnapshot returns a point-in-time view of the current DB state. Iterators''', '''// snapshotBug is the planted snapshot-off-by-one (DST.md).
+func snapshotBug() base.SeqNum {
+	if dstbugs.Bug("snapshot-off-by-one") {
+		return 1
+	}
+	return 0
+}
+
+// NewSnapshot returns a point-in-time view of the current DB state. Iterators''')
+imports('db.go', DB_)
+imports('recovery.go', 'slices', 'github.com/cockroachdb/pebble/batchrepr')
+imports('iterator.go', 'slices')
+
 # ---- candidate fixes for findings (dstbugs.Fix; off unless built with dstbugs) ----
 # F1: blob.FileWriter.Close calls Abort after a failed Finish, which the
 # Writable contract forbids ("No further calls are allowed after calling

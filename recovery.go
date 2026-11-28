@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"slices"
 
@@ -511,7 +512,7 @@ func (d *DB) replayWAL(
 			// `record.ErrUnexpectedEOF` as corruption and stop recovery.
 			if errors.Is(err, io.EOF) {
 				break
-			} else if errors.Is(err, record.ErrUnexpectedEOF) && !strictWALTail {
+			} else if errors.Is(err, record.ErrUnexpectedEOF) && !strictWALTail && !dstbugs.Bug("strict-tail") {
 				break
 			} else if (errors.Is(err, record.ErrUnexpectedEOF) && strictWALTail) ||
 				errors.Is(err, record.ErrInvalidChunk) || errors.Is(err, record.ErrZeroedChunk) {
@@ -545,6 +546,18 @@ func (d *DB) replayWAL(
 		b.db = d
 		if err := b.SetRepr(buf.Bytes()); err != nil {
 			return nil, 0, err
+		}
+		if dstbugs.Bug("replay-partial-batch") && b.Count() > 1 {
+			br := b.Reader()
+			if _, _, _, ok, err := br.Next(); ok && err == nil {
+				part := slices.Clone(buf.Bytes()[:buf.Len()-len(br)])
+				batchrepr.SetCount(part, 1)
+				b = Batch{}
+				b.db = d
+				if err := b.SetRepr(part); err != nil {
+					return nil, 0, err
+				}
+			}
 		}
 		seqNum := b.SeqNum()
 		maxSeqNum = seqNum + base.SeqNum(b.Count())

@@ -6,6 +6,7 @@ package sstable
 
 import (
 	"encoding/binary"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"iter"
 	"slices"
 
@@ -122,6 +123,9 @@ func (w *blobRefValueLivenessWriter) addLiveValue(
 		state.initNewBlock(blockID)
 	}
 	state.currentBlock.valuesSize += valueSize
+	if dstbugs.Bug("blob-liveness-size") {
+		state.currentBlock.valuesSize++
+	}
 	state.currentBlock.bitmap.Set(int(valueID))
 	return nil
 }

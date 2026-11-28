@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
+	"slices"
 	"sync"
 	"unsafe"
 
@@ -1289,6 +1291,9 @@ func (i *Iterator) mergeNext(key InternalKey, valueMerger ValueMerger) {
 // than or equal to the given key. Returns true if the iterator is pointing at
 // a valid entry and false otherwise.
 func (i *Iterator) SeekGE(key []byte) bool {
+	if dstbugs.Bug("seekge-skips-equal") {
+		key = append(slices.Clip(key), 0)
+	}
 	return i.SeekGEWithLimit(key, nil) == IterValid
 }
 

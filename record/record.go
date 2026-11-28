@@ -107,6 +107,7 @@ package record
 
 import (
 	"encoding/binary"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"math"
 
@@ -430,6 +431,10 @@ func (r *Reader) Next() (io.Reader, error) {
 	}
 	r.begin = r.end
 	r.err = r.nextChunk(true)
+	for dstbugs.Bug("replay-past-corruption") && (errors.Is(r.err, ErrInvalidChunk) || errors.Is(r.err, ErrZeroedChunk)) {
+		r.end = r.n // skip the rest of the block
+		r.err = r.nextChunk(true)
+	}
 	if errors.Is(r.err, ErrInvalidChunk) || errors.Is(r.err, ErrZeroedChunk) {
 		readAheadResult := r.readAheadForCorruption()
 		return nil, readAheadResult

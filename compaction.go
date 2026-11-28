@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"iter"
 	"math"
 	"runtime/pprof"
@@ -1492,6 +1493,9 @@ func (d *DB) flush() {
 		if bytesFlushed, err = d.flush1(); err != nil {
 			// TODO(peter): count consecutive flush errors and backoff.
 			d.opts.EventListener.BackgroundError(err)
+			if dstbugs.Bug("flush-stops-retrying") {
+				return // flushing stays set: no flush is scheduled again
+			}
 		}
 		d.mu.compact.flushing = false
 		d.mu.compact.noOngoingFlushStartTime = dstworld.NowMono(d.opts.World)

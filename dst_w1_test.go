@@ -508,136 +508,179 @@ func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
 	return got, seq, nil
 }
 
-// checkIter runs one iterator over a random span and direction and checks
-// it against the model at its own sequence number (C4, C5).
-func checkIter(r dst.Rand, src interface {
-	NewIter(o *IterOptions) (*Iterator, error)
-}, m *w1Model, kind string) error {
+// A move is one iterator call and what it returned: whether the iterator
+// was valid, and then its key and the write its value came from.
+type w1Move struct {
+	op    string // First, Last, SeekGE, SeekLT, Next, Prev
+	arg   int
+	valid bool
+	key   int
+	id    uint32
+}
+
+func (mv w1Move) String() string {
+	op := mv.op
+	if mv.op == "SeekGE" || mv.op == "SeekLT" {
+		op = fmt.Sprintf("%s(k%03d)", mv.op, mv.arg)
+	}
+	if !mv.valid {
+		return op + "→-"
+	}
+	return fmt.Sprintf("%s→k%03d=%d", op, mv.key, mv.id)
+}
+
+// modelMoves replays moves over state's keys in [lo, hi) and returns the
+// index of the first move whose result differs (-1: none).
+func modelMoves(state []uint32, lo, hi int, moves []w1Move) (int, w1Move) {
+	var keys []int
+	for k := lo; k < hi; k++ {
+		if state[k] != 0 {
+			keys = append(keys, k)
+		}
+	}
+	pos := -1
+	for i, mv := range moves {
+		switch mv.op {
+		case "First":
+			pos = 0
+		case "Last":
+			pos = len(keys) - 1
+		case "SeekGE":
+			pos = sort.SearchInts(keys, max(mv.arg, lo))
+		case "SeekLT":
+			pos = sort.SearchInts(keys, min(mv.arg, hi)) - 1
+		case "Next":
+			pos = min(pos+1, len(keys))
+		case "Prev":
+			pos = max(pos-1, -1)
+		}
+		want := w1Move{op: mv.op, arg: mv.arg}
+		if pos >= 0 && pos < len(keys) {
+			want.valid, want.key, want.id = true, keys[pos], state[keys[pos]]
+		}
+		if want != mv {
+			return i, want
+		}
+	}
+	return -1, w1Move{}
+}
+
+// checkIter runs one iterator over a random span and direction, checks
+// order and bounds as it goes (C5), and then that some state among cands
+// explains every move's result (C4). It returns the candidates that do.
+func checkIter(r dst.Rand, m *w1Model, kind string,
+	newIter func(*IterOptions) (*Iterator, [][]uint32, error)) ([][]uint32, error) {
 	lo := r.IntN(m.cfg.keys)
 	hi := lo + 1 + r.IntN(m.cfg.keys-lo)
 	opts := &IterOptions{}
-	bounded := r.IntN(2) == 0
-	if bounded {
+	if r.IntN(2) == 0 {
 		opts.LowerBound, opts.UpperBound = w1Key(lo), w1Key(hi)
 	} else {
 		lo, hi = 0, m.cfg.keys
 	}
-	it, err := src.NewIter(opts)
+	it, cands, err := newIter(opts)
 	if err != nil {
-		return err
+		return cands, err
 	}
 	defer it.Close()
-	want := m.stateAt(it.seqNum)
-	var expect []int // keys present in [lo, hi), ascending
-	for k := lo; k < hi; k++ {
-		if want[k] != 0 {
-			expect = append(expect, k)
+	var moves []w1Move
+	do := func(op string, arg int, ok bool) (bool, error) {
+		mv := w1Move{op: op, arg: arg, valid: ok}
+		if ok {
+			k, kok := w1KeyIndex(it.Key(), m.cfg.keys)
+			if !kok {
+				return false, fmt.Errorf("C4: %s iterator yielded a key never written: %q", kind, it.Key())
+			}
+			if k < lo || k >= hi {
+				return false, fmt.Errorf("C5: %s iterator yielded k%03d outside its bounds [k%03d, k%03d) (moves: %v)", kind, k, lo, hi, append(moves, mv))
+			}
+			v, err := it.ValueAndErr()
+			if err != nil {
+				return false, err
+			}
+			id, err := m.decode(k, v)
+			if err != nil {
+				return false, fmt.Errorf("C4: %s iterator: %v", kind, err)
+			}
+			mv.key, mv.id = k, id
+			if n := len(moves); n > 0 && moves[n-1].valid {
+				prev := moves[n-1].key
+				if (op == "Next" && k <= prev) || (op == "Prev" && k >= prev) {
+					return false, fmt.Errorf("C5: %s iterator: %s from k%03d went to k%03d (moves: %v)", kind, op, prev, k, append(moves, mv))
+				}
+			}
+		} else if err := it.Error(); err != nil {
+			return false, err
 		}
+		moves = append(moves, mv)
+		return ok, nil
 	}
 	reverse := r.IntN(2) == 0
 	var valid bool
-	var trail []string // the moves, for failure messages
-	at := func(op string, ok bool) bool {
-		pos := "-"
-		if ok {
-			pos = string(it.Key())
-		}
-		trail = append(trail, op+"→"+pos)
-		return ok
-	}
-	start := 0 // index into expect of the first key the walk must yield
 	switch x := r.IntN(3); {
 	case x == 0 && !reverse:
-		valid = at("First", it.First())
+		valid, err = do("First", 0, it.First())
 	case x == 0:
-		valid = at("Last", it.Last())
-		start = len(expect) - 1
+		valid, err = do("Last", 0, it.Last())
 	case !reverse:
 		s := lo + r.IntN(hi-lo)
-		valid = at("SeekGE "+string(w1Key(s)), it.SeekGE(w1Key(s)))
-		start = sort.SearchInts(expect, s)
+		valid, err = do("SeekGE", s, it.SeekGE(w1Key(s)))
 	default:
-		s := lo + r.IntN(hi-lo+1)
-		if s >= hi {
-			valid = at("SeekLT "+string(w1Key(hi)), it.SeekLT(w1Key(hi)))
-			if !bounded {
-				valid = at("Last", it.Last())
-			}
-		} else {
-			valid = at("SeekLT "+string(w1Key(s)), it.SeekLT(w1Key(s)))
-		}
-		start = sort.SearchInts(expect, min(s, hi)) - 1
+		s := lo + 1 + r.IntN(hi-lo)
+		valid, err = do("SeekLT", s, it.SeekLT(w1Key(s)))
 	}
-	i := start
-	for steps := 0; valid && steps < 64; steps++ {
-		k, ok := w1KeyIndex(it.Key(), m.cfg.keys)
-		if !ok {
-			return fmt.Errorf("C4: %s iterator yielded a key never written: %q", kind, it.Key())
-		}
-		if k < lo || k >= hi {
-			return fmt.Errorf("C5: %s iterator yielded k%03d outside its bounds [k%03d, k%03d)", kind, k, lo, hi)
-		}
-		if i < 0 || i >= len(expect) || expect[i] != k {
-			exp := "nothing"
-			if i >= 0 && i < len(expect) {
-				exp = fmt.Sprintf("k%03d", expect[i])
-			}
-			return fmt.Errorf("C4: %s iterator at seq %d (reverse %v) yielded k%03d, the model has %s there (model: %s)", kind, it.seqNum, reverse, k, exp, m.describe(want))
-		}
-		v, err := it.ValueAndErr()
-		if err != nil {
-			return err
-		}
-		id, err := m.decode(k, v)
-		if err != nil {
-			return fmt.Errorf("C4: %s iterator: %v", kind, err)
-		}
-		if id != want[k] {
-			return fmt.Errorf("C4: %s iterator at seq %d read k%03d = %d, the model has %d", kind, it.seqNum, k, id, want[k])
-		}
+	for steps := 0; err == nil && valid && steps < 64; steps++ {
+		k := moves[len(moves)-1].key
 		if r.IntN(8) == 0 { // C5: a step back and forth returns here
-			var back bool
+			back, fwd := "Prev", "Next"
 			if reverse {
-				back = at("Next", it.Next())
-			} else {
-				back = at("Prev", it.Prev())
+				back, fwd = fwd, back
 			}
-			if back {
-				if reverse {
-					at("Prev", it.Prev())
-				} else {
-					at("Next", it.Next())
+			var ok bool
+			if ok, err = do(back, 0, map[string]func() bool{"Prev": it.Prev, "Next": it.Next}[back]()); err != nil {
+				break
+			}
+			if ok {
+				if _, err = do(fwd, 0, map[string]func() bool{"Prev": it.Prev, "Next": it.Next}[fwd]()); err != nil {
+					break
 				}
 			} else if reverse {
-				at("SeekGE "+string(w1Key(k)), it.SeekGE(w1Key(k)))
+				_, err = do("SeekGE", k, it.SeekGE(w1Key(k)))
 			} else {
-				at("SeekLT "+string(w1Key(k+1)), it.SeekLT(w1Key(k+1)))
+				_, err = do("SeekLT", k+1, it.SeekLT(w1Key(k+1)))
 			}
-			if !it.Valid() {
-				if err := it.Error(); err != nil {
-					return err // a disk error ends the check (callers skip those)
-				}
+			if err != nil {
+				break
 			}
-			if !it.Valid() || !bytes.Equal(it.Key(), w1Key(k)) {
-				return fmt.Errorf("C5: %s iterator at seq %d (bounds [k%03d, k%03d), reverse %v): a step %s (moved %v) and back from k%03d landed on %q (moves: %s; model: %s)",
-					kind, it.seqNum, lo, hi, reverse, map[bool]string{true: "forward", false: "back"}[reverse], back, k, it.Key(), strings.Join(trail[max(0, len(trail)-12):], " "), m.describe(want))
+			if last := moves[len(moves)-1]; !last.valid || last.key != k {
+				return cands, fmt.Errorf("C5: %s iterator: a step %s and back from k%03d didn't return there (moves: %v)", kind, back, k, moves)
 			}
 		}
 		if reverse {
-			valid, i = at("Prev", it.Prev()), i-1
+			valid, err = do("Prev", 0, it.Prev())
 		} else {
-			valid, i = at("Next", it.Next()), i+1
+			valid, err = do("Next", 0, it.Next())
 		}
 	}
-	if !valid {
-		if err := it.Error(); err != nil {
-			return err
-		}
-		if i >= 0 && i < len(expect) {
-			return fmt.Errorf("C4: %s iterator at seq %d (reverse %v) ended before k%03d, which the model has (model: %s)", kind, it.seqNum, reverse, expect[i], m.describe(want))
+	if err != nil {
+		return cands, err
+	}
+	var kept [][]uint32
+	var at int
+	var want w1Move
+	for _, c := range cands {
+		i, w := modelMoves(c, lo, hi, moves)
+		if i < 0 {
+			kept = append(kept, c)
+		} else {
+			at, want = i, w
 		}
 	}
-	return nil
+	if len(kept) == 0 {
+		return cands, fmt.Errorf("C4: %s iterator (bounds [k%03d, k%03d)): move %d gave %v, but the latest state it may read has %v (moves: %v; that state: %s)",
+			kind, lo, hi, at, moves[at], want, moves, m.describe(cands[len(cands)-1]))
+	}
+	return kept, nil
 }
 
 // ---- the harness ----
@@ -711,6 +754,11 @@ func w1(h *dsttest.Harness) {
 			return
 		}
 		kill := boots > 1 && mach.Killed()
+		// The LSM's own consistency first (C10), then its contents.
+		if err := d.CheckLevels(nil); err != nil && !diskErr(err) {
+			h.Failf("C10: CheckLevels after Open: %v", err)
+			return
+		}
 		got, seq, err := readAll(d, m)
 		for attempt := 0; diskErr(err) && (h.Phase() == dsttest.Faulty || attempt < 50); attempt++ {
 			h.Sometimes("read after Open failed with a disk error")
@@ -748,10 +796,6 @@ func w1(h *dsttest.Harness) {
 			}
 		}
 		w.Logf("model: recovered the batches below %d (durable %d): %s", s, m.durable, m.describe(m.stateAt(s)))
-		if err := d.CheckLevels(nil); err != nil && !diskErr(err) {
-			h.Failf("C10: CheckLevels after Open: %v", err)
-			return
-		}
 		if quietDone {
 			finalDone = true
 			d.Close()
@@ -890,18 +934,26 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		k := r.IntN(c.keys)
 		switch x := r.IntN(4); {
 		case x == 0 && snapshots:
+			// A snapshot reads one state, at some sequence number between
+			// the visible ones before and after it was taken: every read
+			// through it must agree on that one.
+			lo := visible(cur)
 			s := cur.NewSnapshot()
-			want := m.stateAt(s.seqNum)
+			cands, _ := m.statesIn(lo, visible(cur))
 			before := ev.compactions
 			w.Sleep(time.Duration(r.IntN(50)) * time.Millisecond)
 			v, closer, err := s.Get(w1Key(k))
-			if err := checkGet(m, k, v, err, [][]uint32{want}); err != nil {
-				fail("C4: snapshot at %d: %v", s.seqNum, err)
+			cands, err = filterGet(m, k, v, err, cands)
+			if err != nil {
+				fail("C4: snapshot: %v", err)
 			}
 			if closer != nil {
 				closer.Close()
 			}
-			if err := checkIter(r, s, m, "snapshot"); err != nil && !diskErr(err) {
+			if _, err := checkIter(r, m, "snapshot", func(o *IterOptions) (*Iterator, [][]uint32, error) {
+				it, err := s.NewIter(o)
+				return it, cands, err
+			}); err != nil && !diskErr(err) {
 				fail("%v", err)
 			}
 			if ev.compactions > before {
@@ -910,7 +962,12 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			h.Sometimes("read at a snapshot")
 			s.Close()
 		case x == 1:
-			if err := checkIter(r, cur, m, "db"); err != nil && !diskErr(err) {
+			if _, err := checkIter(r, m, "db", func(o *IterOptions) (*Iterator, [][]uint32, error) {
+				lo := visible(cur)
+				it, err := cur.NewIter(o)
+				cands, _ := m.statesIn(lo, visible(cur))
+				return it, cands, err
+			}); err != nil && !diskErr(err) {
 				fail("%v", err)
 			}
 			h.Sometimes("iterator checked")
@@ -966,8 +1023,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				life.RUnlock()
 			case x < 8 && reopen:
 				life.Lock()
-				if err := cur.Close(); err != nil && !diskErr(err) {
-					fail("close: %v", err)
+				closeErr := cur.Close()
+				if closeErr != nil && !diskErr(closeErr) {
+					fail("close: %v", closeErr)
 					life.Unlock()
 					return
 				}
@@ -984,10 +1042,24 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				case err != nil:
 					fail("after a clean reopen: %v", err)
 				default:
+					// A Close that failed (a WAL write hit a disk error) may
+					// lose acknowledged unsynced writes, like a kill; one
+					// that succeeded loses nothing acknowledged.
 					m.resolve()
-					want := m.stateAt(visible(cur))
-					if !slices.Equal(got, want) {
-						fail("C2: a clean close and reopen changed the state: read %s, want %s", m.describe(got), m.describe(want))
+					var all base.SeqNum
+					for _, b := range m.batches {
+						if b.acked && b.seq != 0 {
+							all = max(all, b.seq+base.SeqNum(len(b.ops)))
+						}
+					}
+					s, err := m.recoverAt(got, visible(cur), true)
+					switch {
+					case err != nil:
+						fail("after a clean reopen: %v", err)
+					case closeErr == nil && s < all:
+						fail("C2: a clean close and reopen lost acknowledged writes: recovered the batches below %d, acknowledged up to %d", s, all)
+					case closeErr != nil && s < all:
+						h.Sometimes("a failed close lost unsynced writes")
 					}
 				}
 				h.Sometimes("clean reopen")
@@ -1007,6 +1079,24 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		return
 	}
 	done(w1Quiet(h, w, mach, m, cur, c))
+}
+
+// filterGet keeps the candidate states a Get's result agrees with; a
+// disk error keeps them all.
+func filterGet(m *w1Model, k int, v []byte, err error, cands [][]uint32) ([][]uint32, error) {
+	if diskErr(err) {
+		return cands, nil
+	}
+	var kept [][]uint32
+	for _, c := range cands {
+		if checkGet(m, k, v, err, [][]uint32{c}) == nil {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) == 0 {
+		return cands, checkGet(m, k, v, err, cands)
+	}
+	return kept, nil
 }
 
 func checkGet(m *w1Model, k int, v []byte, err error, states [][]uint32) error {

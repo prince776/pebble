@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"context"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"github.com/prince776/go-dst-kit/dst"
 	"time"
 
@@ -283,6 +284,9 @@ func (d *DB) scanReadStateTableStats(
 					// The context was cancelled, which happens when Close()
 					// cancels bgCtx. Stop collecting stats without reporting.
 					return fill, wideTombstones, false
+				}
+				if dstbugs.Bug("fatalf-on-read-eio") {
+					d.opts.Logger.Fatalf("pebble: loading table stats: %v", err)
 				}
 				// Set `moreRemain` so we'll try again.
 				moreRemain = true

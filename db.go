@@ -7,6 +7,7 @@ package pebble // import "github.com/cockroachdb/pebble"
 
 import (
 	"context"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"reflect"
 	"slices"
@@ -1476,6 +1477,14 @@ func (d *DB) NewIterWithContext(ctx context.Context, o *IterOptions) (*Iterator,
 	return d.newIter(ctx, nil /* batch */, newIterOpts{}, o), nil
 }
 
+// snapshotBug is the planted snapshot-off-by-one (DST.md).
+func snapshotBug() base.SeqNum {
+	if dstbugs.Bug("snapshot-off-by-one") {
+		return 1
+	}
+	return 0
+}
+
 // NewSnapshot returns a point-in-time view of the current DB state. Iterators
 // created with this handle will all observe a stable snapshot of the current
 // DB state. The caller must call Snapshot.Close() when the snapshot is no
@@ -1502,7 +1511,7 @@ func (d *DB) NewSnapshot() *Snapshot {
 	d.mu.Lock()
 	s := &Snapshot{
 		db:     d,
-		seqNum: d.mu.versions.visibleSeqNum.Load(),
+		seqNum: d.mu.versions.visibleSeqNum.Load() - snapshotBug(),
 	}
 	d.mu.snapshots.pushBack(s)
 	d.mu.Unlock()

@@ -19,6 +19,7 @@ package arenaskl
 
 import (
 	"context"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"sync"
 
 	"github.com/cockroachdb/pebble/internal/base"
@@ -196,6 +197,14 @@ func (it *Iterator) Last() *base.InternalKV {
 // Note: flushIterator.Next mirrors the implementation of Iterator.Next
 // due to performance. Keep the two in sync.
 func (it *Iterator) Next() *base.InternalKV {
+	kv := it.next()
+	for dstbugs.Bug("iter-skips-memtable-tombstone") && kv != nil && kv.K.Kind() == base.InternalKeyKindDelete {
+		kv = it.next()
+	}
+	return kv
+}
+
+func (it *Iterator) next() *base.InternalKV {
 	it.nd = it.list.getNext(it.nd, 0)
 	if it.nd == it.list.tail || it.nd == it.upperNode {
 		return nil

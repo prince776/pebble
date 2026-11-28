@@ -7,6 +7,8 @@ package record
 import (
 	"context"
 	"encoding/binary"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
+	"hash/crc32"
 	"io"
 	"runtime/pprof"
 	"sync"
@@ -827,6 +829,9 @@ func (w *LogWriter) flushPending(
 }
 
 func (w *LogWriter) syncWithLatency() (time.Duration, error) {
+	if dstbugs.Bug("wal-sync-noop") {
+		return 0, nil
+	}
 	start := dstworld.NowMono(dstworld.Or(w.world))
 	err := w.s.Sync()
 	syncLatency := dstworld.MonoElapsed(dstworld.Or(w.world), start)
@@ -989,7 +994,8 @@ func (w *LogWriter) SyncRecordGeneralized(p []byte, ps PendingSync) (logSize int
 	// possibly be generated for VersionEdits stored in the MANIFEST. While the
 	// MANIFEST is currently written using Writer, it is good to support the same
 	// semantics with LogWriter.
-	for i := 0; i == 0 || len(p) > 0; i++ {
+	drop := dstbugs.Bug("wal-drop-record") && len(p) > 12 && crc32.ChecksumIEEE(p)%17 == 0
+	for i := 0; !drop && (i == 0 || len(p) > 0); i++ {
 		p = w.emitFragment(i, p)
 	}
 
