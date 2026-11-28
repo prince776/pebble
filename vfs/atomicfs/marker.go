@@ -258,6 +258,12 @@ func (a *Marker) NextIter() uint64 {
 // RemoveObsolete removes any obsolete files discovered while locating
 // the marker or files unable to be removed during Move.
 func (a *Marker) RemoveObsolete() error {
+	if dstbugs.Fix("marker-durable-before-removing-old") && len(a.obsoleteFiles) > 0 {
+		// The current marker is durable before an older one can go.
+		if err := a.dirFD.Sync(); err != nil {
+			panic(errors.WithStack(err))
+		}
+	}
 	for i, filename := range a.obsoleteFiles {
 		if err := a.fs.Remove(a.fs.PathJoin(a.dir, filename)); err != nil && !oserror.IsNotExist(err) {
 			a.obsoleteFiles = a.obsoleteFiles[i:]

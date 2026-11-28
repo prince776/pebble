@@ -923,6 +923,23 @@ F4 fix, only seed 93 fails.
     question: ext4 and XFS journal a directory's changes in order.
   - Candidate fix (ours): sync the directory after creating the new
     marker, before removing the old one (one more fsync per Move).
+  - **A second path, found by the 1000-seed hunt (seeds 817, 880; C3,
+    "format major version 1").** It is the same class of bug, reached
+    another way.
+    - A kill stopped a format ratchet's Move after it created marker
+      000009 and before it removed 000008.
+    - The next process's LocateMarker found both and took 000009 as
+      current. RemoveObsolete then removed 000008 with no directory sync
+      first, though 000009's entry was still only in the page cache.
+    - A power loss kept the removal and lost the creation. The reopen
+      found no format marker and read the database as format 1.
+  - `TestMarkerRemoveObsoleteKeepsAMarker` stages it: a killed Move's
+    creation, then LocateMarker, then RemoveObsolete, with a crash right
+    after the removal. It fails as Pebble is.
+  - The same fix now covers RemoveObsolete: sync the directory before
+    removing obsolete markers. Both F17 tests pass with it.
+  - The caveat stands for both paths: they need unordered directory
+    changes.
 - **F18 `efos-wait-honors-context` (no upstream issue found; the same on
   master).** WaitForFileOnlySnapshot checks its context only between waits
   on compact.cond. With dur 0 (no delayed flush) and the snapshot needing
@@ -1903,3 +1920,141 @@ some 3.5ms into a 3s phase.
     an EIO opening a table's footer, from a read failed at 2.98s. A
     second read went through.
   - An error that persists into the quiet run still fails the check.
+
+## 27. Upstream drafts (not posted)
+
+### F23: a compaction succeeds and deletes its inputs after a range-key block read error
+
+**Title:** compact: a compaction that fails to read its first range-key
+block succeeds with no output and deletes its inputs
+
+**Body:**
+
+A compaction whose input has range keys can lose all of its inputs'
+data, points included, if the first read of a range-key block fails.
+The compaction then reports success, installs an empty output and
+deletes its inputs.
+
+Where it happens:
+- `compact.Iter.First` calls `i.iter.First()`. If that returns nil, it
+  doesn't check `i.iter.Error()`. It goes on to `Next`, which sees no
+  key and returns nil with `i.err` unset.
+- `iterNext` does check `i.iter.Error()` when its input runs out. #6253
+  (f546ea14) fixed a neighbouring case there.
+- The input is a `keyspan.InterleavingIter`. When its range-key
+  iterator fails in `First`, it keeps the error in `i.err` and returns
+  nil, and its `Close` returns only the point iterator's error. So
+  `Runner.Finish`'s `iter.Close()` doesn't surface the error either.
+- So `compactAndWrite` sees an empty input and no error. The version
+  edit removes the inputs and adds no outputs. In our run the event log
+  read: `compacted(default) L0 [000061 000066] (12KB) + L6 [000058]
+  (3.9KB) -> L6 [] (0B)`, right after an EIO reading 000066's range-key
+  block, from `compact.NewRunner` → `Iter.First` →
+  `InterleavingIter.First` → `LevelIter.First` → `newRangeKeyIter` →
+  `readRangeKeyBlock`.
+
+Reproduction (real disk, master f546ea14):
+- Two L0 tables, each with the same 200 keys and a range key.
+- Reopen, so the cache is cold, and Get one key, which loads each
+  table's point blocks.
+- Make the next ReadAt on one of the tables fail with EIO. The first
+  such read is the compaction's range-key block read.
+- `Compact` returns nil, and a full scan finds 0 of the 200 keys.
+- The same test with no range keys passes: there, every failing read
+  fails the compaction.
+
+```go
+// eioFS fails one ReadAt of one file, after letting skip reads through.
+type eioFS struct {
+	vfs.FS
+	target string
+	armed  atomic.Bool
+	skip   atomic.Int64
+}
+type eioFile struct {
+	vfs.File
+	fs   *eioFS
+	name string
+}
+
+func (fs *eioFS) Open(name string, opts ...vfs.OpenOption) (vfs.File, error) {
+	f, err := fs.FS.Open(name, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &eioFile{File: f, fs: fs, name: name}, nil
+}
+
+func (f *eioFile) ReadAt(p []byte, off int64) (int, error) {
+	if f.fs.armed.Load() && strings.HasSuffix(f.name, f.fs.target) && f.fs.skip.Add(-1) < 0 {
+		f.fs.armed.Store(false)
+		return 0, &fs.PathError{Op: "read", Path: f.name, Err: syscall.EIO}
+	}
+	return f.File.ReadAt(p, off)
+}
+
+func TestCompactionRangeKeyReadError(t *testing.T) {
+	dir := t.TempDir()
+	efs := &eioFS{FS: vfs.Default}
+	opts := &Options{FS: efs, FormatMajorVersion: FormatNewest,
+		DisableAutomaticCompactions: true, Comparer: testkeys.Comparer}
+	key := func(i int) []byte { return []byte(fmt.Sprintf("k%05d", i)) }
+	d, err := Open(dir, opts)
+	require.NoError(t, err)
+	for round := range 2 {
+		for i := range 200 {
+			require.NoError(t, d.Set(key(i), bytes.Repeat([]byte("v"), 100), nil))
+		}
+		require.NoError(t, d.RangeKeySet(key(10*round), key(10*round+50), []byte("@5"), []byte("rk"), nil))
+		require.NoError(t, d.Flush())
+	}
+	var table string
+	for _, ls := range d.DebugCurrentVersion().AllLevelsAndSublevels() {
+		for m := range ls.All() {
+			table = fmt.Sprintf("%s.sst", m.TableBacking.DiskFileNum)
+		}
+	}
+	require.NoError(t, d.Close())
+
+	d, err = Open(dir, opts) // a cold cache
+	require.NoError(t, err)
+	defer d.Close()
+	_, closer, err := d.Get(key(0)) // loads the point blocks
+	require.NoError(t, err)
+	closer.Close()
+	efs.target = table
+	efs.armed.Store(true)
+	err = d.Compact(context.Background(), key(0), key(1000), false)
+
+	it, _ := d.NewIter(nil)
+	n := 0
+	for valid := it.First(); valid; valid = it.Next() {
+		n++
+	}
+	require.NoError(t, it.Close())
+	// Fails on master: err == nil and n == 0.
+	require.True(t, err != nil || n == 200, "Compact returned %v and left %d of 200 keys", err, n)
+}
+```
+
+Suggested fix: in `compact.Iter.First`, when the input's `First` returns
+nil, record its error as `iterNext` does:
+
+```go
+	if i.iterKV != nil {
+		i.curSnapshotIdx, i.curSnapshotSeqNum = i.cfg.Snapshots.IndexAndSeqNum(i.iterKV.SeqNum())
+	} else if err := i.iter.Error(); err != nil {
+		i.err = err
+		return nil
+	}
+```
+
+Separately, `InterleavingIter.Close` could return its own `i.err`. Then
+an error that every positioning call missed would still surface at
+Close.
+
+Validation in our fork: the fix (`compaction-first-checks-error`) passes
+the test above. A 1000-seed all-fixes DST sweep with it shows no
+liveness regression. The sweep's only failures were two seeds of a
+separate marker bug (F17's second path) and one known blob-reference
+metrics mismatch.

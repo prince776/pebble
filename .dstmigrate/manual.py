@@ -1537,6 +1537,19 @@ sub('checkpoint.go', '''	if err := manifestMarker.Move(base.MakeFilename(base.Fi
 # not the creation (unordered directory changes) leaves no marker at all:
 # for the MANIFEST marker, no database. Candidate fix (ours): sync the
 # directory after creating the new marker, before removing the old one.
+# F17's second path: RemoveObsolete removes the markers LocateMarker found
+# obsolete with no directory sync first, though the current one may be a
+# killed Move's creation, still unsynced. Same fix: sync the directory
+# before removing.
+sub('vfs/atomicfs/marker.go', '''func (a *Marker) RemoveObsolete() error {
+	for i, filename := range a.obsoleteFiles {''', '''func (a *Marker) RemoveObsolete() error {
+	if dstbugs.Fix("marker-durable-before-removing-old") && len(a.obsoleteFiles) > 0 {
+		// The current marker is durable before an older one can go.
+		if err := a.dirFD.Sync(); err != nil {
+			panic(errors.WithStack(err))
+		}
+	}
+	for i, filename := range a.obsoleteFiles {''')
 sub('vfs/atomicfs/marker.go', '''	if err := f.Close(); err != nil {
 		return err
 	}
