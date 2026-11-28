@@ -1944,55 +1944,37 @@ sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	return writeRec
 }''')
 imports('objstorage/objstorageprovider/remoteobjcat/catalog.go', DB_)
 
-# F25 open-syncs-replayed-wals: Open replays the WALs a killed process
-# left, page cache and all, and never fsyncs them. Their unsynced tail is
-# then visible, and later synced writes (in the new WAL) are acknowledged
-# durable, while a power loss can still take the tail: later writes
-# survive without earlier ones (seed 235: WAL 000068 replayed at 1,726
-# bytes by one boot, 596 bytes after a power loss two boots later).
-# Candidate fix (ours): after replay, fsync every replayed WAL segment and
-# its directory before Open returns.
-sub('open.go', '''	if d.mu.mem.mutable == nil {
-		// Recreate the mutable memtable if replayWAL got rid of it.''', '''	if dstbugs.Fix("open-syncs-replayed-wals") && !d.opts.ReadOnly {
-		for _, w := range rs.walsReplay {
-			for i := range w.NumSegments() {
-				fs, path := w.SegmentLocation(i)
-				f, err := fs.OpenReadWrite(path, vfs.WriteCategoryUnspecified)
-				if err != nil {
-					return nil, err
-				}
-				err = f.Sync()
-				err = firstError(err, f.Close())
-				if err != nil {
-					return nil, err
-				}
-				dir, err := fs.OpenDir(fs.PathDir(path))
-				if err != nil {
-					return nil, err
-				}
-				err = dir.Sync()
-				err = firstError(err, dir.Close())
-				if err != nil {
-					return nil, err
-				}
+# F25 open-writes-new-manifest: after Pebble stops itself on a failed
+# MANIFEST sync, the next Open reads that MANIFEST, unsynced tail and all
+# (the page cache keeps it readable; after the failed sync it will never
+# be durable: fsyncgate), and serves and builds on it. logAndApply's
+# comment says recovery "generates a new MANIFEST and ensures it is
+# synced", but Open writes one only with its first version edit, so writes
+# made durable in between can outlive the tail they depend on (seed 235: a
+# replay flush's edit, and the WAL tail it made obsolete, both lost to a
+# power loss after the next boot synced new writes). Candidate fix (ours):
+# Open writes a new MANIFEST (a synced snapshot, and the marker) before it
+# accepts writes.
+sub('open.go', '''		// This isn't strictly necessary as we don't use the log number for
+		// memtables being flushed, only for the next unflushed memtable.
+		d.mu.mem.queue[len(d.mu.mem.queue)-1].logNum = newLogNum
+	}''', '''		// This isn't strictly necessary as we don't use the log number for
+		// memtables being flushed, only for the next unflushed memtable.
+		d.mu.mem.queue[len(d.mu.mem.queue)-1].logNum = newLogNum
+
+		if dstbugs.Fix("open-writes-new-manifest") && d.mu.versions.manifest == nil {
+			if _, err := d.mu.versions.UpdateVersionLocked(func() (versionUpdate, error) {
+				return versionUpdate{
+					VE:                      &manifest.VersionEdit{},
+					JobID:                   jobID,
+					ForceManifestRotation:   true,
+					InProgressCompactionsFn: func() []compactionInfo { return nil },
+				}, nil
+			}); err != nil {
+				return nil, err
 			}
 		}
-	}
-	if d.mu.mem.mutable == nil {
-		// Recreate the mutable memtable if replayWAL got rid of it.''')
-
-# External-ingest plants (W1's external ingest; C4, C7):
-# external-drops-prefix: an external file's synthetic prefix isn't applied.
-# external-drops-suffix: its synthetic suffix isn't applied: the file's
-# bare keys show instead of the versions it was ingested as.
-sub('ingest.go', '''	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(e.SyntheticPrefix, e.SyntheticSuffix)''', '''	dstPrefix, dstSuffix := e.SyntheticPrefix, e.SyntheticSuffix
-	if dstbugs.Bug("external-drops-prefix") {
-		dstPrefix = nil
-	}
-	if dstbugs.Bug("external-drops-suffix") {
-		dstSuffix = nil
-	}
-	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(dstPrefix, dstSuffix)''')
+	}''')
 
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
