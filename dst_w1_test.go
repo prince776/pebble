@@ -744,7 +744,7 @@ func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
 		k, ok := m.keyIndex(it.Key())
 		if !ok {
 			it.Close()
-			return nil, 0, fmt.Errorf("a key never written: %q", it.Key())
+			return nil, 0, fmt.Errorf("C4: a key never written: %q", it.Key())
 		}
 		if k <= prev {
 			it.Close()
@@ -758,7 +758,7 @@ func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
 		}
 		if got[k], err = m.decode(k, v); err != nil {
 			it.Close()
-			return nil, 0, err
+			return nil, 0, fmt.Errorf("C4: %w", err)
 		}
 	}
 	seq := it.seqNum

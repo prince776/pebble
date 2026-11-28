@@ -1593,3 +1593,29 @@ some 3.5ms into a 3s phase.
   mechanism: B000014 holds 1,148 bytes of values. A compaction output
   references 835 of them exactly, and an excised sibling estimates 574, so
   the references total 1,409. The seed is in that plant's KnownBase.
+
+## 21. Step 3, the workload: CockroachDB's key schema (as built)
+
+- **w1cfg.crdbKeys** (a third of the seeds, drawn last). The DB runs on
+  CockroachDB's comparer and columnar key schema. Key k is version k%4 of
+  roach key "r<k/4>": the bare key, then MVCC timestamps 3.0, 2.5 and 2.0,
+  newest first as the comparer orders them. W1's keys still sort by index.
+  - The key count is a multiple of 4. Excise spans are rounded out to
+    whole roach keys, since excise takes prefix keys only.
+  - The model maps keys both ways (w1Model.key and keyIndex). The scan's
+    order check compares indexes, not bytes.
+  - In 100 seeds, 20 had CockroachDB keys in columnar blocks.
+- **internal/dstcrdb** is a generated mirror of cockroachkvs/cockroachkvs.go
+  (manual.py). Package pebble's tests can't import cockroachkvs, whose
+  blockproperties.go imports pebble.
+- **Plant `crdb-schema-drops-logical`** (C2, C4, C5, C10; 100 seeds):
+  cockroachkvs's columnar key writer drops a timestamp's logical part, so
+  2.5 reads back as 2.0. It is planted in the source, so the mirror has it
+  too. 27 of 100 seeds caught it in its sweep, most of them through
+  Pebble's own assertions (C10).
+- The plant run passes with 22 plants. The keys shifted the seeds, so
+  excise-ignores-efos seed 217's F8b went stale and was removed from
+  KnownBase.
+- readAll's "a key never written" and decode errors are now labelled C4.
+  One was unlabelled, a failure of no check.
+- A 300-seed sweep with all fixes is clean. No new findings.

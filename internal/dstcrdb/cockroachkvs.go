@@ -15,6 +15,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"strconv"
 	"strings"
@@ -687,7 +688,9 @@ func (kw *cockroachKeyWriter) WriteKey(
 	case 13, 14:
 		kw.suffixTypes |= hasMVCCSuffixes
 		wallTime = binary.BigEndian.Uint64(key[keyPrefixLen : keyPrefixLen+8])
-		kw.logicalTimes.Set(row, uint64(binary.BigEndian.Uint32(key[keyPrefixLen+8:keyPrefixLen+12])))
+		if !dstbugs.Bug("crdb-schema-drops-logical") {
+			kw.logicalTimes.Set(row, uint64(binary.BigEndian.Uint32(key[keyPrefixLen+8:keyPrefixLen+12])))
+		}
 		// NOTE: byte 13 used to store the timestamp's synthetic bit, but this is no
 		// longer consulted and can be ignored during decoding.
 	default:
