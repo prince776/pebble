@@ -9,7 +9,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -76,10 +75,9 @@ type w1cfg struct {
 	bytesPerSync,
 	walBytesPerSync int
 	format    FormatMajorVersion
-	largeVals float64       // share of values of 4-32KB
-	syncShare float64       // share of batches committed with Sync
-	waitShare float64       // share of synced batches committed with ApplyNoSyncWait+SyncWait
-	eioCost   time.Duration // the disk's latency to fail an operation with EIO (w1FS)
+	largeVals float64 // share of values of 4-32KB
+	syncShare float64 // share of batches committed with Sync
+	waitShare float64 // share of synced batches committed with ApplyNoSyncWait+SyncWait
 	// ingestBand is the number of top keys only ingests write (0: none):
 	// ingests there overlap no memtable, so they go into the LSM at once,
 	// above any unflushed batch (the way CockroachDB ingests into spans it
@@ -121,7 +119,6 @@ func drawW1(seed uint64) w1cfg {
 		c.walBytesPerSync = (16 + r.IntN(512)) << 10
 	}
 	// Drawn after everything above, so each seed keeps its earlier draws.
-	c.eioCost = time.Duration(float64(time.Millisecond) * math.Pow(1000, r.Float64()))
 	if r.IntN(2) == 0 {
 		c.ingestBand = max(4, c.keys/4)
 	}
@@ -132,15 +129,15 @@ func drawW1(seed uint64) w1cfg {
 }
 
 func (c w1cfg) String() string {
-	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f eio=%v band=%d powerloss=%v",
+	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f band=%d powerloss=%v",
 		c.keys, c.writers, c.readers, c.maxBatch, c.memtable>>10, c.l0Compact, c.lbase>>10, c.targetFile>>10, c.cacheSize>>10,
-		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.eioCost.Round(time.Microsecond), c.ingestBand, c.powerLoss)
+		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.ingestBand, c.powerLoss)
 }
 
 func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, el *EventListener) *Options {
 	o := &Options{
 		World:                       w,
-		FS:                          newW1FS(w, vfs.NewDSTFS(w.FS()), c.eioCost),
+		FS:                          vfs.NewDSTFS(w.FS()),
 		FormatMajorVersion:          c.format,
 		MemTableSize:                c.memtable,
 		MemTableStopWritesThreshold: 4,
@@ -1100,12 +1097,16 @@ func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, running i
 	if running > 0 {
 		h.Sometimes("closed with Pebble goroutines running")
 	}
-	var fs *w1FS
-	if d != nil {
-		fs, _ = d.opts.FS.(*w1FS)
+	// The files open on the machine (go-dst-kit's OpenFiles), when Close
+	// returned nil.
+	open := func() []string {
+		if d == nil {
+			return nil
+		}
+		return mach.OpenFiles()
 	}
 	for range 100 {
-		if len(pebbleGoroutines(mach)) == 0 && (fs == nil || len(fs.openFiles()) == 0) {
+		if len(pebbleGoroutines(mach)) == 0 && len(open()) == 0 {
 			return nil
 		}
 		w.Sleep(10 * time.Millisecond)
@@ -1113,7 +1114,7 @@ func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, running i
 	if g := pebbleGoroutines(mach); len(g) > 0 {
 		return fmt.Errorf("C9: %s: goroutines still running 1s after Close: %v", what, g)
 	}
-	return fmt.Errorf("C13: %s: files still open 1s after Close: %v", what, fs.openFiles())
+	return fmt.Errorf("C13: %s: files still open 1s after Close: %v", what, open())
 }
 
 // w1CheckCkpt opens checkpoint ck and checks it holds a prefix of its

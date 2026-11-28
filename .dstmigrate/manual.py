@@ -1412,5 +1412,24 @@ sub('open.go', '''		if r := recover(); db == nil {
 			}
 			// If there's an unused, recycled memtable, we need to release its memory.''')
 
+# F15 (no upstream issue found; excise.go the same on master): an excise
+# that splits a table reads it to find the tight bounds of each side, and
+# takes a nil from the point iterator's SeekLT (SeekGE) as "no point keys
+# on this side" without checking its error. A read error (EIO) then drops
+# that side of the table from the LSM: its keys are gone, silently.
+# Candidate fix (ours): check the iterator's error after a nil seek.
+sub('excise.go', '''		if kv := iters.Point().SeekLT(exciseSpanStart, base.SeekLTFlagsNone); kv != nil {
+			leftTable.ExtendPointKeyBounds(cmp, originalTable.PointKeyBounds.Smallest(), kv.K.Clone())
+		}''', '''		if kv := iters.Point().SeekLT(exciseSpanStart, base.SeekLTFlagsNone); kv != nil {
+			leftTable.ExtendPointKeyBounds(cmp, originalTable.PointKeyBounds.Smallest(), kv.K.Clone())
+		} else if err := iters.Point().Error(); err != nil && dstbugs.Fix("excise-bounds-check-iter-error") {
+			return err
+		}''')
+sub('excise.go', '''			rightTable.ExtendPointKeyBounds(cmp, kv.K.Clone(), originalTable.PointKeyBounds.Largest())
+		}''', '''			rightTable.ExtendPointKeyBounds(cmp, kv.K.Clone(), originalTable.PointKeyBounds.Largest())
+		} else if err := iters.Point().Error(); err != nil && dstbugs.Fix("excise-bounds-check-iter-error") {
+			return err
+		}''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
