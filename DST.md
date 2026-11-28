@@ -979,6 +979,20 @@ F4 fix, only seed 93 fails.
   fail-stop the same way (Fatalf) when the writer has an error and doesn't
   switch, or its switch fails. A first fix that retried the primary was
   not enough: the retries ran into the switching limit.
+- **F22 `efos-get-value-error` (no upstream issue found; the same on
+  master).** EventuallyFileOnlySnapshot.Get returns iter.Value(). That
+  drops the error of fetching a separated value, so with a blob file's
+  read failing, Get returns an empty value and no error, as though it were
+  the key's value.
+  - background-no-backoff seed 111 caught it: C4, "efos (ranges [[5 10]]):
+    k006: garbage value (0 bytes)". The plant only made the schedule; a
+    read EIO came first.
+  - `TestEFOSGetReportsValueError` (real disk, a blob file whose reads
+    fail): on Pebble as it is, Get returns 0 bytes and no error, where
+    1,024 were written.
+  - Candidate fix (ours): ValueAndErr. DB.Get and Snapshot.Get go through
+    getInternal and aren't affected. No other public Get returns
+    iter.Value().
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
@@ -1646,6 +1660,10 @@ some 3.5ms into a 3s phase.
     iter-skips-memtable-tombstone 23/50, snapshot-off-by-one 7/50.
 - **Not yet built:** SetOptions, indexed-batch iterators with refresh,
   and the rest of 15.2 item 4: range keys, SingleDelete and Merge.
+- **Finding F22** (11.1): EFOS.Get swallows a blob read error.
+- The plants that reach seed 216's F8b list it in KnownBase.
+  replay-partial-batch also names C6, since a checkpoint's WAL replay
+  takes the partial batch too (seed 3).
 - The 300-seed sweep with all fixes fails only seed 216, which is F8's
   second mechanism. B000017 holds 18,087 bytes of values; a compaction
   output references all 18,087 exactly, and an excised sibling's estimate

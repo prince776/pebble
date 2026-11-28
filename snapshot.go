@@ -507,6 +507,13 @@ func (es *EventuallyFileOnlySnapshot) Get(key []byte) (value []byte, closer io.C
 	if !es.db.equal(iter.Key(), key) {
 		return nil, nil, firstError(iter.Close(), ErrNotFound)
 	}
+	if dstbugs.Fix("efos-get-value-error") {
+		v, err := iter.ValueAndErr()
+		if err != nil {
+			return nil, nil, firstError(err, iter.Close())
+		}
+		return v, iter, nil
+	}
 	return iter.Value(), iter, nil
 }
 
