@@ -1619,3 +1619,34 @@ some 3.5ms into a 3s phase.
 - readAll's "a key never written" and decode errors are now labelled C4.
   One was unlabelled, a failure of no check.
 - A 300-seed sweep with all fixes is clean. No new findings.
+
+## 22. Step 3, the workload: the read workload (as built)
+
+- **checkIterIn's absolute moves.** In about a quarter of its steps, and
+  whenever it has run off the end, the iterator makes an absolute move.
+  It ends positioned and the model replays it (modelMoves):
+  - SetBounds to new random bounds, then First or Last;
+  - SeekPrefixGE, up to six Nexts within the prefix, then a SeekGE or
+    SeekLT back out of prefix mode;
+  - Clone with the same options, replacing the iterator, then a seek.
+
+  The model's prefix is the key itself under W1's comparer and the roach
+  key's four versions under cockroachkvs (w1Model.prefix). Every move is
+  checked against one state, as before, and order and bounds at each
+  step (C5).
+- **w1cfg.bloom** (half the seeds, drawn last) puts a 10-bit bloom filter
+  on every level, for Get and SeekPrefixGE.
+- **Plants:**
+  - `clone-drops-bounds` (C5, C4): Clone drops the bounds. 26 of 50
+    seeds.
+  - `bloom-false-negative` (C4, C7): the filter says absent for a quarter
+    of the hashes. 12 of 50 seeds, by Gets, by SeekPrefixGE and by C7's
+    reads after an ingest.
+  - The older iterator plants still catch: seekge-skips-equal 25/50,
+    iter-skips-memtable-tombstone 23/50, snapshot-off-by-one 7/50.
+- **Not yet built:** SetOptions, indexed-batch iterators with refresh,
+  and the rest of 15.2 item 4: range keys, SingleDelete and Merge.
+- The 300-seed sweep with all fixes fails only seed 216, which is F8's
+  second mechanism. B000017 holds 18,087 bytes of values; a compaction
+  output references all 18,087 exactly, and an excised sibling's estimate
+  adds 8,523.

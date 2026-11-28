@@ -1697,6 +1697,26 @@ sub('sstable/tablefilters/bloom/bloom.go', '''func (d decoderImpl) MayContain(fi
 }''')
 imports('sstable/tablefilters/bloom/bloom.go', DB_)
 
+# F22 (no upstream issue found; the same on master): EventuallyFileOnly
+# Snapshot.Get returns iter.Value(), which drops the error of fetching a
+# separated value: with a blob file's read failing, Get returns an empty
+# value and no error, as though it were the key's value. Candidate fix
+# (ours): use ValueAndErr.
+sub('snapshot.go', '''	if !es.db.equal(iter.Key(), key) {
+		return nil, nil, firstError(iter.Close(), ErrNotFound)
+	}
+	return iter.Value(), iter, nil''', '''	if !es.db.equal(iter.Key(), key) {
+		return nil, nil, firstError(iter.Close(), ErrNotFound)
+	}
+	if dstbugs.Fix("efos-get-value-error") {
+		v, err := iter.ValueAndErr()
+		if err != nil {
+			return nil, nil, firstError(err, iter.Close())
+		}
+		return v, iter, nil
+	}
+	return iter.Value(), iter, nil''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

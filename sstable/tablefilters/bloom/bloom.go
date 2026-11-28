@@ -7,6 +7,7 @@ package bloom
 
 import (
 	"fmt"
+	"github.com/prince776/go-dst-kit/dstbugs"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -213,5 +214,8 @@ func (d decoderImpl) Family() base.TableFilterFamily {
 }
 
 func (d decoderImpl) MayContain(filter, key []byte) bool {
+	if h := hash(key); dstbugs.Bug("bloom-false-negative") && h%4 == 0 {
+		return false
+	}
 	return mayContain(filter, hash(key))
 }
