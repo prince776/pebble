@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
@@ -344,7 +345,13 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 		walOpts.Secondary = walDir
 		opts.WALFailover.Secondary.ID = walDir.ID
 	}
-	walManager, err := wal.Init(walOpts, rs.walsReplay)
+	initialWALs := rs.walsReplay
+	if dstbugs.Fix("open-trusts-unsynced-manifest") {
+		// The obsolete WALs go to the manager, which deletes them with
+		// the other obsolete files: after the next MANIFEST is written.
+		initialWALs = append(slices.Clone(rs.walsObsolete), rs.walsReplay...)
+	}
+	walManager, err := wal.Init(walOpts, initialWALs)
 	if err != nil {
 		return nil, err
 	}
@@ -436,22 +443,6 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 		}
 		if err := d.dirs.DataDir.Sync(); err != nil {
 			return nil, err
-		}
-
-		if dstbugs.Fix("open-trusts-unsynced-manifest") {
-			// The MANIFEST just read may hold edits that never reached the
-			// disk. Rewrite it before deleting anything on its word.
-			if _, err := d.mu.versions.UpdateVersionLocked(func() (versionUpdate, error) {
-				return versionUpdate{
-					VE:                      &manifest.VersionEdit{},
-					JobID:                   jobID,
-					ForceManifestRotation:   true,
-					InProgressCompactionsFn: func() []compactionInfo { return d.getInProgressCompactionInfoLocked(nil) },
-				}, nil
-			}); err != nil {
-				return nil, err
-			}
-			rs.removeObsoleteWALs(opts)
 		}
 
 		// Delete any obsolete files.

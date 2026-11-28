@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"cmp"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"slices"
 
 	"github.com/cockroachdb/errors"
@@ -249,6 +250,12 @@ type fileInfo = base.FileInfo
 // cleanup job will be scheduled when file deletions are re-enabled.
 func (d *DB) deleteObsoleteFiles(jobID JobID) {
 	if d.mu.fileDeletions.disableCount > 0 {
+		return
+	}
+	if dstbugs.Fix("open-trusts-unsynced-manifest") && d.mu.versions.manifest == nil {
+		// The MANIFEST in use is the one Open read, which may hold edits
+		// that never reached the disk: delete nothing on its word until a
+		// new one is written (the first version edit writes one).
 		return
 	}
 	_, noRecycle := d.opts.Cleaner.(base.NeedsFileContents)

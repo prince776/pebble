@@ -947,7 +947,8 @@ imports('blob_rewrite.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 # that never reached the disk (Linux keeps them readable after the EIO);
 # a power loss before the next MANIFEST is written then takes the edits,
 # while the WALs they made obsolete are gone: acknowledged writes lost.
-# Candidate fix: rewrite the MANIFEST before deleting anything.
+# Candidate fix: delete nothing at Open (obsolete WALs and other files
+# alike) until the first version edit has written a new MANIFEST.
 sub('recovery.go', '''	// Remove any WAL files that are already obsolete. Pebble keeps some old WAL
 	// files around for recycling.
 	for _, w := range rs.walsObsolete {''', '''	if !dstbugs.Fix("open-trusts-unsynced-manifest") {
@@ -971,25 +972,28 @@ sub('recovery.go', '''				Err:     rmErr,
 		}
 	}
 }''')
-sub('open.go', '''		// Delete any obsolete files.
-		d.scanObsoleteFiles(rs.ls, flushableIngests)''', '''		if dstbugs.Fix("open-trusts-unsynced-manifest") {
-			// The MANIFEST just read may hold edits that never reached the
-			// disk. Rewrite it before deleting anything on its word.
-			if _, err := d.mu.versions.UpdateVersionLocked(func() (versionUpdate, error) {
-				return versionUpdate{
-					VE:                      &manifest.VersionEdit{},
-					JobID:                   jobID,
-					ForceManifestRotation:   true,
-					InProgressCompactionsFn: func() []compactionInfo { return d.getInProgressCompactionInfoLocked(nil) },
-				}, nil
-			}); err != nil {
-				return nil, err
-			}
-			rs.removeObsoleteWALs(opts)
-		}
-
-		// Delete any obsolete files.
-		d.scanObsoleteFiles(rs.ls, flushableIngests)''')
+sub('open.go', '''	walManager, err := wal.Init(walOpts, rs.walsReplay)''', '''	initialWALs := rs.walsReplay
+	if dstbugs.Fix("open-trusts-unsynced-manifest") {
+		// The obsolete WALs go to the manager, which deletes them with
+		// the other obsolete files: after the next MANIFEST is written.
+		initialWALs = append(slices.Clone(rs.walsObsolete), rs.walsReplay...)
+	}
+	walManager, err := wal.Init(walOpts, initialWALs)''')
+imports('open.go', 'slices')
+sub('obsolete_files.go', '''	if d.mu.fileDeletions.disableCount > 0 {
+		return
+	}
+	_, noRecycle := d.opts.Cleaner.(base.NeedsFileContents)''', '''	if d.mu.fileDeletions.disableCount > 0 {
+		return
+	}
+	if dstbugs.Fix("open-trusts-unsynced-manifest") && d.mu.versions.manifest == nil {
+		// The MANIFEST in use is the one Open read, which may hold edits
+		// that never reached the disk: delete nothing on its word until a
+		// new one is written (the first version edit writes one).
+		return
+	}
+	_, noRecycle := d.opts.Cleaner.(base.NeedsFileContents)''')
+imports('obsolete_files.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 imports('open.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 
 if failed:
