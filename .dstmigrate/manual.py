@@ -920,7 +920,11 @@ imports('compaction.go', DW, 'time')
 # record were still buffered (#6255's shape, made certain), while the
 # MANIFEST keeps any ingest above it.
 sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
-		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	for i, log := range allLogicalLogs {
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	wal.DSTPlantStopped = false
+	for i, log := range allLogicalLogs {
+		if wal.DSTPlantStopped {
+			break
+		}
 		walSeqNum := visibleSeqNum
 		if dstbugs.Bug("checkpoint-wal-unflushed") && i == len(allLogicalLogs)-1 {
 			// Below the newest table's (an ingest's, if it is above this
@@ -964,6 +968,62 @@ func dstLastBatchBelow(log wal.LogicalLog, visible base.SeqNum) base.SeqNum {
 
 // Checkpoint constructs a snapshot of the DB instance in the specified''')
 imports('checkpoint.go', 'github.com/cockroachdb/pebble/batchrepr')
+# The same plant for an ingest in the WAL (a flushable ingest, the common
+# kind in W1): the copy leaves out the batch just before the ingest's
+# record, keeps the ingest, and stops there (DSTPlantStopped tells
+# Checkpoint to copy no newer log): the checkpoint is a crash's state,
+# not a prefix.
+sub('wal/reader.go', '''		b, err := io.ReadAll(rec)
+		if err != nil {
+			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+		}
+		if _, err := w.WriteRecord(b); err != nil {
+			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+		}
+	}''', '''		b, err := io.ReadAll(rec)
+		if err != nil {
+			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+		}
+		if dstbugs.Bug("checkpoint-wal-unflushed") {
+			r := batchrepr.Read(b)
+			kind, _, _, ok, _ := r.Next()
+			if ok && kind == base.InternalKeyKindIngestSST && held != nil {
+				held = nil // the batch before the ingest goes
+				if _, err := w.WriteRecord(b); err != nil {
+					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+				}
+				DSTPlantStopped = true
+				break
+			}
+			if held != nil {
+				if _, err := w.WriteRecord(held); err != nil {
+					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+				}
+			}
+			held = b
+			continue
+		}
+		if _, err := w.WriteRecord(b); err != nil {
+			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+		}
+	}
+	if held != nil {
+		if _, err := w.WriteRecord(held); err != nil {
+			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+		}
+	}''')
+sub('wal/reader.go', '''	r := newVirtualWALReader(ll)
+	defer func() {''', '''	var held []byte // the plant checkpoint-wal-unflushed: the record held back
+	r := newVirtualWALReader(ll)
+	defer func() {''')
+sub('wal/reader.go', '''func Copy(
+	fs vfs.FS,''', '''// DSTPlantStopped is set when the plant checkpoint-wal-unflushed stopped a
+// Copy at an ingest: Checkpoint copies no newer log.
+var DSTPlantStopped bool
+
+func Copy(
+	fs vfs.FS,''')
+imports('wal/reader.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
