@@ -1633,12 +1633,28 @@ sub('open.go', '''	dirs := []wal.Dir{d.WALPrimary}
 # init's World is o.World.
 in_func('wal/failover_manager.go', 'func (wm *failoverManager) init(', 'wm.opts.World', 'o.World')
 
-# C16 ratchet-skips-marker: a format upgrade updates the in-memory version
-# but never moves the format-version marker: after a restart the DB is back
-# at the old format.
+# C16 ratchet-skips-marker: a RatchetFormatMajorVersion updates the
+# in-memory version but never moves the format-version marker: after a
+# restart the DB is back at the old format. (Open's own ratchet, from
+# FormatMinSupported for a new DB, still writes it.)
+sub('db.go', '''			vers atomic.Uint64
+			// marker is the atomic marker for the format major version.''', '''			vers atomic.Uint64
+			// dstSkipMarker is the ratchet-skips-marker plant: set by
+			// RatchetFormatMajorVersion while it runs.
+			dstSkipMarker bool
+			// marker is the atomic marker for the format major version.''')
+sub('format_major_version.go', '''	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ratchetFormatMajorVersionLocked(fmv)''', '''	d.mu.Lock()
+	defer d.mu.Unlock()
+	if dstbugs.Bug("ratchet-skips-marker") {
+		d.mu.formatVers.dstSkipMarker = true
+		defer func() { d.mu.formatVers.dstSkipMarker = false }()
+	}
+	return d.ratchetFormatMajorVersionLocked(fmv)''')
 sub('format_major_version.go', '''func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
 	if err := d.writeFormatVersionMarker(formatVers); err != nil {''', '''func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
-	if dstbugs.Bug("ratchet-skips-marker") {
+	if d.mu.formatVers.dstSkipMarker {
 		d.mu.formatVers.vers.Store(uint64(formatVers))
 		d.opts.EventListener.FormatUpgrade(formatVers)
 		return nil
