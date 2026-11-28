@@ -942,27 +942,28 @@ sub('wal/reader.go', '''		b, err := io.ReadAll(rec)
 		if err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
-		if limit := DSTCopyBelow; limit != 0 && h.SeqNum >= limit {
+		if limit := base.SeqNum(cfg.DSTCopyBelow); limit != 0 && h.SeqNum >= limit {
 			r := batchrepr.Read(b)
 			if kind, _, _, ok, _ := r.Next(); !ok || kind != base.InternalKeyKindIngestSST {
 				continue // the plant checkpoint-wal-unflushed: "still buffered"
 			}
 		}
 		if _, err := w.WriteRecord(b); err != nil {''')
-sub('wal/reader.go', '''// Copy copies the contents of the provided LogicalLog to a new WAL file on fs
-''', '''// DSTCopyBelow, if not zero, makes Copy leave out the batches (not the
-// ingests) at or above it (the plant checkpoint-wal-unflushed).
-var DSTCopyBelow base.SeqNum
+sub('record/log_writer.go', '''type LogWriterConfig struct {
+''', '''type LogWriterConfig struct {
+	// DSTCopyBelow, if not zero, makes wal.Copy leave out the batches (not
+	// the ingests) at or above it (the plant checkpoint-wal-unflushed).
+	DSTCopyBelow uint64
 
-// Copy copies the contents of the provided LogicalLog to a new WAL file on fs
 ''')
 sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
-		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	if dstbugs.Bug("checkpoint-wal-unflushed") && !opt.flushWAL && d.opts.private.dstCheckpointFloor != nil {
-		wal.DSTCopyBelow = max(1, d.opts.private.dstCheckpointFloor())
-		defer func() { wal.DSTCopyBelow = 0 }()
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	var dstCopyBelow uint64
+	if dstbugs.Bug("checkpoint-wal-unflushed") && !opt.flushWAL && d.opts.private.dstCheckpointFloor != nil {
+		dstCopyBelow = uint64(max(1, d.opts.private.dstCheckpointFloor()))
 	}
 	for _, log := range allLogicalLogs {
-		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''')
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{
+			DSTCopyBelow:        dstCopyBelow,''')
 # C13 checkpoint-leaks-options-file: copyCheckpointOptions doesn't close
 # the OPTIONS file it read (the shape of #6197, on the common path).
 sub('checkpoint.go', '''	f, err := fs.Open(srcPath)
