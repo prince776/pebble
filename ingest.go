@@ -195,14 +195,7 @@ func ingestLoad1External(
 		)
 	}
 
-	dstPrefix, dstSuffix := e.SyntheticPrefix, e.SyntheticSuffix
-	if dstbugs.Bug("external-drops-prefix") {
-		dstPrefix = nil
-	}
-	if dstbugs.Bug("external-drops-suffix") {
-		dstSuffix = nil
-	}
-	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(dstPrefix, dstSuffix)
+	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(e.SyntheticPrefix, e.SyntheticSuffix)
 
 	return meta, nil
 }

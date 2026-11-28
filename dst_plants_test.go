@@ -16,7 +16,7 @@ import (
 
 // knownFixes are the candidate fixes for findings so far (DST.md): the
 // plant sweeps run with them on, so that a failure is the plant's.
-const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error,checkpoint-close-markers-on-error,marker-durable-before-removing-old,efos-wait-honors-context,checkpoint-drops-wal-dir,failover-init-closes-on-error,failover-fail-stops-when-stuck,efos-get-value-error,compaction-first-checks-error,catalog-rotates-after-write-error,open-writes-new-manifest"
+const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error,checkpoint-close-markers-on-error,marker-durable-before-removing-old,efos-wait-honors-context,checkpoint-drops-wal-dir,failover-init-closes-on-error,failover-fail-stops-when-stuck,efos-get-value-error,compaction-first-checks-error,catalog-rotates-after-write-error,open-writes-new-manifest,catalog-durable-before-marker"
 
 // w1Plants are W1's planted bugs (dsttest.Plants): each must be caught by
 // its own checks.
@@ -58,8 +58,8 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "setoptions-keeps-key-types", Checks: w1Check("C4", "C5"), Seeds: 100, Why: "SetOptions' slow path keeps the old key types"},
 	{Bug: "batch-refresh-skipped", Checks: w1Check("C4"), Seeds: 100, Why: "SetOptions doesn't refresh an iterator's view of its indexed batch"},
 	{Bug: "batch-iter-drops-rangedels", Checks: w1Check("C4"), Seeds: 100, Why: "an indexed batch's iterator leaves out the batch's own range deletions"},
-	{Bug: "external-drops-prefix", Checks: w1Check("C4", "C7"), Seeds: 200, Why: "an external file's synthetic prefix isn't applied"},
-	{Bug: "external-drops-suffix", Checks: w1Check("C4", "C7"), Seeds: 300, Why: "an external file's synthetic suffix isn't applied: its bare keys show instead of the versions it was ingested as"},
+	{Bug: "external-drops-prefix", Checks: w1Check("C4", "C7"), Seeds: 200, Why: "an external file's synthetic prefix isn't applied", KnownBase: map[uint64]string{19: w1KnownF8b}},
+	{Bug: "external-drops-suffix", Checks: w1Check("C4", "C7"), Seeds: 300, Why: "an external file's synthetic suffix isn't applied: its bare keys show instead of the versions it was ingested as", KnownBase: map[uint64]string{19: w1KnownF8b}},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 
