@@ -221,7 +221,7 @@ func (d *DB) Checkpoint(
 	// before our call to List.
 	allLogicalLogs := d.mu.log.manager.List()
 	dstSynced := int64(-1)
-	if sw, ok := d.mu.log.writer.(interface{ DSTSyncedOffset() int64 }); ok && dstbugs.Bug("checkpoint-wal-unflushed") {
+	if sw, ok := d.mu.log.writer.(interface{ DSTSyncedOffset() int64 }); ok && dstbugs.Bug("checkpoint-wal-unflushed") && !opt.flushWAL {
 		dstSynced = sw.DSTSyncedOffset()
 	}
 
