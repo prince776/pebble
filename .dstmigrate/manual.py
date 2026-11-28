@@ -915,6 +915,16 @@ sub('db.go', '''			// True when a flush is in progress.
 			dstFlushErrs int
 ''')
 imports('compaction.go', DW, 'time')
+# C6 (strict) checkpoint-wal-unflushed: the WAL copy stops short of the
+# captured visible sequence number, while the MANIFEST keeps the ingests
+# above it (#6255's shape, made certain).
+sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	walSeqNum := visibleSeqNum
+	if dstbugs.Bug("checkpoint-wal-unflushed") && walSeqNum > 17 {
+		walSeqNum -= 16
+	}
+	for _, log := range allLogicalLogs {
+		ckErr = wal.Copy(fs, destDir, log, walSeqNum, record.LogWriterConfig{''')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {

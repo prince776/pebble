@@ -1065,6 +1065,31 @@ func w1CheckCkpt(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machin
 	if len(matches) == 0 || matches[len(matches)-1].s < ck.floor {
 		return fmt.Errorf("C6: checkpoint %s holds %s, which is no prefix of the batches at least to %d", ck.dir, m.describe(got), ck.floor)
 	}
+	// Strict C6, the contract from checkpoint.go's doc comment: the
+	// checkpoint "will be equivalent to an iterator that acquired this same
+	// visible sequence number". Read with WithFlushedWAL's doc (only it
+	// guarantees the writes committed before the call), a checkpoint is one
+	// prefix of the commit sequence, ingests included: unlike a crash,
+	// where an acknowledged ingest is durable on its own and may outlive
+	// an earlier unsynced batch (the rule above).
+	state := make([]uint32, c.keys)
+	var at []base.SeqNum
+	if slices.Equal(state, got) {
+		at = append(at, 0)
+	}
+	for _, b := range ck.batches {
+		if b.seq >= seq {
+			break
+		}
+		apply(state, b)
+		if slices.Equal(state, got) {
+			at = append(at, b.end())
+		}
+	}
+	if len(at) == 0 || at[len(at)-1] < ck.floor {
+		return fmt.Errorf("C6 (strict, the contract from checkpoint.go's doc comment): checkpoint %s holds %s, which is no single prefix of the commit sequence at least to %d, ingests included (a crash's rule explains it: the batches below %d plus the acknowledged ingests)",
+			ck.dir, m.describe(got), ck.floor, matches[len(matches)-1].s)
+	}
 	return nil
 }
 
