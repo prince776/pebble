@@ -16,14 +16,11 @@ import (
 
 // knownFixes are the candidate fixes for findings so far (DST.md): the
 // plant sweeps run with them on, so that a failure is the plant's.
-const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error,checkpoint-close-markers-on-error,marker-durable-before-removing-old,efos-wait-honors-context,checkpoint-drops-wal-dir,failover-init-closes-on-error,failover-fail-stops-when-stuck,efos-get-value-error,compaction-first-checks-error,catalog-rotates-after-write-error,open-writes-new-manifest,catalog-durable-before-marker"
+const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff,excise-blob-refs-within-original,checkpoint-flush-wal-after-capture,syncing-close-always-closes,checkpoint-options-close-on-error,zombie-memtables-count-memtables,manifest-durable-before-marker,checkpoint-manifest-durable-before-marker,open-error-waits-for-background-work,excise-bounds-check-iter-error,checkpoint-close-markers-on-error,marker-durable-before-removing-old,efos-wait-honors-context,checkpoint-drops-wal-dir,failover-init-closes-on-error,failover-fail-stops-when-stuck,efos-get-value-error,compaction-first-checks-error,catalog-rotates-after-write-error,open-writes-new-manifest,catalog-durable-before-marker,catalog-checkpoint-keeps-numbering"
 
 // w1Plants are W1's planted bugs (dsttest.Plants): each must be caught by
-// its own checks.
-// w1KnownF8b is a known base bug a plant's schedule reaches: F8's
-// second mechanism (DST.md 11.1), C14's referenced value size above the
-// value size after an excise and a compaction of one side. No fix.
-const w1KnownF8b = "F8's second mechanism (C14), a base bug with no fix"
+// its own checks. Known base bugs with no fix are masked in the harness
+// (w1Masks), not listed per plant.
 
 var w1Plants = []dsttest.Plant{
 	{Bug: "wal-sync-noop", Checks: w1Check("C1", "C3"), Seeds: 50, Why: "the WAL reports a sync it didn't do: synced writes are lost to a power loss (C1), or a hole in the WAL's middle is found as corruption (C3)"},
@@ -45,7 +42,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "blob-metrics-double-count", Checks: w1Check("C14"), Seeds: 100, Why: "a new table's blob reference counts twice in BlobFiles.ReferencedValueSize"},
 	{Bug: "excise-ignores-efos", Checks: w1Check("C4"), Seeds: 300, Why: "an excise doesn't make an overlapping eventually file-only snapshot file-only first: the snapshot then reads a version the excise has cut"},
 	{Bug: "recovery-skips-wal-secondary", Checks: w1Check("C1", "C2"), Seeds: 300, Why: "recovery doesn't read the WAL failover secondary: what failover wrote there is lost, or leaves a gap, after a crash"},
-	{Bug: "ratchet-skips-marker", Checks: w1Check("C16", "C3"), Seeds: 100, Why: "a format upgrade never moves the format-version marker: after a restart the DB is back at the old format (C16), or holds tables that format can't read and doesn't open (C3)"},
+	{Bug: "ratchet-skips-marker", Checks: w1Check("C16", "C3", "C10"), Seeds: 100, Why: "a format upgrade never moves the format-version marker: after a restart the DB is back at the old format (C16), or holds tables that format can't read and doesn't open (C3)"},
 	{Bug: "crdb-schema-drops-logical", Checks: w1Check("C2", "C4", "C5", "C7", "C10"), Seeds: 100, Why: "CockroachDB's columnar key writer drops a timestamp's logical part: a key reads back as another version"},
 	{Bug: "clone-drops-bounds", Checks: w1Check("C5", "C4"), Seeds: 50, Why: "an iterator's Clone drops its bounds: the clone reads past them"},
 	{Bug: "bloom-false-negative", Checks: w1Check("C4", "C7"), Seeds: 50, Why: "the bloom filter says a key it holds is absent: a Get or SeekPrefixGE skips the table that has it"},
@@ -58,8 +55,8 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "setoptions-keeps-key-types", Checks: w1Check("C4", "C5"), Seeds: 100, Why: "SetOptions' slow path keeps the old key types"},
 	{Bug: "batch-refresh-skipped", Checks: w1Check("C4"), Seeds: 100, Why: "SetOptions doesn't refresh an iterator's view of its indexed batch"},
 	{Bug: "batch-iter-drops-rangedels", Checks: w1Check("C4"), Seeds: 100, Why: "an indexed batch's iterator leaves out the batch's own range deletions"},
-	{Bug: "external-drops-prefix", Checks: w1Check("C4", "C7"), Seeds: 200, Why: "an external file's synthetic prefix isn't applied", KnownBase: map[uint64]string{19: w1KnownF8b}},
-	{Bug: "external-drops-suffix", Checks: w1Check("C4", "C7"), Seeds: 300, Why: "an external file's synthetic suffix isn't applied: its bare keys show instead of the versions it was ingested as", KnownBase: map[uint64]string{19: w1KnownF8b}},
+	{Bug: "external-drops-prefix", Checks: w1Check("C4", "C7"), Seeds: 200, Why: "an external file's synthetic prefix isn't applied"},
+	{Bug: "external-drops-suffix", Checks: w1Check("C4", "C7"), Seeds: 300, Why: "an external file's synthetic suffix isn't applied: its bare keys show instead of the versions it was ingested as"},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 

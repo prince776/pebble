@@ -466,6 +466,7 @@ type w1Model struct {
 	leftOpen []string
 	ckpts    int // checkpoints taken (they are named by it)
 	extObjs  int // external objects written (they are named by it)
+	excises  int // excises tried (w1Masks' F8b needs one)
 	cfg      w1cfg
 	sizes    map[uint32]int // value id -> size
 	keyOf    map[uint32]int
@@ -1625,7 +1626,7 @@ func w1(h *dsttest.Harness) {
 			c.chk.failf(h, "C10: CheckLevels after Open: %v", err)
 			return
 		}
-		if err := w1Metrics(d); err != nil {
+		if err := w1Metrics(d, w1Masked(h, m)); err != nil {
 			c.chk.failf(h, "after Open: %v", err)
 			return
 		}
@@ -2444,6 +2445,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 		}
 		mb := &w1Batch{ingest: true, excise: excise}
+		if excise {
+			m.excises++
+		}
 		var names []string
 		if ext {
 			names = append(names, "external")
@@ -2764,7 +2768,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				compactOnce()
 			case x < 8 && reopen:
 				life.Lock()
-				if err := w1Metrics(cur); err != nil {
+				if err := w1Metrics(cur, w1Masked(h, m)); err != nil {
 					fail("before a clean close: %v", err)
 					life.Unlock()
 					return
@@ -2968,7 +2972,7 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	if err := d.CheckLevels(nil); err != nil {
 		return fmt.Errorf("C10: quiet run: CheckLevels: %v", err)
 	}
-	if err := w1Metrics(d); err != nil {
+	if err := w1Metrics(d, w1Masked(h, m)); err != nil {
 		return fmt.Errorf("quiet run: %v", err)
 	}
 	running := len(pebbleGoroutines(mach))

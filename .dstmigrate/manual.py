@@ -2017,6 +2017,43 @@ sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	catalogMarker, 
 	}
 	if err := catalogMarker.Move(c.mu.catalogFilename); err != nil {''')
 
+# External-ingest plants (W1's external ingest; C4, C7):
+# external-drops-prefix: an external file's synthetic prefix isn't applied.
+# external-drops-suffix: its synthetic suffix isn't applied: the file's
+# bare keys show instead of the versions it was ingested as.
+sub('ingest.go', '''	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(e.SyntheticPrefix, e.SyntheticSuffix)''', '''	dstPrefix, dstSuffix := e.SyntheticPrefix, e.SyntheticSuffix
+	if dstbugs.Bug("external-drops-prefix") {
+		dstPrefix = nil
+	}
+	if dstbugs.Bug("external-drops-suffix") {
+		dstSuffix = nil
+	}
+	meta.SyntheticPrefixAndSuffix = sstable.MakeSyntheticPrefixAndSuffix(dstPrefix, dstSuffix)''')
+
+# F26 catalog-checkpoint-keeps-numbering: the remote object catalog names
+# its files by its marker's iteration (REMOTE-OBJ-CATALOG-<NextIter>) and
+# removes the file it replaces. Checkpoint copied the catalog under the
+# source's name, with a new marker at iteration 1: when that name was
+# ...-000002, the checkpoint's first rotation wrote its new file under the
+# same name and then removed it as the old one, and the checkpoint no
+# longer opened (seed 23 under background-no-backoff, C6). Candidate fix
+# (ours): the copy takes the name of the new marker's first iteration.
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	existingCatalogFilepath := filepath.Join(c.dirname, c.mu.catalogFilename)
+	destPath := filepath.Join(dir, c.mu.catalogFilename)''', '''	existingCatalogFilepath := filepath.Join(c.dirname, c.mu.catalogFilename)
+	destName := c.mu.catalogFilename
+	if dstbugs.Fix("catalog-checkpoint-keeps-numbering") {
+		// The checkpoint's marker is new: its first Move is iteration 1.
+		destName = makeCatalogFilename(1)
+	}
+	destPath := filepath.Join(dir, destName)''')
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	if err := catalogMarker.Move(c.mu.catalogFilename); err != nil {
+		return err
+	}
+	return catalogMarker.Close()''', '''	if err := catalogMarker.Move(destName); err != nil {
+		return err
+	}
+	return catalogMarker.Close()''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

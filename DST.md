@@ -1070,20 +1070,28 @@ F4 fix, only seed 93 fails.
     - Boot 10's Open replays all of 068 (1,726 bytes) and flushes it into
       a synced table, 000074. The version edit's MANIFEST sync fails, and
       Pebble stops: that edit is readable, never durable.
-    - Boot 11's Open reads MANIFEST-076 with that edit. 068 is obsolete,
-      so nothing is replayed, there is no version edit, and no new
-      MANIFEST is written. Boot 11 writes 952+ into a new WAL, which
-      reaches the disk.
-    - A power loss at 2.005s takes 076's tail. Recovery replays 068 as it
-      is on disk: 596 bytes, 942–945, the synced part.
-    - So 946–951 are gone while 952+ survive: a gap (C2), which boot 12's
-      MANIFEST-086 then fixes in place.
-  - F7's fix is not involved. Upstream's Open also waits for its replay
-    flush (flush() reschedules before it broadcasts), but no Open in the
-    trace acknowledges a write while a replay is unflushed. Boot 10 never
-    returned. The acknowledging process is boot 11, which had nothing to
-    replay. Replays with F7's fix off take other histories (235 passes
-    with it off, with or without F25), so the code reading decides.
+    - Boot 11's Open reads MANIFEST-076 with that edit, so 068 is
+      obsolete and nothing is replayed. There is no version edit, so no
+      new MANIFEST is written. Boot 11 serves 942–951 from table 074 and
+      writes 952–962 (NoSync) into its WAL 000078, and 078 reaches the
+      disk with 952–956.
+    - A power loss at 2.005s takes 076's tail. Boot 12 recovers from the
+      MANIFEST without the flush. It replays 068 as it is on disk (596
+      bytes, 942–945, the synced part), then 078 (952–956).
+    - So 946–951 are gone under 952–956: a recovered state that is no
+      prefix of the batches. Boot 12's MANIFEST-086 fixes that state,
+      and C2 reports it after the crash before boot 15.
+    - No acknowledged write is lost here. What breaks is "a recovered
+      state is a prefix". With a synced write in place of 952, it would
+      be C1.
+  - F7's fix is not involved, on code reading. Neither upstream nor ours
+    lets Open return with a replay unflushed. Open waits `for
+    d.mu.compact.flushing`. A failed flush reschedules itself (upstream:
+    at once) before it broadcasts. With F7's fix, the backoff sleeps
+    with flushing still set. In this trace, boot 10 never returned from
+    Open: Pebble stopped it. Seed 235 passes with F7's fix off (with or
+    without F25), but that is another history, so the code reading
+    decides.
   - logAndApply's own comment assumes the missing step: after a MANIFEST
     write error "we rely on the standard recovery mechanism run when a
     database is open. In particular, that mechanism generates a new
@@ -2157,10 +2165,23 @@ metrics mismatch.
 - **Coverage over 300 seeds:** external ingest in 32 seeds, with a
   synthetic suffix in 5.
 - **Plants:**
-  - `external-drops-prefix` (C4, C7; 200 seeds): 24.
+  - `external-drops-prefix` (C4, C7; 200 seeds): 20.
   - `external-drops-suffix` (C4, C7; 300 seeds): 4. That is low,
     because synthetic suffixes are rare (crdbKeys seeds only).
-  - Both list seed 19 as KnownBase (F8b).
+- **F8b is masked in the harness (w1Masks), not per plant.** Remote
+  storage in every run moved F8b's signature onto seeds 33 and 94. Those
+  seeds failed C14 in the no-plant baseline and in nearly every plant's
+  sweep. Per-plant KnownBase entries went stale every time the schedule
+  moved.
+  - The mask is by name, like memberlist's N2. It skips only C14's
+    `ReferencedValueSize > ValueSize`, and only in runs that tried an
+    excise (F8b's precondition). The rest of C14 still runs.
+  - Each masked failure counts as Sometimes("a known base bug masked:
+    F8b").
+  - Remove it once F8b has a fix switch.
+  - blob-metrics-double-count, the C14 plant, still fails 53 of 100.
+- **The 1000-seed all-fixes hunt with the mask, F25 and the catalog fix:
+  clean.**
 - **F24 was found here** (11.1).
 - **Seed 235, resolved: F25** (11.1, upstream #984). It is not caused by
   F17's second-path fix. Two things misled the first narrowing:
