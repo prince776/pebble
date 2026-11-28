@@ -1558,3 +1558,13 @@ some 3.5ms into a 3s phase.
   - Fixed in manual.py (in_func: o.World). A scan for other World reads
     through a receiver before it is assigned found none.
   - The dstmigrate rewriter has no guard against this.
+  - **The whole class is closed now.** dstworld.Or(nil) is
+    dst.Current() rather than realworld.Default(). In production that is
+    the real World, after one atomic load. In a simulation it is the
+    running goroutine's World, so a nil World read too early gets the
+    simulated clock. NowMono and MonoToUTC use the same rule.
+    - TestOrNil checks it. The hand-break, restoring realworld.Default(),
+      fails it.
+    - With manual.py's exact fix reverted, two in-process runs of seed 4
+      match 15 times in 15.
+    - The manual.py fix stays.
