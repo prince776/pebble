@@ -767,7 +767,7 @@ F4 fix, only seed 93 fails.
   - `TestFailedCheckpointLeaksNoFile` (dst_f10_test.go).
   - Candidate fix: close it on that path too.
 
-- **F8, second mechanism (no fix yet).** wal-sync-noop's seed 5 (the
+- **F8, second mechanism (known base bug, no candidate fix).** wal-sync-noop's seed 5 (the
   plant only shaped the schedule) hits a path the F8 fix doesn't cover.
   An excise left two virtual tables, 11 and 12, on one backing, each
   referencing blob file 10 with an estimate of 141 bytes (304 in all,
@@ -779,9 +779,31 @@ F4 fix, only seed 93 fails.
     replaced by the exact size while the other side's estimate stays.
     The definition in metrics.go (values "actually reachable by some
     key") then fails.
-  - A fix would have to count a backing's references once, not per
-    virtual table. That is a design question for upstream (#5064), not
-    a one-line candidate.
+  - `TestExciseThenCompactKeepsReferencedValueSizeBelowValueSize`
+    (dst_f8_test.go) triggers it on a real disk, with the first
+    mechanism's fix on. The first half of the keys have values that go
+    to the blob file (100,000 bytes); the second half keep small values
+    in the table. An excise in the second half leaves a left virtual
+    table that holds every blob value and a right one that holds none;
+    by size they get 76,980 and 23,019. A newer write to the left side
+    and a compaction rewrite the left table, whose reference becomes the
+    exact 99,900. The right table keeps 23,019: 122,919 against 100,000.
+    It fails on Pebble as it is and with every DSTFIX.
+  - **Counting a backing's references once does not fix it.** The test
+    also computes that accounting: each backing's exact
+    BackingValueSize counted once while any of its virtual tables is
+    live, physical tables as they are. It gives 199,900, worse than
+    the current 122,919. The compaction's output and the surviving
+    backing both reference the same values, and nothing in the manifest
+    says which keys are still live in the backing.
+  - No sum of per-table numbers stays within ValueSize here. The fix
+    needs a virtual table's exact reference, which means reading the
+    table's key range at excise time (pebble avoids that I/O on
+    purpose; the sstable's liveness index is per blob block, not per
+    data block). The alternative is a per-file clamp. The first changes
+    excise's cost. The second hides the over-count. So it stays a
+    known base bug, with no candidate fix: a design question for
+    upstream (#5064).
 - **F12 `zombie-memtables-count-memtables` (no upstream issue found).**
   Metrics counts zombie memtables as the memtables allocated minus the
   length of the flushable queue. The queue also holds flushable ingests
@@ -1209,6 +1231,36 @@ caught by its own checks, with two exceptions:
 | checkpoint-leaks-options-file | 5/200 |
 | blob-metrics-double-count | 33/100 |
 | background-no-backoff | 4/200 |
+
+**Plant run on go-dst-kit 1a96475** (main with holes in Ordered mode
+and dstmigrate's select rewrite; regenerated, so seeds shifted). Every
+plant is caught by its own checks only, with no exceptions. Of
+wal-sync-noop's 50 seeds none now reaches F8's second mechanism
+(seed 5 did before the shift). Should one again, the plant row stays
+C1 and C3, and the seed is listed here as F8. A 300-seed sweep with all
+fixes is clean; torn writes 27.7% of seeds, holes 33.7% (from 16.7%:
+Ordered seeds now draw them too).
+
+| Plant | Caught |
+|---|---|
+| wal-sync-noop | 36/50 |
+| wal-drop-record | 40/50 |
+| replay-past-corruption | 12/300 |
+| replay-partial-batch | 32/50 |
+| strict-tail | 29/50 |
+| snapshot-off-by-one | 13/50 |
+| iter-skips-memtable-tombstone | 28/50 |
+| seekge-skips-equal | 26/50 |
+| checkpoint-no-dir-sync | 16/200 |
+| ingest-ignores-memtable-overlap | 19/50 |
+| flush-stops-retrying | 11/200 |
+| close-leaks-delete-pacer | 50/50 |
+| blob-liveness-size | 19/50 |
+| fatalf-on-read-eio | 6/200 |
+| checkpoint-wal-unflushed | 9/300 |
+| checkpoint-leaks-options-file | 3/200 |
+| blob-metrics-double-count | 33/100 |
+| background-no-backoff | 5/200 |
 
 **Findings from step 1:** F7 (#6139), F8 (#5064; two mechanisms),
 F9 (#6255), F10 (new), F11 (#6197) and F12 (new), all in 11.1.
