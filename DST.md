@@ -466,3 +466,41 @@ merge.
 Constraint for the harness: binary-fuse table filters wait on a
 process-wide semaphore outside the World. Simulations use bloom filters
 (the default) or none.
+
+### 10.4 Checkpoint 2: Pebble's suite, base against migrated
+
+`go test -tags invariants -count=1 -json -p 2 ./...` with GOMAXPROCS=4,
+on 4b082f41 (only the go directive lowered) and on the migrated tree,
+compared test by test.
+
+**Result.** 926 top-level tests on the base; the migrated tree adds 9 of
+its own (`TestDST*`). Every one of the 926 has the same outcome on both
+trees. Both fail the same tests: internal/lint's TestGCAssert,
+TestRoachVet, TestCrlfmt and TestStaticcheck, which need external
+tools. Subtests named by a time-based seed or random value
+(`TestIterator_RandomErrors/seed=…`, `TestBitmapRandom/p=…`,
+`TestBlockWriterRandomized/…`, `TestDBCompactionCrash/k=…`) differ by
+name, not by outcome. `TestDBCompactionCrash`'s subtest count varies
+with its seed and with background timing. On the same seed, the two
+trees fall in the same range (seed 2: base 111–115, migrated 110–115).
+
+**Time.** The suite took 461 s of package time on the base and 463 s
+migrated. Run alone, the packages that looked slow in the full run
+come out close: internal/manifest 23.2 s against 25.0 s, sstable 29.4
+against 29.9, rowblk 41.6 against 41.2, record 17.6 against 18.2.
+sstable/colblk (6–9 s) and internal/metamorphic (28–89 s) vary more
+within one tree than between the two; both are randomized.
+
+**Bugs the runs found, all fixed.** They took three full runs:
+
+1. **go-dst-kit (5d862e9).** Outside a simulation, `dst.WaitGroup.Wait`
+   could return before the last `Done` had finished. Pebble reuses a
+   batch's group straight after `Wait`, and it panicked
+   (TestCheckpointCompaction failed 1 run in 25, then 0 in 50).
+2. **dstmigrate (de4bc27).** A go statement's plain-identifier operands
+   were read when the goroutine ran instead of at the go statement.
+   TestWALHardCrashRandomized failed 20 runs in 20, then 0 in 20.
+3. **This migration.**
+   - TestDownloadTask's bare `DB{}` now has options.
+   - World reads in ingest, stats and disk-space reporting are nil-safe.
+   - Pebble's lint passes on the generated code.
