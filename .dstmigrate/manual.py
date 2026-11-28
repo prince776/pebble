@@ -37,6 +37,7 @@ def imports(path, *pkgs):
 DST = "github.com/prince776/go-dst-kit/dst"
 DW = "github.com/cockroachdb/pebble/internal/dstworld"
 RW = "github.com/prince776/go-dst-kit/realworld"
+DB_ = "github.com/prince776/go-dst-kit/dstbugs"
 
 # ---- options.go: Options.World ----
 sub('options.go', '''	// FS provides the interface for persistent file storage.
@@ -753,7 +754,6 @@ sub('db.go', '''		if seqNum == 0 {
 		newIters = d.newIters''')
 
 # ---- planted bugs (dstbugs.Bug; off unless built with dstbugs; DST.md) ----
-DB_ = 'github.com/prince776/go-dst-kit/dstbugs'
 # C1 wal-sync-noop: the WAL reports a sync it didn't do.
 sub('record/log_writer.go', '''func (w *LogWriter) syncWithLatency() (time.Duration, error) {
 ''', '''func (w *LogWriter) syncWithLatency() (time.Duration, error) {
