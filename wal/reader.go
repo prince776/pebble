@@ -7,6 +7,7 @@ package wal
 import (
 	"bytes"
 	"cmp"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"slices"
 
@@ -391,6 +392,10 @@ func (r *virtualWALReader) nextFile() error {
 // sync it if they require the new WAL file to be durably linked.
 //
 // The WAL file identified by ll may be written concurrently.
+// DSTPlantStopped is set when the plant checkpoint-wal-unflushed stopped a
+// Copy at an ingest: Checkpoint copies no newer log.
+var DSTPlantStopped bool
+
 func Copy(
 	fs vfs.FS, dstDir string, ll LogicalLog, visibleSeqNum base.SeqNum, cfg record.LogWriterConfig,
 ) (err error) {
@@ -402,6 +407,7 @@ func Copy(
 	}
 	w := record.NewLogWriter(dstFile, base.DiskFileNum(ll.Num), cfg)
 
+	var held []byte // the plant checkpoint-wal-unflushed: the record held back
 	r := newVirtualWALReader(ll)
 	defer func() {
 		err = errors.CombineErrors(err, r.Close())
@@ -440,7 +446,31 @@ func Copy(
 		if err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
+		if dstbugs.Bug("checkpoint-wal-unflushed") {
+			r := batchrepr.Read(b)
+			kind, _, _, ok, _ := r.Next()
+			if ok && kind == base.InternalKeyKindIngestSST && held != nil {
+				held = nil // the batch before the ingest goes
+				if _, err := w.WriteRecord(b); err != nil {
+					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+				}
+				DSTPlantStopped = true
+				break
+			}
+			if held != nil {
+				if _, err := w.WriteRecord(held); err != nil {
+					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+				}
+			}
+			held = b
+			continue
+		}
 		if _, err := w.WriteRecord(b); err != nil {
+			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+		}
+	}
+	if held != nil {
+		if _, err := w.WriteRecord(held); err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
 	}

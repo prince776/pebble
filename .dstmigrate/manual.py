@@ -915,115 +915,70 @@ sub('db.go', '''			// True when a flush is in progress.
 			dstFlushErrs int
 ''')
 imports('compaction.go', DW, 'time')
-# C6 (strict) checkpoint-wal-unflushed: the copy of the newest WAL leaves
-# out its last batch below the captured sequence number, as if that
-# record were still buffered (#6255's shape, made certain), while the
-# MANIFEST keeps any ingest above it.
-sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
-		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	wal.DSTPlantStopped = false
-	for i, log := range allLogicalLogs {
-		if wal.DSTPlantStopped {
-			break
-		}
-		walSeqNum := visibleSeqNum
-		if dstbugs.Bug("checkpoint-wal-unflushed") && i == len(allLogicalLogs)-1 {
-			// Below the newest table's (an ingest's, if it is above this
-			// log's batches): the batches before it go, the ingest stays.
-			bound := visibleSeqNum
-			var newest base.SeqNum
-			for l := range current.Levels {
-				for f := range current.Levels[l].All() {
-					newest = max(newest, f.SeqNums.High)
-				}
-			}
-			if newest > 0 {
-				bound = min(bound, newest)
-			}
-			walSeqNum = dstLastBatchBelow(log, bound)
-		}
-		ckErr = wal.Copy(fs, destDir, log, walSeqNum, record.LogWriterConfig{''')
-sub('checkpoint.go', '''// Checkpoint constructs a snapshot of the DB instance in the specified''', '''// dstLastBatchBelow returns the first sequence number of the last batch in
-// log below visible (all of the log if there is none): for the plant
-// checkpoint-wal-unflushed.
-func dstLastBatchBelow(log wal.LogicalLog, visible base.SeqNum) base.SeqNum {
-	r := log.OpenForRead()
-	defer r.Close()
-	last := base.SeqNumMax // none below visible: copy it all
-	for {
-		rec, _, err := r.NextRecord()
-		if err != nil {
-			return last
-		}
-		b, err := io.ReadAll(rec)
-		if err != nil {
-			return last
-		}
-		h, ok := batchrepr.ReadHeader(b)
-		if !ok || h.SeqNum >= visible {
-			return last
-		}
-		last = h.SeqNum
-	}
-}
+# C6 (strict) checkpoint-wal-unflushed: the checkpoint's copy of the
+# current WAL keeps only what the WAL had synced, as if the rest were
+# still buffered (#6255's shape, made certain), but keeps every ingest
+# (an ingest's WAL record, or one in the MANIFEST): the checkpoint is a
+# crash's state (synced batches plus ingests), not a prefix.
+sub('record/log_writer.go', '''// WriteRecord writes a complete record. Returns the offset just past the end''', '''// DSTSyncedOffset is the offset synced so far (the plant
+// checkpoint-wal-unflushed).
+func (w *LogWriter) DSTSyncedOffset() int64 { return int64(w.syncedOffset.Load()) }
 
-// Checkpoint constructs a snapshot of the DB instance in the specified''')
-imports('checkpoint.go', 'github.com/cockroachdb/pebble/batchrepr')
-# The same plant for an ingest in the WAL (a flushable ingest, the common
-# kind in W1): the copy leaves out the batch just before the ingest's
-# record, keeps the ingest, and stops there (DSTPlantStopped tells
-# Checkpoint to copy no newer log): the checkpoint is a crash's state,
-# not a prefix.
+// WriteRecord writes a complete record. Returns the offset just past the end''')
+sub('wal/standalone_manager.go', '''var _ Writer = &standaloneWriter{}
+''', '''var _ Writer = &standaloneWriter{}
+
+// DSTSyncedOffset is the offset synced so far (the plant
+// checkpoint-wal-unflushed).
+func (w *standaloneWriter) DSTSyncedOffset() int64 { return w.w.DSTSyncedOffset() }
+''')
+sub('wal/reader.go', '''		rec, h, _, err := r.nextRecord()''', '''		rec, h, off, err := r.nextRecord()''')
 sub('wal/reader.go', '''		b, err := io.ReadAll(rec)
 		if err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
-		if _, err := w.WriteRecord(b); err != nil {
-			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
-		}
-	}''', '''		b, err := io.ReadAll(rec)
+		if _, err := w.WriteRecord(b); err != nil {''', '''		b, err := io.ReadAll(rec)
 		if err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
-		if dstbugs.Bug("checkpoint-wal-unflushed") {
-			r := batchrepr.Read(b)
-			kind, _, _, ok, _ := r.Next()
-			if ok && kind == base.InternalKeyKindIngestSST && held != nil {
-				held = nil // the batch before the ingest goes
-				if _, err := w.WriteRecord(b); err != nil {
-					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
-				}
-				DSTPlantStopped = true
-				break
+		if limit := DSTCopySyncedLimit; limit >= 0 && off.Physical >= limit {
+			if kind, _, _, ok, _ := batchrepr.Read(b).Next(); !ok || kind != base.InternalKeyKindIngestSST {
+				continue // the plant checkpoint-wal-unflushed: not synced yet
 			}
-			if held != nil {
-				if _, err := w.WriteRecord(held); err != nil {
-					return errors.Wrapf(err, "copying WAL file %s", ll.Num)
-				}
-			}
-			held = b
-			continue
 		}
-		if _, err := w.WriteRecord(b); err != nil {
-			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
+		if _, err := w.WriteRecord(b); err != nil {''')
+sub('wal/reader.go', '''// Copy copies the contents of the provided LogicalLog to a new WAL file on fs
+''', '''// DSTCopySyncedLimit, if not negative, makes Copy leave out the batches at
+// or past that offset (the plant checkpoint-wal-unflushed).
+var DSTCopySyncedLimit int64 = -1
+
+// Copy copies the contents of the provided LogicalLog to a new WAL file on fs
+''')
+sub('checkpoint.go', '''	allLogicalLogs := d.mu.log.manager.List()
+''', '''	allLogicalLogs := d.mu.log.manager.List()
+	dstSynced := int64(-1)
+	if sw, ok := d.mu.log.writer.(interface{ DSTSyncedOffset() int64 }); ok && dstbugs.Bug("checkpoint-wal-unflushed") {
+		dstSynced = sw.DSTSyncedOffset()
+	}
+''')
+sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''', '''	for i, log := range allLogicalLogs {
+		if i == len(allLogicalLogs)-1 {
+			wal.DSTCopySyncedLimit = dstSynced
+		}
+		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''')
+sub('checkpoint.go', '''		if ckErr != nil {
+			return ckErr
 		}
 	}
-	if held != nil {
-		if _, err := w.WriteRecord(held); err != nil {
-			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
-		}
-	}''')
-sub('wal/reader.go', '''	r := newVirtualWALReader(ll)
-	defer func() {''', '''	var held []byte // the plant checkpoint-wal-unflushed: the record held back
-	r := newVirtualWALReader(ll)
-	defer func() {''')
-sub('wal/reader.go', '''func Copy(
-	fs vfs.FS,''', '''// DSTPlantStopped is set when the plant checkpoint-wal-unflushed stopped a
-// Copy at an ingest: Checkpoint copies no newer log.
-var DSTPlantStopped bool
 
-func Copy(
-	fs vfs.FS,''')
-imports('wal/reader.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+	// Sync and close the checkpoint directory.''', '''		wal.DSTCopySyncedLimit = -1
+		if ckErr != nil {
+			return ckErr
+		}
+	}
+
+	// Sync and close the checkpoint directory.''')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {

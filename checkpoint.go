@@ -483,7 +483,11 @@ func (d *DB) Checkpoint(
 	//
 	// TODO(jackson): It would be desirable to copy all recycling and obsolete
 	// WALs to aid corruption postmortem debugging should we need them.
+	wal.DSTPlantStopped = false
 	for i, log := range allLogicalLogs {
+		if wal.DSTPlantStopped {
+			break
+		}
 		walSeqNum := visibleSeqNum
 		if dstbugs.Bug("checkpoint-wal-unflushed") && i == len(allLogicalLogs)-1 {
 			// Below the newest table's (an ingest's, if it is above this
@@ -492,7 +496,7 @@ func (d *DB) Checkpoint(
 			var newest base.SeqNum
 			for l := range current.Levels {
 				for f := range current.Levels[l].All() {
-					newest = max(newest, f.LargestSeqNum)
+					newest = max(newest, f.SeqNums.High)
 				}
 			}
 			if newest > 0 {
