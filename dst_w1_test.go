@@ -934,8 +934,16 @@ func w1(h *dsttest.Harness) {
 			_ = vfs.NewDSTFS(w.FS()).RemoveAll(dir)
 		}
 		if quietDone {
+			running := len(pebbleGoroutines(mach))
+			if err := d.Close(); err != nil {
+				h.Failf("close after the final power loss: %v", err)
+				return
+			}
+			if err := w1Closed(h, w, mach, running, "close after the final power loss"); err != nil {
+				h.Failf("%v", err)
+				return
+			}
 			finalDone = true
-			d.Close()
 			return
 		}
 		w1Run(h, w, mach, m, d, c, ev, reopen, snapshots, admin, ingest, ckpt, &ckpts, func(err error) { quietErr, quietDone = err, true })
@@ -960,7 +968,35 @@ func w1(h *dsttest.Harness) {
 	h.Expect("recovered after a crash", "crash with a commit in flight", "crash during a flush", "unsynced acknowledged writes lost", "read at a snapshot", "iterator checked", "ingest", "ingest and excise", "ingest overlapping a memtable",
 		"checkpoint opened after a crash", "checkpoint with a flushed WAL", "power loss right after a checkpoint",
 		"recovered after a kill", "crash during a compaction", "snapshot read across a compaction",
-		"clean reopen", "fail-stop on a disk error")
+		"clean reopen", "fail-stop on a disk error", "closed with Pebble goroutines running")
+}
+
+// pebbleGoroutines is the machine's live goroutines that Pebble started:
+// all but the harness's (the boot, and functions named w1...).
+func pebbleGoroutines(mach *dsttest.Machine) []string {
+	var out []string
+	for _, g := range mach.Goroutines() {
+		if !strings.HasPrefix(g, "pebble.w1") && !strings.HasSuffix(g, ".main") {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// w1Closed checks that the database just closed, the machine's only one,
+// left none of its goroutines running (C9): they must all have returned
+// within 1s. running is how many there were before the Close.
+func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, running int, what string) error {
+	if running > 0 {
+		h.Sometimes("closed with Pebble goroutines running")
+	}
+	for range 100 {
+		if len(pebbleGoroutines(mach)) == 0 {
+			return nil
+		}
+		w.Sleep(10 * time.Millisecond)
+	}
+	return fmt.Errorf("C9: %s: goroutines still running 1s after Close: %v", what, pebbleGoroutines(mach))
 }
 
 // w1CheckCkpt opens checkpoint ck and checks it holds a prefix of its
@@ -1351,9 +1387,15 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				life.RUnlock()
 			case x < 8 && reopen:
 				life.Lock()
+				running := len(pebbleGoroutines(mach))
 				closeErr := cur.Close()
 				if closeErr != nil && !diskErr(closeErr) {
 					fail("close: %v", closeErr)
+					life.Unlock()
+					return
+				}
+				if err := w1Closed(h, w, mach, running, "clean close"); err != nil {
+					fail("%v", err)
 					life.Unlock()
 					return
 				}
@@ -1513,8 +1555,12 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	if err := d.CheckLevels(nil); err != nil {
 		return fmt.Errorf("C10: quiet run: CheckLevels: %v", err)
 	}
+	running := len(pebbleGoroutines(mach))
 	if err := d.Close(); err != nil {
 		return fmt.Errorf("C8: quiet run: close: %v", err)
+	}
+	if err := w1Closed(h, w, mach, running, "quiet run, close"); err != nil {
+		return err
 	}
 	d2, err := Open("db", c.options(w, h, mach, nil))
 	if err != nil {

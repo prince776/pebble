@@ -548,6 +548,12 @@ before its data can be seen or made durable. The checks:
   see it.
 - **C8.** A quiet run after the fault phase must finish within 60 s of
   simulated time.
+- **C9.** After a Close of the machine's only open database (a clean
+  reopen, the quiet run's close, the close after the final power loss),
+  every goroutine Pebble started must return within 1 s. It uses
+  go-dst-kit's `Machine.Goroutines` (adopt/pebble 612986d); the
+  harness's own goroutines (the boot, functions named `w1...`) are left
+  out.
 - **C10.** CheckLevels runs at every boot.
 - **C11.** A Fatalf is allowed only at the WAL and MANIFEST stop sites
   (including a flushable ingest's WAL write). It is modelled as os.Exit:
@@ -576,6 +582,7 @@ All of them pass. The whole test takes about 3 minutes.
 | checkpoint-no-dir-sync | C6 | 9/200 |
 | ingest-ignores-memtable-overlap | C7 (C4) | 17/50 |
 | flush-stops-retrying | C8 | 25/200 |
+| close-leaks-delete-pacer | C9 | 50/50 |
 | blob-liveness-size | C10 | 19/50 |
 | fatalf-on-read-eio | C11 | 9/200 |
 
@@ -586,8 +593,11 @@ Changes from the plan:
   checks in every seed. It is replaced by a wrong live-value size in
   the blob reference liveness block, which reads never see.
 - **Not built.** The second C1 plant, `ingest-manifest-nosync`, is not
-  built; wal-sync-noop shows C1. C9 waits on the Goroutines API
-  question.
+  built; wal-sync-noop shows C1.
+- **C9's plant** is `close-leaks-delete-pacer` (Close leaves the
+  deletion pacer running), not `close-skips-compaction-wait`: a
+  compaction Close didn't wait for usually finishes on its own within
+  the bound, so it is no leak.
 - **Excise and snapshots don't mix in W1.** An excise removes data that
   an older regular snapshot may still read.
 

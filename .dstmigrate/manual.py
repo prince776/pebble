@@ -796,6 +796,11 @@ sub('compaction.go', '''			// TODO(peter): count consecutive flush errors and ba
 		}
 		d.mu.compact.flushing = false''')
 imports('compaction.go', DB_)
+# C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
+# its goroutine outlives the DB.
+sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
+		d.deletePacer.Close()
+	}''')
 # C10 blob-liveness-size: an sstable's blob reference liveness records
 # a wrong size for a block's live values. Reads never look at it (only
 # blob file rewrites, to judge garbage); CheckLevels does.

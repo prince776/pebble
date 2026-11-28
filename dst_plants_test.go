@@ -41,6 +41,7 @@ var w1Plants = []plant{
 	{"checkpoint-no-dir-sync", []string{"C6"}, 200, "a checkpoint's directory isn't synced: a power loss takes its files"},
 	{"ingest-ignores-memtable-overlap", []string{"C7", "C4"}, 50, "an ingest overlapping a memtable goes beneath it: reads find the memtable's older data"},
 	{"flush-stops-retrying", []string{"C8"}, 200, "after a failed flush no flush runs again: writes stall for good"},
+	{"close-leaks-delete-pacer", []string{"C9"}, 50, "Close leaves the deletion pacer's goroutine running"},
 	{"blob-liveness-size", []string{"C10"}, 50, "sstables record a wrong size for their live blob values: invisible to reads"},
 	{"fatalf-on-read-eio", []string{"C11"}, 200, "a read error in table stats stops the process"},
 }

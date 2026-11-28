@@ -1653,7 +1653,9 @@ func (d *DB) Close() error {
 	d.mu.Unlock()
 
 	// Wait for all cleaning jobs to finish.
-	d.deletePacer.Close()
+	if !dstbugs.Bug("close-leaks-delete-pacer") {
+		d.deletePacer.Close()
+	}
 
 	d.mu.Lock()
 	// Sanity check compaction metrics.
