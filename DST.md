@@ -2212,6 +2212,394 @@ liveness regression. The sweep's only failures were two seeds of a
 separate marker bug (F17's second path) and one known blob-reference
 metrics mismatch.
 
+### F25: comment on #984 (Open builds on an unsynced MANIFEST tail)
+
+A comment on the closed issue, which describes this sequence, rather
+than a new issue.
+
+**Comment:**
+
+The second scenario here, recovery building on MANIFEST edits that
+were left in the page cache after a failed sync, still happens on
+master (f546ea14). It loses data in a test with no special filesystem
+behaviour beyond Linux's after a failed fsync: the failed writes stay
+readable, and a power loss drops them. It doesn't need direct I/O,
+memory pressure, or a remote filesystem.
+
+The sequence (found by a deterministic simulation; the test below
+scripts it on MemFS and errorfs):
+
+1. Process A writes a=1. The WAL's sync fails, so Pebble stops
+   (`fatal commit error`). a=1 is in the WAL, readable, never durable.
+2. Process B opens and replays a=1. Its flush fails once (a table
+   sync); meanwhile a move compaction writes a new MANIFEST. The retried
+   flush's edit, which makes A's WAL obsolete, is appended to that
+   MANIFEST, and the sync fails. Pebble stops, still inside Open, before
+   it has created a WAL of its own.
+3. Process C opens. It reads the MANIFEST with the edit, so A's WAL is
+   obsolete, and there is no WAL to replay. Open makes no version edit,
+   so it writes no new MANIFEST. C serves a=1 and acknowledges b=2 with
+   `Sync`.
+4. Power fails. The edit is lost, and so is the WAL's tail. After
+   recovery b=2 is there and a=1, which C served before it, is gone.
+
+`logAndApply` already counts on the step that's missing:
+
+> NB: Any error from this point on is considered fatal as we don't know
+> if the MANIFEST write occurred or not. Trying to determine that is
+> fraught. Instead we rely on the standard recovery mechanism run when a
+> database is open. In particular, that mechanism generates a new
+> MANIFEST and ensures it is synced.
+
+Open generates a new MANIFEST only with its first version edit. When it
+has nothing to replay, the edit doesn't come before Open accepts
+writes. Then writes become durable on top of a MANIFEST tail that never
+will be. That is the "rotate MANIFEST on recovery" proposed above. The
+deletion half of this issue (Open deleting WALs on the word of that
+tail) is the same root.
+
+```go
+package pebble
+
+import (
+	"io"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
+)
+
+// stoppingLogger stands in for a process that dies at a Fatalf: the goroutine
+// that calls it stops for good, and dead tells the FS to fail every later
+// operation of that process, as if it were gone.
+type stoppingLogger struct {
+	dead  *atomic.Bool
+	fatal chan string
+	once  sync.Once
+}
+
+func (l *stoppingLogger) Infof(string, ...interface{})  {}
+func (l *stoppingLogger) Errorf(string, ...interface{}) {}
+func (l *stoppingLogger) Fatalf(format string, args ...interface{}) {
+	l.dead.Store(true)
+	l.once.Do(func() { l.fatal <- errors.Newf(format, args...).Error() })
+	select {}
+}
+
+// noLockFS lets a restarted process take the lock its dead predecessor
+// held (the kernel drops a dead process's locks).
+type noLockFS struct{ vfs.FS }
+
+func (noLockFS) Lock(string) (io.Closer, error) { return io.NopCloser(nil), nil }
+
+func isManifest(path string) bool {
+	return strings.HasPrefix(filepath.Base(path), "MANIFEST-")
+}
+
+// TestOpenDoesNotBuildOnAnUnsyncedManifest runs this sequence on Linux fsync semantics, which vfs.MemFS models when a sync
+// fails before reaching it: the failed writes stay readable until power is
+// lost.
+//
+//  1. A writes a=1, and the WAL's sync fails: Pebble stops. a=1 is in the
+//     WAL in the page cache, and will never be durable (not acknowledged).
+//  2. B's Open replays that WAL. Its flush fails (a table's sync fails)
+//     and is retried. Meanwhile a compaction (a move: no table to sync)
+//     writes a new MANIFEST. The retried flush's edit, which makes A's WAL
+//     obsolete, is appended to it, and that sync fails: Pebble stops,
+//     inside Open, before it creates a WAL of its own.
+//  3. C's Open reads the MANIFEST with the edit still in it: there is no
+//     WAL to replay, so Open writes no new MANIFEST. C serves a=1 and
+//     acknowledges b=2 with Sync.
+//  4. Power fails. The edit is lost, and so is A's WAL tail, so a=1 is;
+//     b=2, synced after a=1 was served, is not.
+func TestOpenDoesNotBuildOnAnUnsyncedManifest(t *testing.T) {
+	mem := vfs.NewCrashableMem()
+
+	// 1. A.
+	var deadA, armedA atomic.Bool
+	logA := &stoppingLogger{dead: &deadA, fatal: make(chan string, 1)}
+	fsA := errorfs.Wrap(mem, errorfs.InjectorFunc(func(op errorfs.Op) error {
+		if deadA.Load() {
+			return errors.New("the process is dead")
+		}
+		sync := op.Kind == errorfs.OpFileSync || op.Kind == errorfs.OpFileSyncData
+		if armedA.Load() && sync && strings.HasSuffix(op.Path, ".log") {
+			return syscall.EIO
+		}
+		return nil
+	}))
+	dA, err := Open("db", &Options{FS: fsA, Logger: logA, DisableAutomaticCompactions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An L0 table for B's move compaction.
+	if err := dA.Set([]byte("z"), []byte("0"), Sync); err != nil {
+		t.Fatal(err)
+	}
+	if err := dA.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	armedA.Store(true)
+	go func() { _ = dA.Set([]byte("a"), []byte("1"), Sync) }()
+	select {
+	case msg := <-logA.fatal:
+		t.Logf("A stopped: %s", msg) // a=1 is written, its sync failed
+	case <-time.After(10 * time.Second):
+		t.Fatal("vacuous: the WAL's sync failure didn't stop A")
+	}
+
+	// 2. B.
+	var deadB, rotated atomic.Bool
+	logB := &stoppingLogger{dead: &deadB, fatal: make(chan string, 1)}
+	fsB := noLockFS{errorfs.Wrap(mem, errorfs.InjectorFunc(func(op errorfs.Op) error {
+		if deadB.Load() {
+			return errors.New("the process is dead")
+		}
+		sync := op.Kind == errorfs.OpFileSync || op.Kind == errorfs.OpFileSyncData
+		switch {
+		case sync && strings.HasSuffix(op.Path, ".sst") && !rotated.Load():
+			return syscall.EIO
+		case op.Kind == errorfs.OpCreate && strings.Contains(op.Path, "marker.manifest."):
+			rotated.Store(true) // the move's MANIFEST, synced, is current
+		case sync && isManifest(op.Path) && rotated.Load():
+			return syscall.EIO
+		}
+		return nil
+	}))}
+	openedB := make(chan error, 1)
+	go func() {
+		_, err := Open("db", &Options{FS: fsB, Logger: logB, L0CompactionThreshold: 1})
+		openedB <- err
+	}()
+	select {
+	case msg := <-logB.fatal:
+		t.Logf("B stopped: %s", msg)
+	case err := <-openedB:
+		t.Fatalf("vacuous: B's Open returned (%v) without its MANIFEST sync stopping Pebble", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("vacuous: B neither stopped nor returned")
+	}
+
+	// 3. C.
+	dC, err := Open("db", &Options{FS: noLockFS{mem}, DisableAutomaticCompactions: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, closer, err := dC.Get([]byte("a")); err != nil {
+		t.Fatalf("vacuous: C doesn't serve a=1: %v", err)
+	} else {
+		closer.Close()
+	}
+	if err := dC.Set([]byte("b"), []byte("2"), Sync); err != nil {
+		t.Fatal(err)
+	}
+	// 4. The power loss, right after b=2's sync returned.
+	crashed := mem.CrashClone(vfs.CrashCloneCfg{})
+
+	d, err := Open("db", &Options{FS: crashed})
+	if err != nil {
+		t.Fatalf("Open after the power loss: %v", err)
+	}
+	defer d.Close()
+	has := func(k string) bool {
+		_, closer, err := d.Get([]byte(k))
+		if err == nil {
+			closer.Close()
+		}
+		return err == nil
+	}
+	if !has("b") {
+		t.Fatal("vacuous: b=2, acknowledged synced, didn't survive the power loss")
+	}
+	if !has("a") {
+		t.Fatal("after the power loss, b=2 (acknowledged synced) survived without a=1, which C served before it")
+	}
+}
+```
+
+Suggested fix: at the end of Open, if no version edit has written a
+MANIFEST yet (`d.mu.versions.manifest == nil`), apply an empty edit
+with `ForceManifestRotation`. That writes a synced snapshot and moves
+the marker before Open returns:
+
+```go
+		if d.mu.versions.manifest == nil {
+			if _, err := d.mu.versions.UpdateVersionLocked(func() (versionUpdate, error) {
+				return versionUpdate{
+					VE:                      &manifest.VersionEdit{},
+					JobID:                   jobID,
+					ForceManifestRotation:   true,
+					InProgressCompactionsFn: func() []compactionInfo { return nil },
+				}, nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+```
+
+The edit goes after the new WAL is created, where Open sets the last
+memtable's log number. With it the test passes. A 1000-seed DST sweep
+of our fork with it has no failures. Open's own obsolete-file deletion
+still runs before it. Our fork also defers that until a new MANIFEST
+exists, since a power loss could otherwise take the tail after the
+files are gone.
+
+### F26: a checkpoint's remote object catalog is deleted by its first rotation
+
+**Title:** remoteobjcat: a checkpoint's first catalog rotation deletes
+its only catalog file
+
+**Body:**
+
+A checkpoint of a DB with remote objects can stop opening after the
+checkpoint's own first catalog write. No crash is needed, and it
+happens in every build. Seen on master f546ea14.
+
+- The catalog names its files after its marker's iteration:
+  `createNewCatalogFileLocked` creates
+  `makeCatalogFilename(c.mu.marker.NextIter())`, moves the marker, then
+  removes `c.mu.catalogFilename`, the file it replaces.
+- `Catalog.Checkpoint` copies the catalog under its current name
+  (`c.mu.catalogFilename`), with a new marker in the checkpoint
+  directory, whose first `Move` is iteration 1.
+- When the source's file is `REMOTE-OBJ-CATALOG-000002` (the source has
+  rotated once, e.g. its second Open that wrote a catalog batch), the
+  checkpoint's first rotation is iteration 2. Its new file therefore
+  has the same name: `Create` truncates the copied file, the new state
+  is written, and the marker moves. Then the "old" file is removed,
+  which is the current one.
+- The next Open fails: `could not open remote object catalog file
+  "REMOTE-OBJ-CATALOG-000002" ... file does not exist`.
+
+```go
+package pebble
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
+	"github.com/cockroachdb/pebble/objstorage/remote"
+	"github.com/cockroachdb/pebble/sstable"
+	"github.com/cockroachdb/pebble/vfs"
+)
+
+// TestCheckpointCatalogSurvivesReopens checks that a checkpoint of a DB
+// with remote objects can be opened, written, and opened again.
+//
+// The remote object catalog names its files by its marker's iteration:
+// a new catalog file is REMOTE-OBJ-CATALOG-<next iteration>, and the one
+// it replaces is removed. A checkpoint copies the catalog under its
+// current name, with a new marker at iteration 1. When that name is
+// REMOTE-OBJ-CATALOG-000002 (the source rotated its catalog once), the
+// checkpoint's first new catalog file takes the same name: it overwrites
+// the current one, then removes "the old one", its own file. The next
+// Open fails: the marker names a file that doesn't exist.
+func TestCheckpointCatalogSurvivesReopens(t *testing.T) {
+	mem := vfs.NewMem()
+	ext := remote.NewInMem()
+	loc := remote.MakeLocator("ext")
+	opts := func() *Options {
+		o := &Options{FS: mem, FormatMajorVersion: FormatNewest}
+		o.RemoteStorage = remote.MakeSimpleFactory(map[remote.Locator]remote.Storage{loc: ext})
+		return o
+	}
+	n := 0
+	ingest := func(d *DB) {
+		n++
+		name := fmt.Sprintf("ext-%d.sst", n)
+		obj, err := ext.CreateObject(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := sstable.NewWriter(objstorageprovider.NewRemoteWritable(obj), d.opts.MakeWriterOptions(0, d.TableFormat()))
+		key := []byte(fmt.Sprintf("k%d", n))
+		if err := w.Set(key, []byte("v")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		size, err := ext.Size(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.IngestExternalFiles(context.Background(), []ExternalFile{{
+			Locator: loc, ObjName: name, Size: uint64(size),
+			StartKey: key, EndKey: key, EndKeyIsInclusive: true, HasPointKey: true,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catalogs := func(dir string) (names []string) {
+		ls, _ := mem.List(dir)
+		for _, f := range ls {
+			if len(f) > 18 && f[:18] == "REMOTE-OBJ-CATALOG" {
+				names = append(names, f)
+			}
+		}
+		return names
+	}
+
+	// The source rotates its catalog once: REMOTE-OBJ-CATALOG-000002.
+	for range 2 {
+		d, err := Open("db", opts())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ingest(d)
+		if n == 2 {
+			if err := d.Checkpoint("ckpt"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("the source's catalogs: %v; the checkpoint's: %v", catalogs("db"), catalogs("ckpt"))
+
+	// The checkpoint, opened and written: its catalog rotates.
+	d, err := Open("ckpt", opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ingest(d)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("the checkpoint's catalogs after its first rotation: %v", catalogs("ckpt"))
+
+	d, err = Open("ckpt", opts())
+	if err != nil {
+		t.Fatalf("the checkpoint doesn't open again: %v", err)
+	}
+	defer d.Close()
+	for i := 1; i <= n; i++ {
+		if _, closer, err := d.Get([]byte(fmt.Sprintf("k%d", i))); err != nil {
+			t.Fatalf("k%d: %v", i, err)
+		} else {
+			closer.Close()
+		}
+	}
+}
+```
+
+Suggested fix: in `Catalog.Checkpoint`, copy the catalog to the name the
+checkpoint's marker will give it, `makeCatalogFilename(1)`, and `Move`
+the marker to that name. That keeps file names and marker iterations in
+step. A guard in `createNewCatalogFileLocked` not to remove a file with
+the new file's name would also stop the deletion, but the overwrite
+would stay. With the fix the test passes.
+
 ## 28. Step 3, the workload: external ingest (in progress)
 
 - **External files.**
@@ -2263,8 +2651,19 @@ metrics mismatch.
       that schedules).
     - Candidate, not checked: checkpoint.go ranges over a map
       (virtualBackingFiles) to build a version edit.
-  - Next step: bisect with a step-level trace, which the harness doesn't
-    have yet.
+  - Two `-dst.v` logs match through line 1166, spawn lines included.
+    The first difference is w0's next batch (its draw and its time). So
+    the goroutine sets matched, and a scheduling choice differed. The
+    diff doesn't name the site.
+  - Sorting the map ranges in VersionEdit.Encode (DeletedTables,
+    DeletedBlobFiles) and in checkpoint.go (virtualBackingFiles), in a
+    throwaway build, still splits it (2 at boot 3, 6 at boot 4). So
+    those aren't it.
+  - Production code has no direct time.Now or global math/rand calls.
+    MemFS has some, but the simulation doesn't use it.
+  - Next step: the harness's nondeterminism report names only the
+    nearest 1000-step checkpoint. An exact first differing step, with
+    each run's goroutine and code site, would localise it.
 - **ratchet-skips-marker also counts C10.** Seed 79 under it fails a
   Pebble assertion ("format major version 023 does not support blob
   files"). That is the plant's own effect, a DB back at an older format.
