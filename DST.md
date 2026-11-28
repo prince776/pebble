@@ -1807,7 +1807,7 @@ some 3.5ms into a 3s phase.
   - RangeKeySet in 129, Unset in 127, Delete in 126;
   - an iterator read range keys in 88;
   - a range key masked a point in 19.
-- **Plants** (100 seeds each, caught only by their own checks):
+- **Plants** (100 seeds each, caught by their own checks):
   - `rangekey-set-older-wins` (coalescing): 41.
   - `rangekey-unset-ignored`: 42.
   - `rangekey-delete-elided-early` (compaction elision): 33.
@@ -1867,7 +1867,10 @@ some 3.5ms into a 3s phase.
     checkpoint.
   - ingest-ignores-memtable-overlap counts C2: after a crash, the ingest
     sits below writes that came before it.
-  - F8b's known seed moved to 149.
+  - rangekey-delete-elided-early counts C6: the resurrected range keys
+    are in a checkpoint.
+  - F8b's known seed moved to 149, then went stale. No plant hits F8b in
+    the last run, so there is no KnownBase entry now.
 - **A determinism gap, closed.** An indexed batch's skiplists seed their
   node-height generator from the global one (batchskl Init). So once W1
   read through indexed batches, seed 31 ran differently from run to run:
