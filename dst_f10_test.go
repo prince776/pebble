@@ -146,3 +146,41 @@ func TestFailedFlushLeaksNoFile(t *testing.T) {
 		t.Fatalf("files still open after Close: %v", names)
 	}
 }
+
+// TestFailedCheckpointLeaksNoFile is F11 (#6197): a checkpoint whose new
+// OPTIONS file can't be written (the disk is full) must not leave that
+// file open. copyCheckpointOptions returned io.Copy's error without
+// closing it (DSTFIX=checkpoint-options-close-on-error is the candidate
+// fix).
+func TestFailedCheckpointLeaksNoFile(t *testing.T) {
+	dir := t.TempDir()
+	var full atomic.Bool
+	inj := errorfs.InjectorFunc(func(op errorfs.Op) error {
+		if full.Load() && strings.Contains(op.Path, "checkpoint") && strings.Contains(op.Path, "OPTIONS") &&
+			(op.Kind == errorfs.OpFileWrite || op.Kind == errorfs.OpFileWriteAt) {
+			return syscall.ENOSPC
+		}
+		return nil
+	})
+	fs := &f10OpenFS{FS: errorfs.Wrap(vfs.Default, inj), open: map[*f10File]string{}}
+	d, err := Open(filepath.Join(dir, "db"), &Options{FS: fs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Set([]byte("a"), []byte("1"), Sync); err != nil {
+		t.Fatal(err)
+	}
+	full.Store(true)
+	if err := d.Checkpoint(filepath.Join(dir, "checkpoint")); err == nil {
+		t.Fatal("the checkpoint succeeded: the injected error didn't happen")
+	}
+	full.Store(false)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for _, n := range fs.open {
+		t.Errorf("still open after the failed checkpoint and Close: %s", n)
+	}
+}

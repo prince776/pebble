@@ -1049,6 +1049,22 @@ sub('vfs/syncing_file.go', '''			if _, err := f.File.SyncTo(off); err != nil {
 			return errors.WithStack(err)
 		}''')
 imports('vfs/syncing_file.go', DB_)
+# F11 checkpoint-options-close-on-error (#6197): copyCheckpointOptions
+# returns io.Copy's error without closing the checkpoint's new OPTIONS
+# file: a full disk or EIO during a checkpoint leaks its descriptor (C13).
+# Candidate fix: close it on that path too.
+sub('checkpoint.go', '''	_, err = io.Copy(nf, &buf)
+	if err != nil {
+		return err
+	}
+	return errors.CombineErrors(nf.Sync(), nf.Close())''', '''	_, err = io.Copy(nf, &buf)
+	if err != nil {
+		if dstbugs.Fix("checkpoint-options-close-on-error") {
+			return errors.CombineErrors(err, nf.Close())
+		}
+		return err
+	}
+	return errors.CombineErrors(nf.Sync(), nf.Close())''')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
