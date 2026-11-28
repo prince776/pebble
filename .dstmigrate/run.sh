@@ -25,7 +25,7 @@ done
 restore() { (cd $ASIDE && find . -name 'dst_*.go' -print) | while read -r f; do mv "$ASIDE/$f" "$f"; done; }
 trap restore EXIT
 git checkout -q $BASE -- $(git ls-tree -r --name-only $BASE | grep '\.go$')
-GOTOOLCHAIN=go1.25.0 "$DSTMIGRATE" -tests -test-world 'dstworld.Real()' -real-fs '*' -world "$WORLDS" -map "$MAPS" $PKGS 2>&1 | grep -v '^rewrote' || true
+GOTOOLCHAIN=go1.25.0 "$DSTMIGRATE" -tests -test-world 'github.com/prince776/go-dst-kit/realworld.Default()' -real-fs '*' -world "$WORLDS" -map "$MAPS" $PKGS 2>&1 | grep -v '^rewrote' || true
 python3 .dstmigrate/manual.py
 restore
 gofmt -w $(git diff --name-only $BASE -- '*.go') dst_recv.go

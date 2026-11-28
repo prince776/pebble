@@ -2,9 +2,9 @@
 // of this source code is governed by a BSD-style license that can be found in
 // the LICENSE file.
 
-// Package dstworld holds the real World that Pebble uses when it is given
-// none (Options.World nil): plain goroutines, the real clock, real
-// randomness. Simulation tests give Pebble a simulated World instead.
+// Package dstworld helps Pebble run on a World: the one in Options.World
+// when a simulation gives one, else the process's real World
+// (realworld.Default()), and crtime's monotonic clock on it.
 package dstworld
 
 import (
@@ -15,17 +15,10 @@ import (
 	"github.com/prince776/go-dst-kit/realworld"
 )
 
-// real is the real World. Pebble does its file I/O through vfs.FS, not
-// through the World's FS, so the World's root directory is never used.
-var real = realworld.New(realworld.Options{})
-
-// Real returns the real World.
-func Real() *dst.World { return real }
-
 // Or returns w, or the real World if w is nil.
 func Or(w *dst.World) *dst.World {
 	if w == nil {
-		return real
+		return realworld.Default()
 	}
 	return w
 }

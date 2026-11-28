@@ -36,6 +36,7 @@ def imports(path, *pkgs):
 
 DST = "github.com/prince776/go-dst-kit/dst"
 DW = "github.com/cockroachdb/pebble/internal/dstworld"
+RW = "github.com/prince776/go-dst-kit/realworld"
 
 # ---- options.go: Options.World ----
 sub('options.go', '''	// FS provides the interface for persistent file storage.
@@ -101,11 +102,11 @@ func (b *Batch) world() *dst.World {
 	if b.db != nil {
 		return b.db.opts.World
 	}
-	return dstworld.Real()
+	return realworld.Default()
 }
 
 // SyncWait is to be used in conjunction with DB.ApplyNoSyncWait.''')
-imports('batch.go', DW)
+imports('batch.go', RW)
 
 # ---- version_set.go, table_stats.go, event.go, ingest.go ----
 in_func('version_set.go', 'func (vs *versionSet) UpdateVersionLocked(', '__w', 'dstworld.Or(vs.opts.World)')
@@ -397,18 +398,6 @@ sub('file_cache.go', '		c = cache.New(opts.CacheSize)\n', '		c = cache.NewWithWo
 imports('file_cache.go', DST, DW)
 sub('open.go', 'opts.FileCache = NewFileCache(opts.Experimental.FileCacheShards, fileCacheSize)', 'opts.FileCache = newFileCache(opts.World, opts.Experimental.FileCacheShards, fileCacheSize)')
 
-# Tests run on the real World: dstmigrate writes dstworld.Real() there;
-# give those files the import.
-import os
-for root, dirs, files in os.walk('.'):
-    if '/.git' in root or root.startswith('./cmd') or '/testdata' in root:
-        continue
-    for f in files:
-        if f.endswith('_test.go'):
-            p = os.path.join(root, f)
-            if 'dstworld.Real()' in open(p).read() and not p.endswith('internal/dstworld/dstworld_test.go'):
-                imports(p, DW)
-
 # Tests calling constructors that now take a World: the real one.
 def resub(path, pattern, repl):
     t = open(path).read()
@@ -423,23 +412,23 @@ def test_files(d):
     return sorted(glob.glob(os.path.join(d, '*_test.go')))
 for p in test_files('internal/deletepacer'):
     if re.search(r'\bOpen\(', open(p).read()):
-        resub(p, r'\bOpen\(', 'Open(dstworld.Real(), ')
+        resub(p, r'\bOpen\(', 'Open(realworld.Default(), ')
 for p in test_files('internal/genericcache'):
     if re.search(r'\bNew\[[^\]]*\]\(', open(p).read()):
-        resub(p, r'\b(New\[[^\]]*\]\()', r'\1dstworld.Real(), ')
+        resub(p, r'\b(New\[[^\]]*\]\()', r'\1realworld.Default(), ')
 for p in test_files('internal/inflight'):
     if 'NewPollingTracker(' in open(p).read():
-        resub(p, r'NewPollingTracker\(', 'NewPollingTracker(dstworld.Real(), ')
+        resub(p, r'NewPollingTracker\(', 'NewPollingTracker(realworld.Default(), ')
 for p in test_files('internal/metricsutil'):
     if 'NewWindow' in open(p).read():
-        resub(p, r'(NewWindow(\[[^\]]*\])?\()', r'\1dstworld.Real(), ')
-resub('compaction_scheduler_test.go', r'newConcurrencyLimitScheduler\(', 'newConcurrencyLimitScheduler(dstworld.Real(), ')
+        resub(p, r'(NewWindow(\[[^\]]*\])?\()', r'\1realworld.Default(), ')
+resub('compaction_scheduler_test.go', r'newConcurrencyLimitScheduler\(', 'newConcurrencyLimitScheduler(realworld.Default(), ')
 for p in test_files('wal'):
     if 'newStopper()' in open(p).read():
-        resub(p, r'newStopper\(\)', 'newStopper(dstworld.Real())')
+        resub(p, r'newStopper\(\)', 'newStopper(realworld.Default())')
 for p in test_files('internal/deletepacer') + test_files('internal/genericcache') + test_files('internal/inflight') + test_files('internal/metricsutil') + test_files('wal') + ['compaction_scheduler_test.go']:
-    if 'dstworld.Real()' in open(p).read():
-        imports(p, DW)
+    if 'realworld.Default()' in open(p).read():
+        imports(p, RW)
 
 for root, dirs, files in os.walk('.'):
     if '/.git' in root or root.startswith('./cmd') or '/testdata' in root or root.startswith('./internal/dstworld'):
@@ -636,9 +625,9 @@ sub('download_test.go', '''	d := DB{
 	}''', '''	d := DB{
 		cmp:         cmp,
 		objProvider: objProvider,
-		opts:        &Options{World: dstworld.Real()},
+		opts:        &Options{World: realworld.Default()},
 	}''')
-imports('download_test.go', DW)
+imports('download_test.go', RW)
 
 # The commit pipeline runs on the DB's World (found by the wiring test
 # and the unset-World lint prototype).
@@ -740,7 +729,7 @@ sub('read_state.go', '''	s.refcnt.Store(1)
 		}
 	}
 	s.current.Ref()''')
-imports('read_state.go', 'github.com/cockroachdb/pebble/internal/base', 'github.com/cockroachdb/pebble/internal/dstworld', 'github.com/cockroachdb/pebble/internal/dstbugs')
+imports('read_state.go', 'github.com/cockroachdb/pebble/internal/base', 'github.com/cockroachdb/pebble/internal/dstworld', DB_)
 sub('get.go', '''	if s != nil {
 		seqNum = s.seqNum
 	} else {
@@ -763,7 +752,7 @@ sub('db.go', '''		if seqNum == 0 {
 		newIters = d.newIters''')
 
 # ---- planted bugs (dstbugs.Bug; off unless built with dstbugs; DST.md) ----
-DB_ = 'github.com/cockroachdb/pebble/internal/dstbugs'
+DB_ = 'github.com/prince776/go-dst-kit/dstbugs'
 # C1 wal-sync-noop: the WAL reports a sync it didn't do.
 sub('record/log_writer.go', '''func (w *LogWriter) syncWithLatency() (time.Duration, error) {
 ''', '''func (w *LogWriter) syncWithLatency() (time.Duration, error) {
@@ -1132,7 +1121,7 @@ sub('sstable/blob/blob.go', '''		w.stats.FileLen += uint64(len(footerBuf))
 		if !finished || !dstbugs.Fix("blob-abort-after-finish") {
 			w.w.Abort()
 		}''')
-imports('sstable/blob/blob.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+imports('sstable/blob/blob.go', DB_)
 
 # F2: CheckLevels' gatherBlobHandles ends its scan at the first nil KV and
 # never asks the iterator for an error: a read error mid-table gives a
@@ -1151,7 +1140,7 @@ sub('level_checker.go', '''			referenced[refID][blockID] = vi
 	}
 	return referenced, nil
 }''')
-imports('level_checker.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+imports('level_checker.go', DB_)
 
 # F3: a blob file rewrite that fails (CopyBlock's read error, say) returns
 # without closing its FileRewriter: the input file's file-cache reference
@@ -1194,7 +1183,7 @@ sub('blob_rewrite.go', '''	// Perform the rewrite.
 		}
 		return objstorage.ObjectMetadata{}, nil, err
 	}''')
-imports('blob_rewrite.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+imports('blob_rewrite.go', DB_)
 
 # F4: Open deletes obsolete WALs (and, later in Open, other obsolete files)
 # on the word of the MANIFEST it just read. After a failed fsync of the
@@ -1248,8 +1237,8 @@ sub('obsolete_files.go', '''	if d.mu.fileDeletions.disableCount > 0 {
 		return
 	}
 	_, noRecycle := d.opts.Cleaner.(base.NeedsFileContents)''')
-imports('obsolete_files.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
-imports('open.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+imports('obsolete_files.go', DB_)
+imports('open.go', DB_)
 
 # F6: after Open loads a MANIFEST, versionSet.manifest (the writer) stays
 # nil until the next version edit, and Checkpoint copied manifest.Size()
@@ -1271,7 +1260,7 @@ sub('checkpoint.go', '''	manifestSize := d.mu.versions.manifest.Size()
 		manifestSize = fi.Size()
 	}
 ''')
-imports('checkpoint.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+imports('checkpoint.go', DB_)
 
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
