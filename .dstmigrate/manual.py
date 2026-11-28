@@ -656,5 +656,97 @@ sub('sstable/write_queue.go', '''	*task = writeTask{
 		world:           task.world,
 	}''')
 
+# ---- candidate fixes for findings (dstbugs.Fix; off unless built with dstbugs) ----
+# F1: blob.FileWriter.Close calls Abort after a failed Finish, which the
+# Writable contract forbids ("No further calls are allowed after calling
+# Finish"): fileBufferedWritable.Abort closes the nil file Finish left.
+sub('sstable/blob/blob.go', '''	err := func() error {
+		if w.writeQueue.err != nil {
+			return w.writeQueue.err
+		}
+''', '''	finished := false // Finish was called: no Abort after it
+	err := func() error {
+		if w.writeQueue.err != nil {
+			return w.writeQueue.err
+		}
+''')
+sub('sstable/blob/blob.go', '''		w.stats.FileLen += uint64(len(footerBuf))
+		return w.w.Finish()
+	}()
+	if err != nil {
+		w.err = err
+		w.w.Abort()''', '''		w.stats.FileLen += uint64(len(footerBuf))
+		finished = true
+		return w.w.Finish()
+	}()
+	if err != nil {
+		w.err = err
+		if !finished || !dstbugs.Fix("blob-abort-after-finish") {
+			w.w.Abort()
+		}''')
+imports('sstable/blob/blob.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+
+# F2: CheckLevels' gatherBlobHandles ends its scan at the first nil KV and
+# never asks the iterator for an error: a read error mid-table gives a
+# partial set of blob handles, reported as a dangling reference.
+sub('level_checker.go', '''			referenced[refID][blockID] = vi
+		}
+	}
+	return referenced, nil
+}''', '''			referenced[refID][blockID] = vi
+		}
+	}
+	if dstbugs.Fix("checklevels-iter-error") {
+		if err := iter.Error(); err != nil {
+			return nil, err
+		}
+	}
+	return referenced, nil
+}''')
+imports('level_checker.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+
+# F3: a blob file rewrite that fails (CopyBlock's read error, say) returns
+# without closing its FileRewriter: the input file's file-cache reference
+# leaks (evicting that file once obsolete then panics: "element has
+# outstanding references"), and the output writer's queue goroutine waits
+# forever.
+sub('sstable/blob/rewrite.go', '''// Close finishes writing the output blob file and releases resources.
+func (rw *FileRewriter) Close() (FileWriterStats, error) {''', '''// Abort gives up on the output blob file and releases resources.
+func (rw *FileRewriter) Abort() {
+	rw.w.abort()
+	_ = rw.f.Close()
+}
+
+// Close finishes writing the output blob file and releases resources.
+func (rw *FileRewriter) Close() (FileWriterStats, error) {''')
+sub('sstable/blob/blob.go', '''// Close finishes writing the blob file.
+func (w *FileWriter) Close() (FileWriterStats, error) {''', '''// abort gives up on the blob file: it stops the write queue and aborts the
+// writable.
+func (w *FileWriter) abort() {
+	if w.w == nil {
+		return
+	}
+	w.writeQueue.ch.Close()
+	w.writeQueue.wg.Wait()
+	w.w.Abort()
+	w.w = nil
+}
+
+// Close finishes writing the blob file.
+func (w *FileWriter) Close() (FileWriterStats, error) {''')
+sub('blob_rewrite.go', '''	// Perform the rewrite.
+	stats, err := rewriter.Rewrite(ctx)
+	if err != nil {
+		return objstorage.ObjectMetadata{}, nil, err
+	}''', '''	// Perform the rewrite.
+	stats, err := rewriter.Rewrite(ctx)
+	if err != nil {
+		if dstbugs.Fix("blob-rewrite-abort") {
+			rewriter.rw.Abort()
+		}
+		return objstorage.ObjectMetadata{}, nil, err
+	}''')
+imports('blob_rewrite.go', 'github.com/cockroachdb/pebble/internal/dstbugs')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

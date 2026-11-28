@@ -8,6 +8,7 @@ import (
 	"container/heap"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"iter"
 	"runtime/pprof"
 	"slices"
@@ -344,6 +345,9 @@ func (d *DB) runBlobFileRewriteLocked(
 	// Perform the rewrite.
 	stats, err := rewriter.Rewrite(ctx)
 	if err != nil {
+		if dstbugs.Fix("blob-rewrite-abort") {
+			rewriter.rw.Abort()
+		}
 		return objstorage.ObjectMetadata{}, nil, err
 	}
 

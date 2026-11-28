@@ -1,0 +1,1190 @@
+// Copyright 2026 The LevelDB-Go and Pebble Authors. All rights reserved. Use
+// of this source code is governed by a BSD-style license that can be found in
+// the LICENSE file.
+
+package pebble
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	"github.com/cockroachdb/pebble/internal/base"
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
+	"github.com/prince776/go-dst-kit/dsttest"
+)
+
+// W1, the contract workload (DST.md section 4). One simulated machine runs
+// Pebble; the model lives outside it, in the test. Writers commit batches
+// concurrently; every write goes through a batch, so the model knows each
+// one's sequence number (Batch.SeqNum, read white-box), and a batch a
+// crash interrupted is judged by the sequence number it had been given,
+// or by having none. The checks:
+//
+//   - C1: what was acknowledged durable survives every crash: a Sync
+//     commit, a SyncWait, a Flush (everything visible when it started).
+//   - C2: the recovered state is the model after exactly the batches with
+//     sequence numbers below some S at least the durable floor: whole
+//     batches, no gaps.
+//   - C3: Open succeeds after every crash (retrying while the disk is
+//     full or failing during the fault phase), without panicking.
+//   - C4: reads equal the model: through a snapshot or an iterator exactly
+//     at its sequence number; a plain Get at some sequence number between
+//     the visible one when it started and when it ended.
+//   - C5: iterators are ordered, within their bounds, and Prev after Next
+//     returns where it came from.
+//   - C8: once faults stop, writes, a flush and a manual compaction finish
+//     within a bound, and Close returns.
+//   - C10: Pebble's own assertions (this runs with the invariants tag) and
+//     CheckLevels after every Open.
+//   - C11: a Fatalf is a fail-stop only on an injected disk error in the
+//     WAL or MANIFEST write path; any other fails the seed.
+//
+// C6 (checkpoints), C7 (ingest) and C9 (leaked goroutines) come with the
+// next part of the workload.
+
+// w1cfg is a seed's configuration, drawn from the seed.
+type w1cfg struct {
+	keys        int
+	writers     int
+	readers     int
+	maxBatch    int
+	memtable    uint64
+	l0Compact   int
+	lbase       int64
+	targetFile  int64
+	cacheSize   int64
+	compactions int
+	bytesPerSync,
+	walBytesPerSync int
+	format    FormatMajorVersion
+	largeVals float64 // share of values of 4-32KB
+	syncShare float64 // share of batches committed with Sync
+	waitShare float64 // share of synced batches committed with ApplyNoSyncWait+SyncWait
+}
+
+func drawW1(seed uint64) w1cfg {
+	r := rand.New(rand.NewPCG(seed, 0x9ebb1e))
+	c := w1cfg{
+		keys:        16 + r.IntN(113),
+		writers:     1 + r.IntN(3),
+		readers:     r.IntN(4),
+		maxBatch:    []int{1, 4, 20}[r.IntN(3)],
+		memtable:    uint64(64+r.IntN(960)) << 10,
+		l0Compact:   2 + r.IntN(3),
+		lbase:       int64(64+r.IntN(960)) << 10,
+		targetFile:  int64(16+r.IntN(240)) << 10,
+		cacheSize:   int64(64+r.IntN(960)) << 10,
+		compactions: 1 + r.IntN(4),
+		format:      FormatMinSupported + FormatMajorVersion(r.IntN(int(FormatNewest-FormatMinSupported)+1)),
+		largeVals:   []float64{0, 0.05, 0.2}[r.IntN(3)],
+		syncShare:   []float64{0, 0.2, 0.7}[r.IntN(3)],
+		waitShare:   []float64{0, 0.5}[r.IntN(2)],
+	}
+	if r.IntN(2) == 0 {
+		c.bytesPerSync = (16 + r.IntN(512)) << 10
+	}
+	if r.IntN(2) == 0 {
+		c.walBytesPerSync = (16 + r.IntN(512)) << 10
+	}
+	return c
+}
+
+func (c w1cfg) String() string {
+	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f",
+		c.keys, c.writers, c.readers, c.maxBatch, c.memtable>>10, c.l0Compact, c.lbase>>10, c.targetFile>>10, c.cacheSize>>10,
+		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare)
+}
+
+func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, el *EventListener) *Options {
+	o := &Options{
+		World:                       w,
+		FS:                          &costlyErrFS{FS: vfs.NewDSTFS(w.FS()), w: w},
+		FormatMajorVersion:          c.format,
+		MemTableSize:                c.memtable,
+		MemTableStopWritesThreshold: 4,
+		L0CompactionThreshold:       c.l0Compact,
+		L0StopWritesThreshold:       64,
+		LBaseMaxBytes:               c.lbase,
+		CacheSize:                   c.cacheSize,
+		BytesPerSync:                c.bytesPerSync,
+		WALBytesPerSync:             c.walBytesPerSync,
+		Logger:                      &w1Logger{h: h, mach: mach},
+		EventListener:               el,
+	}
+	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
+	for i := range o.TargetFileSizes {
+		o.TargetFileSizes[i] = c.targetFile << i
+	}
+	return o
+}
+
+// ---- Fatalf: fail-stop only on a disk error in the WAL or MANIFEST ----
+
+// w1Fatal is a Fatalf's message, as failStop judges it.
+type w1Fatal struct{ msg string }
+
+func (f w1Fatal) String() string { return "pebble Fatalf: " + f.msg }
+
+// w1Logger is Pebble's logger in the simulation. Its Fatalf is os.Exit's:
+// the process stops where it is, running no deferred function (a panic
+// would unwind through code that never expects to be unwound, as
+// rotateWAL's caller's deferred Unlock of the mutex rotateWAL released).
+type w1Logger struct {
+	h    *dsttest.Harness
+	mach *dsttest.Machine
+}
+
+func (l *w1Logger) Infof(format string, args ...any) {}
+func (l *w1Logger) Errorf(format string, args ...any) {
+	l.h.Logf("pebble error: "+format, args...)
+}
+func (l *w1Logger) Fatalf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if failStop(w1Fatal{msg}) {
+		// Pebble stops on purpose; a supervisor restarts it.
+		l.h.Logf("Fatalf stopped the process: %s", msg)
+		l.h.Sometimes("fail-stop on a disk error")
+		mach := l.mach
+		l.h.Go(func(w *dst.World) {
+			w.Sleep(200 * time.Millisecond)
+			mach.Restart()
+		})
+	} else {
+		l.h.Failf("C11: a Fatalf that is no fail-stop on a disk error: %s", msg)
+	}
+	l.mach.Kill() // the calling goroutine stops here
+}
+
+// fatalSites are the Fatalfs of the WAL and MANIFEST write paths, where
+// Pebble stops on purpose because it can't continue safely after a disk
+// error (C11).
+var fatalSites = []string{
+	"pebble: fatal commit error",
+	"pebble: error creating new WAL",
+	"pebble: error closing WAL",
+	"MANIFEST flush failed",
+	"MANIFEST sync failed",
+	"MANIFEST set current failed",
+}
+
+// failStop reports whether a panic is Pebble stopping on purpose, caused
+// by an injected disk error: a Fatalf at one of fatalSites, or the
+// version-set update's (whose message is the error itself, so it must
+// name a MANIFEST), or commitWrite's panic with a WAL write's error.
+func failStop(v any) bool {
+	if err, ok := v.(error); ok {
+		// commitWrite panics with the WAL's write error itself: the same
+		// stop as the fatal commit error, so the same rule.
+		msg := err.Error()
+		return diskErr(err) && (strings.Contains(msg, ".log") || strings.Contains(msg, "MANIFEST-"))
+	}
+	f, ok := v.(w1Fatal)
+	if !ok || !diskErrText(f.msg) {
+		return false
+	}
+	for _, s := range fatalSites {
+		if strings.HasPrefix(f.msg, s) {
+			return true
+		}
+	}
+	return strings.Contains(f.msg, "MANIFEST-")
+}
+
+func diskErrText(s string) bool {
+	return strings.Contains(s, syscall.EIO.Error()) || strings.Contains(s, syscall.ENOSPC.Error())
+}
+
+func diskErr(err error) bool {
+	return err != nil && (errors.Is(err, syscall.EIO) || errors.Is(err, syscall.ENOSPC) || diskErrText(err.Error()))
+}
+
+// ---- keys and values ----
+
+func w1Key(i int) []byte { return []byte(fmt.Sprintf("k%03d", i)) }
+
+func w1KeyIndex(key []byte, n int) (int, bool) {
+	if len(key) != 4 || key[0] != 'k' {
+		return 0, false
+	}
+	k, err := strconv.Atoi(string(key[1:]))
+	return k, err == nil && k >= 0 && k < n
+}
+
+// A value names its key and write ("kKKK/ID/" then filler from the ID),
+// so a read identifies the write it came from, byte for byte.
+func w1Value(key int, id uint32, size int) []byte {
+	b := []byte(fmt.Sprintf("k%03d/%d/", key, id))
+	for i := len(b); i < size; i++ {
+		b = append(b, byte(id*31+uint32(i)*7))
+	}
+	return b
+}
+
+// ---- the model ----
+
+type w1Op struct {
+	kind   byte // 's' set, 'd' delete, 'r' delete range [key, end)
+	key    int
+	end    int
+	id     uint32
+	nbytes int
+}
+
+type w1Batch struct {
+	name   string
+	ops    []w1Op
+	b      *Batch // until it is resolved: its header holds the sequence number
+	seq    base.SeqNum
+	acked  bool
+	synced bool
+}
+
+type w1Model struct {
+	cfg     w1cfg
+	sizes   map[uint32]int // value id -> size
+	keyOf   map[uint32]int
+	nextID  uint32
+	batches []*w1Batch
+	// durable: every batch with a sequence number below it must survive
+	// any crash.
+	durable base.SeqNum
+}
+
+func newW1Model(c w1cfg) *w1Model {
+	return &w1Model{cfg: c, sizes: map[uint32]int{}, keyOf: map[uint32]int{}, nextID: 1}
+}
+
+func (m *w1Model) newValue(key, size int) uint32 {
+	id := m.nextID
+	m.nextID++
+	m.sizes[id], m.keyOf[id] = size, key
+	return id
+}
+
+func (m *w1Model) value(id uint32) []byte { return w1Value(m.keyOf[id], id, m.sizes[id]) }
+
+// resolve reads the sequence number of every batch that has been given
+// one: committed, in flight, or interrupted by a crash.
+func (m *w1Model) resolve() {
+	for _, b := range m.batches {
+		if b.seq == 0 && b.b != nil {
+			b.seq = batchSeq(b.b)
+		}
+	}
+}
+
+// batchSeq is the sequence number b was given (0: none yet). A large
+// batch committed as a flushable keeps it there: Pebble drops its data.
+func batchSeq(b *Batch) base.SeqNum {
+	if b.flushable != nil {
+		return b.flushable.seqNum
+	}
+	if len(b.data) == 0 {
+		return 0
+	}
+	return b.SeqNum()
+}
+
+// sequenced returns the batches with sequence numbers, in order.
+func (m *w1Model) sequenced() []*w1Batch {
+	m.resolve()
+	var out []*w1Batch
+	for _, b := range m.batches {
+		if b.seq != 0 {
+			out = append(out, b)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
+	return out
+}
+
+func apply(state []uint32, b *w1Batch) {
+	for _, op := range b.ops {
+		switch op.kind {
+		case 's':
+			state[op.key] = op.id
+		case 'd':
+			state[op.key] = 0
+		case 'r':
+			for k := op.key; k < op.end; k++ {
+				state[k] = 0
+			}
+		}
+	}
+}
+
+// stateAt is the state with exactly the batches below sequence number s.
+func (m *w1Model) stateAt(s base.SeqNum) []uint32 {
+	state := make([]uint32, m.cfg.keys)
+	for _, b := range m.sequenced() {
+		if b.seq >= s {
+			break
+		}
+		apply(state, b)
+	}
+	return state
+}
+
+// statesIn returns the states at every batch boundary in [lo, hi] (and at
+// lo), each with the boundary it is at.
+func (m *w1Model) statesIn(lo, hi base.SeqNum) (states [][]uint32, at []base.SeqNum) {
+	state := make([]uint32, m.cfg.keys)
+	seq := m.sequenced()
+	i := 0
+	for ; i < len(seq) && seq[i].seq < lo; i++ {
+		apply(state, seq[i])
+	}
+	states, at = append(states, slices.Clone(state)), append(at, lo)
+	for ; i < len(seq) && seq[i].seq < hi; i++ {
+		apply(state, seq[i])
+		states, at = append(states, slices.Clone(state)), append(at, seq[i].seq+base.SeqNum(len(seq[i].ops)))
+	}
+	return states, at
+}
+
+func (m *w1Model) describe(state []uint32) string {
+	var parts []string
+	for k, id := range state {
+		if id != 0 {
+			parts = append(parts, fmt.Sprintf("k%03d=%d", k, id))
+		}
+	}
+	return "{" + strings.Join(parts, " ") + "}"
+}
+
+// recoverAt finds the prefix a recovered state is: the largest batch
+// boundary S <= visible whose state matches (C2), which must be at least
+// the durable floor (C1). It drops the batches at or after S, which the
+// crash took, and every batch that never got a sequence number.
+func (m *w1Model) recoverAt(got []uint32, visible base.SeqNum, kill bool) (base.SeqNum, error) {
+	seq := m.sequenced()
+	state := make([]uint32, m.cfg.keys)
+	matches := []base.SeqNum{}
+	if slices.Equal(state, got) {
+		matches = append(matches, 0)
+	}
+	for _, b := range seq {
+		if b.seq >= visible {
+			break
+		}
+		apply(state, b)
+		if slices.Equal(state, got) {
+			matches = append(matches, b.seq+base.SeqNum(len(b.ops)))
+		}
+	}
+	if len(matches) == 0 {
+		want := m.stateAt(m.durable)
+		var diffs []string
+		for k := range got {
+			if got[k] != want[k] {
+				diffs = append(diffs, fmt.Sprintf("k%03d: got %d, the durable floor's state has %d", k, got[k], want[k]))
+			}
+		}
+		if len(diffs) > 8 {
+			diffs = append(diffs[:8], fmt.Sprintf("and %d more", len(diffs)-8))
+		}
+		return 0, fmt.Errorf("C2: the recovered state is no prefix of the batches (whole batches by sequence number, no gaps): %s", strings.Join(diffs, "; "))
+	}
+	s := matches[len(matches)-1]
+	if s < m.durable {
+		return 0, fmt.Errorf("C1: the recovered state is the batches below %d, but everything below %d was acknowledged durable (%s)",
+			s, m.durable, m.lostDurable(s))
+	}
+	var kept []*w1Batch
+	for _, b := range m.batches {
+		if b.seq != 0 && b.seq < s {
+			b.b = nil
+			kept = append(kept, b)
+		}
+	}
+	m.batches = kept
+	if !kill {
+		m.durable = s // a power loss: what was recovered was on the platter
+	}
+	return s, nil
+}
+
+func (m *w1Model) lostDurable(s base.SeqNum) string {
+	var names []string
+	for _, b := range m.sequenced() {
+		if b.seq >= s && b.seq < m.durable {
+			names = append(names, fmt.Sprintf("%s @%d (acked %v, synced %v)", b.name, b.seq, b.acked, b.synced))
+		}
+	}
+	if len(names) > 5 {
+		names = append(names[:5], fmt.Sprintf("and %d more", len(names)-5))
+	}
+	return "lost: " + strings.Join(names, ", ")
+}
+
+// whoWrote names the batch that wrote value id, for failure messages.
+func (m *w1Model) whoWrote(id uint32) string {
+	if id == 0 {
+		return "absent"
+	}
+	for _, b := range m.batches {
+		for _, op := range b.ops {
+			if op.kind == 's' && op.id == id {
+				return fmt.Sprintf("%d was written by %s, seq %d, acked %v", id, b.name, b.seq, b.acked)
+			}
+		}
+	}
+	return fmt.Sprintf("%d was written by a batch the model dropped", id)
+}
+
+func (m *w1Model) markDurable(s base.SeqNum) {
+	if s > m.durable {
+		m.durable = s
+	}
+}
+
+// decode identifies the write a value read for key came from.
+func (m *w1Model) decode(key int, v []byte) (uint32, error) {
+	parts := strings.SplitN(string(v[:min(len(v), 32)]), "/", 3)
+	if len(parts) < 3 {
+		return 0, fmt.Errorf("k%03d: garbage value (%d bytes): %q", key, len(v), v[:min(len(v), 32)])
+	}
+	id64, err := strconv.ParseUint(parts[1], 10, 32)
+	id := uint32(id64)
+	k, ok := m.keyOf[id]
+	if err != nil || !ok || k != key || parts[0] != fmt.Sprintf("k%03d", key) {
+		return 0, fmt.Errorf("k%03d: a value never written to it (%d bytes): %q", key, len(v), v[:min(len(v), 32)])
+	}
+	if !bytes.Equal(v, m.value(id)) {
+		return 0, fmt.Errorf("k%03d: write %d's value is corrupt (%d bytes, want %d)", key, id, len(v), m.sizes[id])
+	}
+	return id, nil
+}
+
+// ---- reading the database ----
+
+func visible(d *DB) base.SeqNum { return d.mu.versions.visibleSeqNum.Load() }
+
+// readAll scans the whole keyspace with an iterator and returns the state
+// it saw and the sequence number it read at.
+func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
+	it, err := d.NewIter(nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	got := make([]uint32, m.cfg.keys)
+	var prev []byte
+	for valid := it.First(); valid; valid = it.Next() {
+		k, ok := w1KeyIndex(it.Key(), m.cfg.keys)
+		if !ok {
+			it.Close()
+			return nil, 0, fmt.Errorf("a key never written: %q", it.Key())
+		}
+		if prev != nil && bytes.Compare(prev, it.Key()) >= 0 {
+			it.Close()
+			return nil, 0, fmt.Errorf("C5: scan out of order: %q then %q", prev, it.Key())
+		}
+		prev = slices.Clone(it.Key())
+		v, err := it.ValueAndErr()
+		if err != nil {
+			it.Close()
+			return nil, 0, err
+		}
+		if got[k], err = m.decode(k, v); err != nil {
+			it.Close()
+			return nil, 0, err
+		}
+	}
+	seq := it.seqNum
+	if err := it.Close(); err != nil {
+		return nil, 0, err
+	}
+	return got, seq, nil
+}
+
+// checkIter runs one iterator over a random span and direction and checks
+// it against the model at its own sequence number (C4, C5).
+func checkIter(r dst.Rand, src interface {
+	NewIter(o *IterOptions) (*Iterator, error)
+}, m *w1Model, kind string) error {
+	lo := r.IntN(m.cfg.keys)
+	hi := lo + 1 + r.IntN(m.cfg.keys-lo)
+	opts := &IterOptions{}
+	bounded := r.IntN(2) == 0
+	if bounded {
+		opts.LowerBound, opts.UpperBound = w1Key(lo), w1Key(hi)
+	} else {
+		lo, hi = 0, m.cfg.keys
+	}
+	it, err := src.NewIter(opts)
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	want := m.stateAt(it.seqNum)
+	var expect []int // keys present in [lo, hi), ascending
+	for k := lo; k < hi; k++ {
+		if want[k] != 0 {
+			expect = append(expect, k)
+		}
+	}
+	reverse := r.IntN(2) == 0
+	var valid bool
+	var trail []string // the moves, for failure messages
+	at := func(op string, ok bool) bool {
+		pos := "-"
+		if ok {
+			pos = string(it.Key())
+		}
+		trail = append(trail, op+"→"+pos)
+		return ok
+	}
+	start := 0 // index into expect of the first key the walk must yield
+	switch x := r.IntN(3); {
+	case x == 0 && !reverse:
+		valid = at("First", it.First())
+	case x == 0:
+		valid = at("Last", it.Last())
+		start = len(expect) - 1
+	case !reverse:
+		s := lo + r.IntN(hi-lo)
+		valid = at("SeekGE "+string(w1Key(s)), it.SeekGE(w1Key(s)))
+		start = sort.SearchInts(expect, s)
+	default:
+		s := lo + r.IntN(hi-lo+1)
+		if s >= hi {
+			valid = at("SeekLT "+string(w1Key(hi)), it.SeekLT(w1Key(hi)))
+			if !bounded {
+				valid = at("Last", it.Last())
+			}
+		} else {
+			valid = at("SeekLT "+string(w1Key(s)), it.SeekLT(w1Key(s)))
+		}
+		start = sort.SearchInts(expect, min(s, hi)) - 1
+	}
+	i := start
+	for steps := 0; valid && steps < 64; steps++ {
+		k, ok := w1KeyIndex(it.Key(), m.cfg.keys)
+		if !ok {
+			return fmt.Errorf("C4: %s iterator yielded a key never written: %q", kind, it.Key())
+		}
+		if k < lo || k >= hi {
+			return fmt.Errorf("C5: %s iterator yielded k%03d outside its bounds [k%03d, k%03d)", kind, k, lo, hi)
+		}
+		if i < 0 || i >= len(expect) || expect[i] != k {
+			exp := "nothing"
+			if i >= 0 && i < len(expect) {
+				exp = fmt.Sprintf("k%03d", expect[i])
+			}
+			return fmt.Errorf("C4: %s iterator at seq %d (reverse %v) yielded k%03d, the model has %s there (model: %s)", kind, it.seqNum, reverse, k, exp, m.describe(want))
+		}
+		v, err := it.ValueAndErr()
+		if err != nil {
+			return err
+		}
+		id, err := m.decode(k, v)
+		if err != nil {
+			return fmt.Errorf("C4: %s iterator: %v", kind, err)
+		}
+		if id != want[k] {
+			return fmt.Errorf("C4: %s iterator at seq %d read k%03d = %d, the model has %d", kind, it.seqNum, k, id, want[k])
+		}
+		if r.IntN(8) == 0 { // C5: a step back and forth returns here
+			var back bool
+			if reverse {
+				back = at("Next", it.Next())
+			} else {
+				back = at("Prev", it.Prev())
+			}
+			if back {
+				if reverse {
+					at("Prev", it.Prev())
+				} else {
+					at("Next", it.Next())
+				}
+			} else if reverse {
+				at("SeekGE "+string(w1Key(k)), it.SeekGE(w1Key(k)))
+			} else {
+				at("SeekLT "+string(w1Key(k+1)), it.SeekLT(w1Key(k+1)))
+			}
+			if !it.Valid() {
+				if err := it.Error(); err != nil {
+					return err // a disk error ends the check (callers skip those)
+				}
+			}
+			if !it.Valid() || !bytes.Equal(it.Key(), w1Key(k)) {
+				return fmt.Errorf("C5: %s iterator at seq %d (bounds [k%03d, k%03d), reverse %v): a step %s (moved %v) and back from k%03d landed on %q (moves: %s; model: %s)",
+					kind, it.seqNum, lo, hi, reverse, map[bool]string{true: "forward", false: "back"}[reverse], back, k, it.Key(), strings.Join(trail[max(0, len(trail)-12):], " "), m.describe(want))
+			}
+		}
+		if reverse {
+			valid, i = at("Prev", it.Prev()), i-1
+		} else {
+			valid, i = at("Next", it.Next()), i+1
+		}
+	}
+	if !valid {
+		if err := it.Error(); err != nil {
+			return err
+		}
+		if i >= 0 && i < len(expect) {
+			return fmt.Errorf("C4: %s iterator at seq %d (reverse %v) ended before k%03d, which the model has (model: %s)", kind, it.seqNum, reverse, expect[i], m.describe(want))
+		}
+	}
+	return nil
+}
+
+// ---- the harness ----
+
+const (
+	featReopen    = "clean reopen"
+	featSnapshots = "snapshots"
+	featAdmin     = "flush and compact"
+)
+
+// w1Events counts what the event listener sees, for coverage markers.
+type w1Events struct {
+	flushing, compacting int
+	compactions          int
+	manifests            int
+	walRecycled          int
+	bgErrors             int
+}
+
+func (e *w1Events) listener() *EventListener {
+	return &EventListener{
+		FlushBegin:      func(FlushInfo) { e.flushing++ },
+		FlushEnd:        func(FlushInfo) { e.flushing-- },
+		CompactionBegin: func(CompactionInfo) { e.compacting++ },
+		CompactionEnd:   func(CompactionInfo) { e.compacting--; e.compactions++ },
+		ManifestCreated: func(ManifestCreateInfo) { e.manifests++ },
+		BackgroundError: func(error) { e.bgErrors++ },
+		WALCreated: func(info WALCreateInfo) {
+			if info.RecycledFileNum != 0 {
+				e.walRecycled++
+			}
+		},
+	}
+}
+
+// w1 runs the contract workload and its checks.
+func w1(h *dsttest.Harness) {
+	c := drawW1(h.Seed())
+	m := newW1Model(c)
+	h.Logf("pebble W1 config: %v", c)
+	h.OnPanic(failStop)
+	reopen, snapshots, admin := h.Feature(featReopen), h.Feature(featSnapshots), h.Feature(featAdmin)
+	boots := 0
+	quietDone, finalDone := false, false
+	var quietErr error
+	ev := &w1Events{}
+	var mach *dsttest.Machine
+	mach = h.Machine("db", func(w *dst.World) {
+		boots++
+		inFlight := 0
+		for _, b := range m.batches {
+			if !b.acked {
+				inFlight++
+			}
+		}
+		if boots > 1 {
+			if inFlight > 0 {
+				h.Sometimes("crash with a commit in flight")
+			}
+			if ev.flushing > 0 {
+				h.Sometimes("crash during a flush")
+			}
+			if ev.compacting > 0 {
+				h.Sometimes("crash during a compaction")
+			}
+		}
+		ev.flushing, ev.compacting = 0, 0
+		d, err := w1Open(h, w, c, mach, ev)
+		if err != nil {
+			h.Failf("C3: Open after %s: %v", map[bool]string{true: "a crash", false: "boot"}[boots > 1], err)
+			return
+		}
+		kill := boots > 1 && mach.Killed()
+		got, seq, err := readAll(d, m)
+		for attempt := 0; diskErr(err) && (h.Phase() == dsttest.Faulty || attempt < 50); attempt++ {
+			h.Sometimes("read after Open failed with a disk error")
+			w.Sleep(100 * time.Millisecond)
+			got, seq, err = readAll(d, m)
+		}
+		if err != nil {
+			h.Failf("after Open: %v", err)
+			return
+		}
+		ackedBefore := 0
+		for _, b := range m.batches {
+			if b.acked {
+				ackedBefore++
+			}
+		}
+		s, err := m.recoverAt(got, seq, kill)
+		if err != nil {
+			h.Failf("after %s (boot %d): %v", map[bool]string{true: "a kill", false: "a crash"}[kill], boots, err)
+			return
+		}
+		if boots > 1 {
+			h.Sometimes("recovered after a crash")
+			if kill {
+				h.Sometimes("recovered after a kill")
+			}
+			ackedAfter := 0
+			for _, b := range m.batches {
+				if b.acked {
+					ackedAfter++
+				}
+			}
+			if ackedAfter < ackedBefore {
+				h.Sometimes("unsynced acknowledged writes lost")
+			}
+		}
+		w.Logf("model: recovered the batches below %d (durable %d): %s", s, m.durable, m.describe(m.stateAt(s)))
+		if err := d.CheckLevels(nil); err != nil && !diskErr(err) {
+			h.Failf("C10: CheckLevels after Open: %v", err)
+			return
+		}
+		if quietDone {
+			finalDone = true
+			d.Close()
+			return
+		}
+		w1Run(h, w, mach, m, d, c, ev, reopen, snapshots, admin, func(err error) { quietErr, quietDone = err, true })
+	})
+	h.Final("the quiet run finished, and a power loss after it kept everything synced", func(w *dst.World) error {
+		if !quietDone {
+			return errors.New("C8: the quiet run after the fault phase never finished")
+		}
+		if quietErr != nil {
+			return quietErr
+		}
+		mach.Crash()
+		mach.Restart()
+		for range 3000 {
+			if finalDone {
+				return nil
+			}
+			w.Sleep(10 * time.Millisecond)
+		}
+		return errors.New("C3: after the final power loss the database never finished recovering")
+	})
+	h.Expect("recovered after a crash", "crash with a commit in flight", "crash during a flush", "unsynced acknowledged writes lost", "read at a snapshot", "iterator checked")
+}
+
+// w1Open opens the database, retrying while the disk fails or is full
+// (C3 allows that during the fault phase; afterwards it must open).
+func w1Open(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machine, ev *w1Events) (*DB, error) {
+	for attempt := 0; ; attempt++ {
+		d, err := Open("db", c.options(w, h, mach, ev.listener()))
+		if err == nil {
+			return d, nil
+		}
+		if !diskErr(err) || (h.Phase() != dsttest.Faulty && attempt > 50) {
+			return nil, err
+		}
+		h.Sometimes("Open failed with a disk error")
+		w.Sleep(100 * time.Millisecond)
+	}
+}
+
+// w1Run is one incarnation's workload, until the fault phase ends; then
+// the quiet run.
+func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, d *DB, c w1cfg, ev *w1Events, reopen, snapshots, admin bool, done func(error)) {
+	r := w.Rand()
+	cur := d
+	var life dst.RWMutex // ops share it; a clean close and reopen takes it
+	stop, failed := false, false
+	fail := func(format string, args ...any) {
+		if !failed {
+			h.Failf(format, args...)
+		}
+		failed, stop = true, true
+	}
+	var wg dst.WaitGroup
+
+	valueSize := func() int {
+		if r.Float64() < c.largeVals {
+			return 4<<10 + r.IntN(28<<10)
+		}
+		return 16 + r.IntN(300)
+	}
+
+	writer := func(wid int) {
+		for !stop && h.Phase() == dsttest.Faulty {
+			life.RLock()
+			b := cur.NewBatch()
+			mb := &w1Batch{b: b}
+			var names []string
+			n := 1 + r.IntN(c.maxBatch)
+			for range n {
+				k := r.IntN(c.keys)
+				var err error
+				switch x := r.IntN(20); {
+				case x < 14:
+					id := m.newValue(k, valueSize())
+					mb.ops = append(mb.ops, w1Op{kind: 's', key: k, id: id})
+					names = append(names, fmt.Sprintf("k%03d=%d", k, id))
+					err = b.Set(w1Key(k), m.value(id), nil)
+				case x < 18:
+					mb.ops = append(mb.ops, w1Op{kind: 'd', key: k})
+					names = append(names, fmt.Sprintf("del k%03d", k))
+					err = b.Delete(w1Key(k), nil)
+				default:
+					end := min(c.keys, k+1+r.IntN(8))
+					mb.ops = append(mb.ops, w1Op{kind: 'r', key: k, end: end})
+					names = append(names, fmt.Sprintf("delrange k%03d-k%03d", k, end))
+					err = b.DeleteRange(w1Key(k), w1Key(end), nil)
+				}
+				if err != nil {
+					fail("batch op: %v", err)
+				}
+			}
+			synced := r.Float64() < c.syncShare
+			wait := synced && r.Float64() < c.waitShare
+			mb.name = fmt.Sprintf("w%d batch(sync %v)[%s]", wid, synced, strings.Join(names, " "))
+			m.batches = append(m.batches, mb)
+			var err error
+			switch {
+			case wait:
+				if err = cur.ApplyNoSyncWait(b, Sync); err == nil {
+					err = b.SyncWait()
+				}
+			case synced:
+				err = b.Commit(Sync)
+			default:
+				err = b.Commit(NoSync)
+			}
+			switch {
+			case err == nil:
+				mb.seq, mb.acked, mb.synced = batchSeq(b), true, synced
+				mb.b = nil
+				w.Logf("model: %s -> seq %d", mb.name, mb.seq)
+				if synced {
+					m.markDurable(mb.seq + base.SeqNum(len(mb.ops)))
+					if wait {
+						h.Sometimes("SyncWait")
+					}
+				}
+				b.Close()
+			case diskErr(err):
+				h.Sometimes("commit failed with a disk error")
+			default:
+				fail("%s: %v", mb.name, err)
+			}
+			life.RUnlock()
+			if r.IntN(3) == 0 {
+				w.Sleep(time.Duration(r.IntN(2000)) * time.Microsecond)
+			}
+		}
+	}
+
+	readOnce := func() {
+		k := r.IntN(c.keys)
+		switch x := r.IntN(4); {
+		case x == 0 && snapshots:
+			s := cur.NewSnapshot()
+			want := m.stateAt(s.seqNum)
+			before := ev.compactions
+			w.Sleep(time.Duration(r.IntN(50)) * time.Millisecond)
+			v, closer, err := s.Get(w1Key(k))
+			if err := checkGet(m, k, v, err, [][]uint32{want}); err != nil {
+				fail("C4: snapshot at %d: %v", s.seqNum, err)
+			}
+			if closer != nil {
+				closer.Close()
+			}
+			if err := checkIter(r, s, m, "snapshot"); err != nil && !diskErr(err) {
+				fail("%v", err)
+			}
+			if ev.compactions > before {
+				h.Sometimes("snapshot read across a compaction")
+			}
+			h.Sometimes("read at a snapshot")
+			s.Close()
+		case x == 1:
+			if err := checkIter(r, cur, m, "db"); err != nil && !diskErr(err) {
+				fail("%v", err)
+			}
+			h.Sometimes("iterator checked")
+		default:
+			lo := visible(cur)
+			v, closer, err := cur.Get(w1Key(k))
+			if closer != nil {
+				defer closer.Close()
+			}
+			hi := visible(cur)
+			states, _ := m.statesIn(lo, hi)
+			if err := checkGet(m, k, v, err, states); err != nil {
+				fail("C4: get between seq %d and %d: %v", lo, hi, err)
+			}
+		}
+	}
+	reader := func() {
+		for !stop && h.Phase() == dsttest.Faulty {
+			life.RLock()
+			readOnce()
+			life.RUnlock()
+			if r.IntN(2) == 0 {
+				w.Sleep(time.Duration(r.IntN(3000)) * time.Microsecond)
+			}
+		}
+	}
+	administrator := func() {
+		for !stop && h.Phase() == dsttest.Faulty {
+			w.Sleep(time.Duration(20+r.IntN(300)) * time.Millisecond)
+			if stop || h.Phase() != dsttest.Faulty {
+				return
+			}
+			switch x := r.IntN(10); {
+			case x < 4 && admin:
+				life.RLock()
+				at := visible(cur)
+				if err := cur.Flush(); err == nil {
+					m.markDurable(at)
+					h.Sometimes("flush")
+				} else if !diskErr(err) {
+					fail("flush: %v", err)
+				}
+				life.RUnlock()
+			case x < 7 && admin:
+				life.RLock()
+				lo := r.IntN(c.keys)
+				hi := lo + 1 + r.IntN(c.keys-lo)
+				if err := cur.Compact(context.Background(), w1Key(lo), w1Key(hi), r.IntN(2) == 0); err == nil {
+					h.Sometimes("manual compaction")
+				} else if !diskErr(err) {
+					fail("compact: %v", err)
+				}
+				life.RUnlock()
+			case x < 8 && reopen:
+				life.Lock()
+				if err := cur.Close(); err != nil && !diskErr(err) {
+					fail("close: %v", err)
+					life.Unlock()
+					return
+				}
+				d2, err := w1Open(h, w, c, mach, ev)
+				if err != nil {
+					fail("C3: reopen after a clean close: %v", err)
+					life.Unlock()
+					return
+				}
+				cur = d2
+				got, _, err := readAll(cur, m)
+				switch {
+				case diskErr(err):
+				case err != nil:
+					fail("after a clean reopen: %v", err)
+				default:
+					m.resolve()
+					want := m.stateAt(visible(cur))
+					if !slices.Equal(got, want) {
+						fail("C2: a clean close and reopen changed the state: read %s, want %s", m.describe(got), m.describe(want))
+					}
+				}
+				h.Sometimes("clean reopen")
+				life.Unlock()
+			}
+		}
+	}
+	for i := range c.writers {
+		wg.Go(w, func() { writer(i) })
+	}
+	for range c.readers {
+		wg.Go(w, reader)
+	}
+	wg.Go(w, administrator)
+	wg.Wait()
+	if failed {
+		return
+	}
+	done(w1Quiet(h, w, mach, m, cur, c))
+}
+
+func checkGet(m *w1Model, k int, v []byte, err error, states [][]uint32) error {
+	var id uint32
+	switch {
+	case errors.Is(err, ErrNotFound):
+	case diskErr(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("get k%03d: %v", k, err)
+	default:
+		var derr error
+		if id, derr = m.decode(k, v); derr != nil {
+			return derr
+		}
+	}
+	var held []uint32
+	for _, s := range states {
+		if s[k] == id {
+			return nil
+		}
+		held = append(held, s[k])
+	}
+	return fmt.Errorf("read k%03d = %d, the model held %v (%s)", k, id, slices.Compact(held), m.whoWrote(id))
+}
+
+// w1Quiet checks the state, then liveness (C8): writes, a flush and a
+// full manual compaction finish within a bound, and Close returns; then a
+// reopen and a synced probe that the final power loss must keep.
+func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, d *DB, c w1cfg) error {
+	check := func(when string) error {
+		got, seq, err := readAll(d, m)
+		if err != nil {
+			return fmt.Errorf("quiet run, %s: %v", when, err)
+		}
+		if want := m.stateAt(seq); !slices.Equal(got, want) {
+			return fmt.Errorf("C4: quiet run, %s: read %s, want %s", when, m.describe(got), m.describe(want))
+		}
+		return nil
+	}
+	if err := check("at the start"); err != nil {
+		return err
+	}
+	done := dst.MakeChan[error](w, 1)
+	w.Go(func() {
+		for k := range min(c.keys, 10) {
+			b := d.NewBatch()
+			id := m.newValue(k, 64)
+			mb := &w1Batch{name: fmt.Sprintf("quiet k%03d=%d", k, id), ops: []w1Op{{kind: 's', key: k, id: id}}, b: b}
+			m.batches = append(m.batches, mb)
+			b.Set(w1Key(k), m.value(id), nil)
+			if err := b.Commit(NoSync); err != nil {
+				done.Send(fmt.Errorf("C8: quiet run: commit: %v", err))
+				return
+			}
+			mb.seq, mb.acked, mb.b = batchSeq(b), true, nil
+			b.Close()
+		}
+		at := visible(d)
+		if err := d.Flush(); err != nil {
+			done.Send(fmt.Errorf("C8: quiet run: flush: %v", err))
+			return
+		}
+		m.markDurable(at)
+		if err := d.Compact(context.Background(), w1Key(0), w1Key(c.keys), false); err != nil {
+			done.Send(fmt.Errorf("C8: quiet run: compact: %v", err))
+			return
+		}
+		done.Send(nil)
+	})
+	var err error
+	timedOut := false
+	dst.Select(w,
+		dst.OnRecv(done, func(e error, _ bool) { err = e }),
+		dst.OnRecv(w.After(60*time.Second), func(time.Time, bool) { timedOut = true }),
+	)
+	if timedOut {
+		return errors.New("C8: quiet run: writes, a flush and a compaction didn't finish within 60s")
+	}
+	if err != nil {
+		return err
+	}
+	if err := check("after the flush and compaction"); err != nil {
+		return err
+	}
+	if err := d.CheckLevels(nil); err != nil {
+		return fmt.Errorf("C10: quiet run: CheckLevels: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		return fmt.Errorf("C8: quiet run: close: %v", err)
+	}
+	d2, err := Open("db", c.options(w, h, mach, nil))
+	if err != nil {
+		return fmt.Errorf("C3: quiet run: reopen: %v", err)
+	}
+	d = d2
+	if err := check("after a clean reopen"); err != nil {
+		return err
+	}
+	b := d.NewBatch()
+	id := m.newValue(0, 64)
+	mb := &w1Batch{name: fmt.Sprintf("probe k000=%d", id), ops: []w1Op{{kind: 's', key: 0, id: id}}, b: b}
+	m.batches = append(m.batches, mb)
+	b.Set(w1Key(0), m.value(id), nil)
+	if err := b.Commit(Sync); err != nil {
+		return fmt.Errorf("quiet run: synced probe: %v", err)
+	}
+	mb.seq, mb.acked, mb.synced, mb.b = batchSeq(b), true, true, nil
+	m.markDurable(mb.seq + 1)
+	b.Close()
+	return nil
+}
+
+// w1Faults are the faults W1 runs under: crashes (power loss and kills),
+// torn writes and power loss inside I/O, and disk errors (full disks, EIO
+// on fsync, writes and reads).
+var w1Faults = dsttest.Faults{Crash: true, Kill: true, Disk: true, DiskErrors: true}
+
+// TestDSTW1 is the contract workload's sweep (50 seeds: the quick tier).
+func TestDSTW1(t *testing.T) {
+	dsttest.Run(t, dsttest.Options{Seeds: 50, Faults: w1Faults, FaultPhase: 3 * time.Second, RecoveryPhase: 3 * time.Second}, w1)
+}
+
+// costlyErrFS makes a failed disk operation take simulated time, as it
+// does on a real disk: the simulated disk answers instantly, so code that
+// retries a failed write at once (DB.flush: "TODO(peter): count
+// consecutive flush errors and backoff") would retry forever at one
+// instant instead of until the disk has room again.
+type costlyErrFS struct {
+	vfs.FS
+	w *dst.World
+}
+
+const failedIOCost = time.Millisecond
+
+func (fs *costlyErrFS) cost(err error) error {
+	if err != nil {
+		fs.w.Sleep(failedIOCost)
+	}
+	return err
+}
+
+func (fs *costlyErrFS) wrap(f vfs.File, err error) (vfs.File, error) {
+	if err != nil {
+		return nil, fs.cost(err)
+	}
+	return &costlyErrFile{File: f, fs: fs}, nil
+}
+
+func (fs *costlyErrFS) Create(name string, cat vfs.DiskWriteCategory) (vfs.File, error) {
+	return fs.wrap(fs.FS.Create(name, cat))
+}
+
+func (fs *costlyErrFS) OpenReadWrite(name string, cat vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
+	return fs.wrap(fs.FS.OpenReadWrite(name, cat, opts...))
+}
+
+func (fs *costlyErrFS) ReuseForWrite(oldname, newname string, cat vfs.DiskWriteCategory) (vfs.File, error) {
+	return fs.wrap(fs.FS.ReuseForWrite(oldname, newname, cat))
+}
+
+func (fs *costlyErrFS) Unwrap() vfs.FS { return fs.FS }
+
+type costlyErrFile struct {
+	vfs.File
+	fs *costlyErrFS
+}
+
+func (f *costlyErrFile) Write(p []byte) (int, error) {
+	n, err := f.File.Write(p)
+	return n, f.fs.cost(err)
+}
+
+func (f *costlyErrFile) WriteAt(p []byte, off int64) (int, error) {
+	n, err := f.File.WriteAt(p, off)
+	return n, f.fs.cost(err)
+}
+
+func (f *costlyErrFile) Sync() error { return f.fs.cost(f.File.Sync()) }
+
+func (f *costlyErrFile) SyncData() error { return f.fs.cost(f.File.SyncData()) }

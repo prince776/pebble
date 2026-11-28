@@ -8,6 +8,7 @@ import (
 	stdcmp "cmp"
 	"context"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"iter"
 	"maps"
@@ -721,6 +722,11 @@ func gatherBlobHandles(
 			vi.valueIDs = append(vi.valueIDs, valueID)
 			vi.totalSize += lv.Len()
 			referenced[refID][blockID] = vi
+		}
+	}
+	if dstbugs.Fix("checklevels-iter-error") {
+		if err := iter.Error(); err != nil {
+			return nil, err
 		}
 	}
 	return referenced, nil

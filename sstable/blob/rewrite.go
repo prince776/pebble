@@ -104,6 +104,12 @@ func (rw *FileRewriter) CopyBlock(
 	return nil
 }
 
+// Abort gives up on the output blob file and releases resources.
+func (rw *FileRewriter) Abort() {
+	rw.w.abort()
+	_ = rw.f.Close()
+}
+
 // Close finishes writing the output blob file and releases resources.
 func (rw *FileRewriter) Close() (FileWriterStats, error) {
 	stats, err := rw.w.Close()

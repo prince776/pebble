@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"github.com/cockroachdb/pebble/internal/dstworld"
 	"sync"
 
@@ -303,6 +304,18 @@ func (w *FileWriter) drainWriteQueue() {
 	}
 }
 
+// abort gives up on the blob file: it stops the write queue and aborts the
+// writable.
+func (w *FileWriter) abort() {
+	if w.w == nil {
+		return
+	}
+	w.writeQueue.ch.Close()
+	w.writeQueue.wg.Wait()
+	w.w.Abort()
+	w.w = nil
+}
+
 // Close finishes writing the blob file.
 func (w *FileWriter) Close() (FileWriterStats, error) {
 	if w.w == nil {
@@ -317,6 +330,7 @@ func (w *FileWriter) Close() (FileWriterStats, error) {
 	w.writeQueue.ch.Close()
 	w.writeQueue.wg.Wait()
 
+	finished := false // Finish was called: no Abort after it
 	err := func() error {
 		if w.writeQueue.err != nil {
 			return w.writeQueue.err
@@ -363,11 +377,14 @@ func (w *FileWriter) Close() (FileWriterStats, error) {
 			return err
 		}
 		w.stats.FileLen += uint64(len(footerBuf))
+		finished = true
 		return w.w.Finish()
 	}()
 	if err != nil {
 		w.err = err
-		w.w.Abort()
+		if !finished || !dstbugs.Fix("blob-abort-after-finish") {
+			w.w.Abort()
+		}
 		w.w = nil
 		return FileWriterStats{}, err
 	}
