@@ -399,6 +399,7 @@ imports('file_cache.go', DST, DW)
 sub('open.go', 'opts.FileCache = NewFileCache(opts.Experimental.FileCacheShards, fileCacheSize)', 'opts.FileCache = newFileCache(opts.World, opts.Experimental.FileCacheShards, fileCacheSize)')
 
 # Tests calling constructors that now take a World: the real one.
+import os
 def resub(path, pattern, repl):
     t = open(path).read()
     u, n = re.subn(pattern, repl, t)
