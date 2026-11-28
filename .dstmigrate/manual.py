@@ -973,6 +973,27 @@ sub('checkpoint.go', '''	f, err := fs.Open(srcPath)
 		defer f.Close()
 	}
 	b, err := io.ReadAll(f)''')
+# F8 excise-blob-refs-within-original (#5064): an excise splits a table
+# into virtual tables either side of the span and scales each blob
+# reference by its table's share of the original's size, but the two sizes
+# are estimated separately and can add up to more than the whole: the live
+# tables then reference more blob values than the live blob files hold
+# (BlobFiles.ReferencedValueSize > ValueSize, a negative unreferenced
+# size). Candidate fix: when they do, scale both by their sum instead.
+sub('excise.go', '''			rightTable = nil
+		}
+	}
+	return leftTable, rightTable, nil''', '''			rightTable = nil
+		}
+	}
+	if dstbugs.Fix("excise-blob-refs-within-original") && leftTable != nil && rightTable != nil {
+		if sum := leftTable.Size + rightTable.Size; sum > m.Size {
+			determineExcisedTableBlobReferences(m.BlobReferences, sum, leftTable, d.FormatMajorVersion())
+			determineExcisedTableBlobReferences(m.BlobReferences, sum, rightTable, d.FormatMajorVersion())
+		}
+	}
+	return leftTable, rightTable, nil''')
+imports('excise.go', DB_)
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {

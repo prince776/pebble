@@ -924,6 +924,10 @@ func w1(h *dsttest.Harness) {
 			h.Failf("C10: CheckLevels after Open: %v", err)
 			return
 		}
+		if err := w1Metrics(d); err != nil {
+			h.Failf("after Open: %v", err)
+			return
+		}
 		got, seq, err := readAll(d, m)
 		for attempt := 0; diskErr(err) && (h.Phase() == dsttest.Faulty || attempt < 50); attempt++ {
 			h.Sometimes("read after Open failed with a disk error")
@@ -1106,7 +1110,7 @@ func w1CheckCkpt(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machin
 		}
 	}
 	if len(at) == 0 || at[len(at)-1] < ck.floor {
-		return fmt.Errorf("C6 (strict, the contract from checkpoint.go's doc comment): checkpoint %s holds %s, which is no single prefix of the commit sequence at least to %d, ingests included (a crash's rule explains it: the batches below %d plus the acknowledged ingests)",
+		return fmt.Errorf("C6: strict (contract from checkpoint.go's doc comment): checkpoint %s holds %s, which is no single prefix of the commit sequence at least to %d, ingests included (a crash's rule explains it: the batches below %d plus the acknowledged ingests)",
 			ck.dir, m.describe(got), ck.floor, matches[len(matches)-1].s)
 	}
 	return nil
@@ -1477,6 +1481,11 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				life.RUnlock()
 			case x < 8 && reopen:
 				life.Lock()
+				if err := w1Metrics(cur); err != nil {
+					fail("before a clean close: %v", err)
+					life.Unlock()
+					return
+				}
 				running := len(pebbleGoroutines(mach))
 				closeErr := cur.Close()
 				if closeErr != nil && !diskErr(closeErr) {
@@ -1648,6 +1657,9 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	}
 	if err := d.CheckLevels(nil); err != nil {
 		return fmt.Errorf("C10: quiet run: CheckLevels: %v", err)
+	}
+	if err := w1Metrics(d); err != nil {
+		return fmt.Errorf("quiet run: %v", err)
 	}
 	running := len(pebbleGoroutines(mach))
 	if err := d.Close(); err != nil {
