@@ -10,7 +10,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -26,6 +25,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable/rowblk"
 	"github.com/cockroachdb/pebble/sstable/valblk"
 	"github.com/cockroachdb/pebble/sstable/virtual"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 var errReaderClosed = errors.New("pebble/table: reader is closed")
@@ -476,7 +476,7 @@ func (r *Reader) readTieringHistogramBlock(
 
 // metaBufferPools is a sync pool of BufferPools used exclusively when opening a
 // table and loading its meta blocks.
-var metaBufferPools = sync.Pool{
+var metaBufferPools = dst.Pool{
 	New: func() any {
 		bp := new(block.BufferPool)
 		// New pools are initialized with a capacity of 3 to accommodate the
@@ -587,7 +587,7 @@ func decodePropertiesBlock(tableFormat TableFormat, blockData []byte) (Propertie
 	return props, nil
 }
 
-var propertiesBlockBufPools = sync.Pool{
+var propertiesBlockBufPools = dst.Pool{
 	New: func() any {
 		bp := new(block.BufferPool)
 		// New pools are initialized with a capacity of 2 to accommodate

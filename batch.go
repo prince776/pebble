@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"sort"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -439,7 +438,7 @@ type BatchCommitStats struct {
 var _ Reader = (*Batch)(nil)
 var _ Writer = (*Batch)(nil)
 
-var batchPool = sync.Pool{
+var batchPool = dst.Pool{
 	New: func() interface{} {
 		return &Batch{}
 	},
@@ -450,7 +449,7 @@ type indexedBatch struct {
 	index batchskl.Skiplist
 }
 
-var indexedBatchPool = sync.Pool{
+var indexedBatchPool = dst.Pool{
 	New: func() interface{} {
 		return &indexedBatch{}
 	},

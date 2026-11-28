@@ -8,7 +8,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -17,6 +16,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/treesteps"
 	"github.com/cockroachdb/pebble/sstable/blob"
 	"github.com/cockroachdb/pebble/sstable/block"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // Get gets the value for the given key. It returns ErrNotFound if the DB does
@@ -52,7 +52,7 @@ func (g *getIterAlloc) Close() error {
 	return err
 }
 
-var getIterAllocPool = sync.Pool{
+var getIterAllocPool = dst.Pool{
 	New: func() interface{} {
 		return &getIterAlloc{}
 	},

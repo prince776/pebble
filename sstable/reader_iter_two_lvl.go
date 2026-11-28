@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/crlib/crstrings"
@@ -18,6 +17,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/treesteps"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/sstable/valblk"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 type twoLevelIterator[I any, PI indexBlockIterator[I], D any, PD dataBlockIterator[D]] struct {
@@ -27,7 +27,7 @@ type twoLevelIterator[I any, PI indexBlockIterator[I], D any, PD dataBlockIterat
 	// iterator should be returned on Close. Because the iterator is
 	// parameterized by the type of the data block iterator, pools must be
 	// specific to the type of the data block iterator.
-	pool *sync.Pool
+	pool *dst.Pool
 
 	// useFilterBlock controls whether we consult the bloom filter in the
 	// twoLevelIterator code. Note that secondLevel.useFilterBlock is always

@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/crlib/crstrings"
@@ -20,6 +19,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable/block"
 	"github.com/cockroachdb/pebble/sstable/valblk"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // singleLevelIterator iterates over an entire table of data. To seek for a given
@@ -197,7 +197,7 @@ type singleLevelIterator[I any, PI indexBlockIterator[I], D any, PD dataBlockIte
 	//
 	// If the iterator is embedded within a twoLevelIterator, pool is nil and
 	// the twoLevelIterator.pool field may be non-nil.
-	pool *sync.Pool
+	pool *dst.Pool
 
 	// NOTE: any new fields should be added above the clearForResetBoundary field,
 	// unless they need to be retained when resetting the iterator.

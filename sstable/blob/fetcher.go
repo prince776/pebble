@@ -7,7 +7,6 @@ package blob
 import (
 	"context"
 	"slices"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -15,6 +14,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable/block"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // A ValueReader is an interface defined over a file that can be used to read
@@ -57,7 +57,7 @@ func SuggestedCachedReaders(readAmp int) int {
 // []cachedReaders. Recycling is done explicitly via a pool, rather than
 // retaining a recycled iterator's pool, because not all iterators need to
 // retrieve separated values.
-var cachedReaderPool sync.Pool = sync.Pool{
+var cachedReaderPool dst.Pool = dst.Pool{
 	New: func() interface{} {
 		return &cachedReaderSet{}
 	},

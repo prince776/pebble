@@ -11,7 +11,6 @@ import (
 	"hash/crc32"
 	"io"
 	"runtime/pprof"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -544,7 +543,7 @@ const initialAllocatedBlocksCap = 32
 // blockPool pools *blocks to avoid allocations. Blocks are only added to the
 // Pool when a LogWriter is closed. Before that, free blocks are maintained
 // within a LogWriter's own internal free list `w.free.blocks`.
-var blockPool = sync.Pool{
+var blockPool = dst.Pool{
 	New: func() any { return &block{} },
 }
 

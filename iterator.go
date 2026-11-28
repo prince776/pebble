@@ -11,7 +11,6 @@ import (
 	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"io"
 	"slices"
-	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -28,6 +27,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/treesteps"
 	"github.com/cockroachdb/pebble/sstable/blob"
 	"github.com/cockroachdb/redact"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // iterPos describes the state of the internal iterator, in terms of whether it
@@ -457,7 +457,7 @@ func (b *rangeKeyBuffers) PrepareForReuse() {
 	b.internal.PrepareForReuse()
 }
 
-var iterRangeKeyStateAllocPool = sync.Pool{
+var iterRangeKeyStateAllocPool = dst.Pool{
 	New: func() interface{} {
 		return &iteratorRangeKeyState{}
 	},

@@ -11,7 +11,6 @@ import (
 	"io"
 	"reflect"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -1029,7 +1028,7 @@ func newIterAlloc() *iterAlloc {
 	return buf
 }
 
-var iterAllocPool = sync.Pool{
+var iterAllocPool = dst.Pool{
 	New: func() interface{} {
 		return &iterAlloc{}
 	},

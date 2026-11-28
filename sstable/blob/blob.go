@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"github.com/cockroachdb/pebble/internal/dstworld"
-	"sync"
 
 	"github.com/cockroachdb/crlib/crhumanize"
 	"github.com/cockroachdb/errors"
@@ -190,7 +189,7 @@ func NewFileWriter(fn base.DiskFileNum, w objstorage.Writable, opts FileWriterOp
 	return fw
 }
 
-var writerPool = sync.Pool{
+var writerPool = dst.Pool{
 	New: func() interface{} { return &FileWriter{} },
 }
 

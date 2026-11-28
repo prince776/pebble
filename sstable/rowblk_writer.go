@@ -12,7 +12,6 @@ import (
 	"github.com/cockroachdb/pebble/internal/dstworld"
 	"math"
 	"slices"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -305,7 +304,7 @@ func (i *indexBlockBuf) clear() {
 	i.restartInterval = 0
 }
 
-var indexBlockBufPool = sync.Pool{
+var indexBlockBufPool = dst.Pool{
 	New: func() interface{} {
 		return &indexBlockBuf{}
 	},
@@ -395,7 +394,7 @@ func (d *dataBlockEstimates) addInflightDataBlock(size int) {
 	d.estimate.addInflight(size)
 }
 
-var writeTaskPool = sync.Pool{
+var writeTaskPool = dst.Pool{
 	New: func() interface{} {
 		return &writeTask{}
 	},
@@ -467,7 +466,7 @@ func (d *dataBlockBuf) clear() {
 	d.sepScratch = d.sepScratch[:0]
 }
 
-var dataBlockBufPool = sync.Pool{
+var dataBlockBufPool = dst.Pool{
 	New: func() interface{} {
 		return &dataBlockBuf{}
 	},

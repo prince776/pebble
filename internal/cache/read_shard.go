@@ -6,7 +6,6 @@ package cache
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -159,7 +158,7 @@ type readEntry struct {
 	refCount int32
 }
 
-var readEntryPool = sync.Pool{
+var readEntryPool = dst.Pool{
 	New: func() interface{} {
 		return &readEntry{}
 	},

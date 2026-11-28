@@ -685,21 +685,14 @@ sub('options.go', '''	if o == nil {
 	n := *o''')
 
 # evictFile's runtime.Gosched is a fairness yield in a loop that makes
-# its own progress, not a spin-wait; dstmigrate's World.Yield waits for
-# another goroutine's step or a timer, so alone it stalls (seed 365's C8
-# hang). The shard mutex's Lock and Unlock are scheduling points already.
-sub('internal/cache/clockpro.go', '''	for c.evictFileRun(fkey) {
-		// Sched switch to give another goroutine an opportunity to acquire the
-		// shard mutex.
-		dstworld.Or(c.world).Yield()
-	}''', '''	for c.evictFileRun(fkey) {
-		// Sched switch to give another goroutine an opportunity to acquire the
-		// shard mutex. (In a simulation, evictFileRun's Lock and Unlock are
-		// scheduling points: World.Yield would wait for another goroutine.)
-		if !c.world.Simulated() {
-			dstworld.Or(c.world).Yield()
-		}
-	}''')
+# its own progress, not a spin-wait: World.Gosched, not dstmigrate's
+# World.Yield (which waits for another goroutine's step or a timer, and
+# alone stalled seed 365's quiet run until the end of the run).
+sub('internal/cache/clockpro.go', '''		dstworld.Or(c.world).Yield()
+	}
+}''', '''		dstworld.Or(c.world).Gosched()
+	}
+}''')
 
 # ---- planted bugs (dstbugs.Bug; off unless built with dstbugs; DST.md) ----
 DB_ = 'github.com/cockroachdb/pebble/internal/dstbugs'

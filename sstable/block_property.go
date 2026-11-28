@@ -7,12 +7,12 @@ package sstable
 import (
 	"encoding/binary"
 	"math"
-	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/invariants"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // Block properties are an optional user-facing feature that can be used to
@@ -676,7 +676,7 @@ type BlockPropertiesFilterer struct {
 	syntheticSuffix SyntheticSuffix
 }
 
-var blockPropertiesFiltererPool = sync.Pool{
+var blockPropertiesFiltererPool = dst.Pool{
 	New: func() interface{} {
 		return &BlockPropertiesFilterer{}
 	},

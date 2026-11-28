@@ -9,12 +9,12 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const fileMaxReadaheadSize = 256 * 1024 /* 256KB */
@@ -106,7 +106,7 @@ type vfsReadHandle struct {
 
 var _ objstorage.ReadHandle = (*vfsReadHandle)(nil)
 
-var readHandlePool = sync.Pool{
+var readHandlePool = dst.Pool{
 	New: func() interface{} {
 		i := &vfsReadHandle{}
 		if invariants.UseFinalizers {

@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/cockroachdb/pebble/internal/buildtags"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/internal/manual"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 type entryType int8
@@ -208,7 +208,7 @@ func entryAllocFree(e *entry) {
 	entryAllocPool.Put(a)
 }
 
-var entryAllocPool = sync.Pool{
+var entryAllocPool = dst.Pool{
 	New: func() interface{} {
 		return newEntryAllocCache()
 	},

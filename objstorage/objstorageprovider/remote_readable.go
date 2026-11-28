@@ -7,12 +7,12 @@ package objstorageprovider
 import (
 	"context"
 	"io"
-	"sync"
 
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/objstorage"
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider/sharedcache"
 	"github.com/cockroachdb/pebble/objstorage/remote"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // NewRemoteReadable creates an objstorage.Readable out of a remote.ObjectReader.
@@ -173,7 +173,7 @@ type remoteReadHandle struct {
 
 var _ objstorage.ReadHandle = (*remoteReadHandle)(nil)
 
-var remoteReadHandlePool = sync.Pool{
+var remoteReadHandlePool = dst.Pool{
 	New: func() interface{} {
 		return &remoteReadHandle{}
 	},

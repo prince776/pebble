@@ -7,7 +7,6 @@ package pebble
 import (
 	"context"
 	"slices"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -22,6 +21,7 @@ import (
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/cockroachdb/pebble/sstable/blob"
 	"github.com/cockroachdb/pebble/sstable/block"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 const (
@@ -1376,7 +1376,7 @@ type scanInternalIterAlloc struct {
 	scanIter  scanInternalIterator
 }
 
-var scanInternalIteratorIterAllocPool = sync.Pool{
+var scanInternalIteratorIterAllocPool = dst.Pool{
 	New: func() interface{} {
 		return &scanInternalIterAlloc{}
 	},

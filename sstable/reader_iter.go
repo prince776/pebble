@@ -7,13 +7,13 @@ package sstable
 import (
 	"fmt"
 	"os"
-	"sync"
 
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/invariants"
 	"github.com/cockroachdb/pebble/sstable/blockiter"
 	"github.com/cockroachdb/pebble/sstable/colblk"
 	"github.com/cockroachdb/pebble/sstable/rowblk"
+	"github.com/prince776/go-dst-kit/dst"
 )
 
 // dataBlockIterator extends the blockiter.Data interface with a constraint
@@ -149,14 +149,14 @@ type (
 )
 
 var (
-	singleLevelIterRowBlockPool    sync.Pool // *singleLevelIteratorRowBlocks
-	twoLevelIterRowBlockPool       sync.Pool // *twoLevelIteratorRowBlocks
-	singleLevelIterColumnBlockPool sync.Pool // *singleLevelIteratorColumnBlocks
-	twoLevelIterColumnBlockPool    sync.Pool // *twoLevelIteratorColumnBlocks
+	singleLevelIterRowBlockPool    dst.Pool // *singleLevelIteratorRowBlocks
+	twoLevelIterRowBlockPool       dst.Pool // *twoLevelIteratorRowBlocks
+	singleLevelIterColumnBlockPool dst.Pool // *singleLevelIteratorColumnBlocks
+	twoLevelIterColumnBlockPool    dst.Pool // *twoLevelIteratorColumnBlocks
 )
 
 func init() {
-	singleLevelIterRowBlockPool = sync.Pool{
+	singleLevelIterRowBlockPool = dst.Pool{
 		New: func() interface{} {
 			i := &singleLevelIteratorRowBlocks{pool: &singleLevelIterRowBlockPool}
 			if invariants.UseFinalizers {
@@ -165,7 +165,7 @@ func init() {
 			return i
 		},
 	}
-	twoLevelIterRowBlockPool = sync.Pool{
+	twoLevelIterRowBlockPool = dst.Pool{
 		New: func() interface{} {
 			i := &twoLevelIteratorRowBlocks{pool: &twoLevelIterRowBlockPool}
 			if invariants.UseFinalizers {
@@ -174,7 +174,7 @@ func init() {
 			return i
 		},
 	}
-	singleLevelIterColumnBlockPool = sync.Pool{
+	singleLevelIterColumnBlockPool = dst.Pool{
 		New: func() interface{} {
 			i := &singleLevelIteratorColumnBlocks{
 				pool: &singleLevelIterColumnBlockPool,
@@ -185,7 +185,7 @@ func init() {
 			return i
 		},
 	}
-	twoLevelIterColumnBlockPool = sync.Pool{
+	twoLevelIterColumnBlockPool = dst.Pool{
 		New: func() interface{} {
 			i := &twoLevelIteratorColumnBlocks{
 				pool: &twoLevelIterColumnBlockPool,

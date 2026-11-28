@@ -7,7 +7,6 @@ package sstable
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 
 	"github.com/cockroachdb/pebble/internal/base"
@@ -16,6 +15,7 @@ import (
 	"github.com/cockroachdb/pebble/objstorage/objstorageprovider"
 	"github.com/cockroachdb/pebble/sstable/tablefilters/bloom"
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/stretchr/testify/require"
 )
 
@@ -408,7 +408,7 @@ func BenchmarkTwoLevelLazyLoadingIteratorReuse(b *testing.B) {
 	defer reader.Close()
 
 	// Create a pool for testing reuse
-	var pool sync.Pool
+	var pool dst.Pool
 	pool.New = func() interface{} {
 		return &twoLevelIteratorRowBlocks{pool: &pool}
 	}
