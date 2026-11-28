@@ -672,6 +672,21 @@ F4 fix, only seed 93 fails.
   - Not covered: a regular snapshot taken before an excise and read
     after it can lose the excised data. That is what EFOS is for, and
     W1 doesn't mix snapshots with excise.
+- **F6 (no fix yet): a checkpoint taken before the first version edit
+  has an empty MANIFEST.** After Open loads a MANIFEST, `vs.manifest` (the
+  writer) stays nil until the next version edit. Checkpoint copies
+  `manifest.Size()` bytes of it, which is 0 on a nil writer. The
+  checkpoint then fails to open: "malformed manifest file
+  MANIFEST-000001".
+  - Seed 2863: the first Open fails on a sync EIO and W1 retries it.
+    The retry finds nothing to replay, so no version edit follows. The
+    first checkpoint then copies an empty MANIFEST, and C6 fails at the
+    next boot. It is likely, but not confirmed, that the failed Open
+    left a MANIFEST and marker but no WAL.
+  - A real-filesystem test fails on the base tree and on upstream
+    master f546ea14: open, close, delete the WALs, reopen, write, then
+    checkpoint.
+  - This is upstream's open issue #6254 (see 14).
 
 ## 12. Checkpoint 4: baseline sweeps, every failure classified
 
@@ -684,7 +699,7 @@ the machine pushed the load average to 110–157 near the end.
 | F1–F4 fixes, 3000 seeds (first F4 fix) | 404, 631, 638: C8 | the F4 candidate fix itself (a forced MANIFEST rotation inside Open); reworked |
 | F1–F4 (reworked), 3000 seeds | 6 nondeterministic (67, 402, 405, 1589, 2160, 2166); 365: C8; 402: C4 | library: process-global sync.Pools carry dirty objects across seeds (fixed by `dst.Pool`); library: `runtime.Gosched` mapped to `World.Yield` in the cache's evictFile, a fairness loop (fixed by `World.Gosched`); F5 |
 | After dst.Pool and Gosched, 3000 seeds | 402, 1951: C4; 690: watchdog | F5 (both pass with its fix); environment (the real-time watchdog under load; passes alone, in a new process and in two in-process sweeps of 600–749) |
-| All five fixes, 3000 seeds (final; load average 20–72) | 2863: C6, a checkpoint whose MANIFEST is malformed | the F4 candidate fix again: the seed passes with no fixes and with any single fix but F4's. To refine in checkpoint 5. |
+| All five fixes, 3000 seeds (final; load average 20–72) | 2863: C6, a checkpoint whose MANIFEST is malformed | F6 (11.1), a Pebble bug. It shows only with the F4 fix on, because that fix changes the schedule, not because it causes the bug. A diagnostic patch (Checkpoint stats the MANIFEST when the writer is nil) makes the seed pass with all five fixes. I first blamed the F4 fix, wrongly. |
 
 What the sweeps found:
 
@@ -707,6 +722,80 @@ What the sweeps found:
 
 **Final state.** TestDSTPlants passes in full with the five fixes on:
 every plant is caught by its checks, and the plant-free sweep passes.
-In the final 3000 seeds the only failure is seed 2863. It fails only
-with the F4 candidate fix, so it is the fix's problem, not Pebble's, and
-it is open for checkpoint 5. Then the benchmark comparison.
+In the final 3000 seeds the only failure is seed 2863, which is F6.
+
+## 13. The blind benchmark (released after checkpoint 4 was frozen at ac86b49d)
+
+The coordinator chose these from Pebble's history after 4b082f41 and its
+issues before my work started. I read them only after the results above
+were committed. The benchmark is a floor.
+
+| Item | What | Class | Why |
+|---|---|---|---|
+| 79b311b8 | atomicfs: marker made before the new MANIFEST is durable | out of the fault model | simfs keeps directory changes in one ordered journal, so a crash keeps a prefix of them. A marker can't survive without the MANIFEST created before it. Catching this needs unordered metadata in simfs, which would be a library proposal. |
+| 15b500fb | checkpoint: the same, for the checkpoint MANIFEST | out of the fault model | the same model limit. W1 does take checkpoints and crash after them. |
+| d9a912e8 | remoteobjcat: the same, for the remote catalog | out of the fault model | no remote storage is configured, and it has the same model limit |
+| d40d2414 | record: syncedOffset advanced only with a WAL histogram | not applicable | `Open` always sets `PrimaryFileOpHistogram` (open.go:310–314), so every DB W1 opens advances syncedOffset. The bug needs a bare `record.LogWriter`. |
+| 4e40d1dc | vfs: disk_full SyncData/SyncTo, errorfs, memfs | not applicable | W1 uses none of these wrappers; it runs on simfs. |
+| 47a8eb6e | wrong excise seqnum passed to ingestApply | reachable, not hit | W1 runs IngestAndExcise. The effects are a wrong seqnum in the MANIFEST's ExciseBoundsRecord, which no W1 check reads, and an EFOS-scan panic. W1 never creates an EFOS. It needs EFOS in the workload plus a check on excise records. It is separate from F5: F5's test still fails on master, which carries this fix. |
+| #6229 (open) | WAL failover: recordQueue.push zeroes its own entry, so a synced commit hangs | reachable, not hit | W1 never configures WAL failover. It needs a secondary WAL dir. |
+| #6139 (open) | a failing flush retries about 10^5 times a second with no backoff | mechanism seen, not identified | 11 notes that DB.flush "retries without backoff (its TODO)" and made a million attempts in zero time on a full disk. I treated that as a cost problem and charged 1 ms per failed disk operation, which hid it. A liveness check that bounds the retries per simulated second would have flagged it. |
+| #5064 (open) | negative unreferenced value size (metrics) | reachable, not hit | W1 separates values (large=0.05/0.2), but it checks no metrics. It needs a metrics invariant at each boot or close. The issue holds only a graph, so the mechanism is unknown. |
+| #4560 (closed) | MANIFEST corruption undetected | out of the fault model | needs bit rot in synced data |
+| fde0deb1 | rowblk IsLowerBound with a synthetic suffix | reachable, not hit | needs external ingest with suffix replacement and a model-checking read workload. W1 has neither. |
+| 4d308359 | iterv2 TrySeekUsingNext in the batch-refresh path | not applicable | merging_iter_v2.go doesn't exist at the base |
+| 521683ee | colblk KeySeeker equalPrefix | not a bug at the base | the commit says the only caller passes a bare prefix, which can't trigger it |
+
+**Counts, out of 13:**
+- found by the baseline: 0;
+- mechanism seen but not identified: 1 (#6139);
+- reachable but not hit: 4;
+- out of the fault model: 4;
+- not applicable or not a bug: 4.
+
+Taken plainly, the baseline found none of the benchmark. Its own
+findings, F1–F6, are all outside the list.
+
+What would have reached more:
+- a liveness check on retry rates (#6139);
+- an unordered-metadata mode in simfs (the three marker commits);
+- EFOS and WAL failover in the workload (47a8eb6e, #6229);
+- a metrics check (#5064).
+
+## 14. Pebble's open issues compared with the findings (Prince's request)
+
+Read-only, with `gh`, on 2026-11-28, against upstream master f546ea14.
+
+**Each finding:**
+
+| Finding | Upstream | State on master f546ea14 |
+|---|---|---|
+| F1 blob Abort after a failed Finish | no issue found, open or closed | sstable/blob/blob.go unchanged since the base |
+| F2 CheckLevels ignores iter.Error | none found | gatherBlobHandles still never checks Error() |
+| F3 a failed blob rewrite leaks its FileRewriter | none found | blob_rewrite.go unchanged |
+| F4 Open deletes on the word of an unsynced MANIFEST | none found | recovery.go still removes obsolete WALs at Open (its only change adds a legacy-format check) |
+| F5 IngestAndExcise isn't atomic to readers | none open. The closed #6085 is the same apply-before-publish window in ingest with a different symptom: a compaction elides a version that a snapshot at N needs. It was fixed by #5982. | TestIngestAndExciseIsAtomicToReaders still fails on master (real FS) |
+| F6 empty checkpoint MANIFEST before the first version edit | **open #6254** (2026-11-14), the same error text | the real-FS test fails on master. The simulation adds a trigger: an Open retried after a disk error. |
+
+**Other open issues against this harness:**
+- **#6255**, checkpoint WAL copying drops a NoSync batch but keeps a later
+  ingest. This is reachable: W1 mixes NoSync batches, ingests, and
+  checkpoints without WithFlushedWAL. But C6 accepts the result. It
+  judges a checkpoint like a recovery: batches below a boundary plus
+  every acknowledged ingest. Catching it needs C6 to require that a
+  checkpoint holding an ingest also holds every batch sequenced before
+  it. Pebble documents that promise only with WithFlushedWAL.
+- **#6268** (recyclable chunks after a format ratchet) and **#6267**
+  (pending blocks left out of syncedOffset): out of the fault model.
+  Both need corruption of synced WAL bytes.
+- **#6229, #6173 and #5330**: WAL failover, which W1 doesn't configure.
+- **#6197**, an fd leak in copyCheckpointOptions on an io.Copy error:
+  reachable through a read EIO during a checkpoint, but nothing checks
+  open files. A generic simfs open-handle count would catch it.
+- **#6203**, a discarded Close error: out of the fault model, because
+  simfs never fails a Close.
+- **#6139**: seen, not identified (13).
+- **#6175 and #5726**, hardware or platform corruption: out of the fault
+  model.
+- **#6168, #6074 and #6075**: features W1 doesn't use
+  (DeletableValueMerger, external ingest, tool/lsm).
