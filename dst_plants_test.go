@@ -45,6 +45,7 @@ var w1Plants = []plant{
 	{"blob-liveness-size", []string{"C10"}, 50, "sstables record a wrong size for their live blob values: invisible to reads"},
 	{"fatalf-on-read-eio", []string{"C11"}, 200, "a read error in table stats stops the process"},
 	{"checkpoint-wal-unflushed", []string{"C6"}, 300, "a checkpoint's WAL copy stops short of its sequence number while its MANIFEST keeps later ingests (#6255's shape)"},
+	{"checkpoint-leaks-options-file", []string{"C13"}, 200, "a checkpoint leaves the OPTIONS file it copied open (#6197's shape)"},
 	{"background-no-backoff", []string{"C12"}, 200, "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 

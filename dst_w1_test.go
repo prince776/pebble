@@ -985,7 +985,7 @@ func w1(h *dsttest.Harness) {
 				h.Failf("close after the final power loss: %v", err)
 				return
 			}
-			if err := w1Closed(h, w, mach, running, "close after the final power loss"); err != nil {
+			if err := w1Closed(h, w, mach, running, "close after the final power loss", d); err != nil {
 				h.Failf("%v", err)
 				return
 			}
@@ -1032,17 +1032,27 @@ func pebbleGoroutines(mach *dsttest.Machine) []string {
 // w1Closed checks that the database just closed, the machine's only one,
 // left none of its goroutines running (C9): they must all have returned
 // within 1s. running is how many there were before the Close.
-func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, running int, what string) error {
+// It also checks C13, if d is the DB that Close returned nil for: no file
+// it opened is still open (Close releases everything, an implicit
+// contract), within the same 1s.
+func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, running int, what string, d *DB) error {
 	if running > 0 {
 		h.Sometimes("closed with Pebble goroutines running")
 	}
+	var fs *w1FS
+	if d != nil {
+		fs, _ = d.opts.FS.(*w1FS)
+	}
 	for range 100 {
-		if len(pebbleGoroutines(mach)) == 0 {
+		if len(pebbleGoroutines(mach)) == 0 && (fs == nil || len(fs.openFiles()) == 0) {
 			return nil
 		}
 		w.Sleep(10 * time.Millisecond)
 	}
-	return fmt.Errorf("C9: %s: goroutines still running 1s after Close: %v", what, pebbleGoroutines(mach))
+	if g := pebbleGoroutines(mach); len(g) > 0 {
+		return fmt.Errorf("C9: %s: goroutines still running 1s after Close: %v", what, g)
+	}
+	return fmt.Errorf("C13: %s: files still open 1s after Close: %v", what, fs.openFiles())
 }
 
 // w1CheckCkpt opens checkpoint ck and checks it holds a prefix of its
@@ -1474,7 +1484,11 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 					life.Unlock()
 					return
 				}
-				if err := w1Closed(h, w, mach, running, "clean close"); err != nil {
+				closed := cur
+				if closeErr != nil {
+					closed = nil // a failed Close: C13 doesn't apply
+				}
+				if err := w1Closed(h, w, mach, running, "clean close", closed); err != nil {
 					fail("%v", err)
 					life.Unlock()
 					return
@@ -1639,7 +1653,7 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	if err := d.Close(); err != nil {
 		return fmt.Errorf("C8: quiet run: close: %v", err)
 	}
-	if err := w1Closed(h, w, mach, running, "quiet run, close"); err != nil {
+	if err := w1Closed(h, w, mach, running, "quiet run, close", d); err != nil {
 		return err
 	}
 	d2, err := Open("db", c.options(w, h, mach, nil))

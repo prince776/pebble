@@ -958,6 +958,21 @@ sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
 	}
 	for _, log := range allLogicalLogs {
 		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{''')
+# C13 checkpoint-leaks-options-file: copyCheckpointOptions doesn't close
+# the OPTIONS file it read (the shape of #6197, on the common path).
+sub('checkpoint.go', '''	f, err := fs.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)''', '''	f, err := fs.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	if !dstbugs.Bug("checkpoint-leaks-options-file") {
+		defer f.Close()
+	}
+	b, err := io.ReadAll(f)''')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
