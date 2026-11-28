@@ -5,6 +5,7 @@
 package pebble
 
 import (
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -215,6 +216,12 @@ func (vs *versionSet) initNewDB(
 	if err == nil {
 		if err = vs.manifestFile.Sync(); err != nil {
 			vs.opts.Logger.Fatalf("MANIFEST sync failed: %v", err)
+		}
+	}
+	if err == nil && dstbugs.Fix("manifest-durable-before-marker") {
+		// Upstream 79b311b8: make the MANIFEST durable before the marker.
+		if err = vs.manifestMarker.SyncDir(); err != nil {
+			vs.opts.Logger.Fatalf("MANIFEST directory sync failed: %v", err)
 		}
 	}
 	if err == nil {
@@ -493,6 +500,12 @@ func (vs *versionSet) UpdateVersionLocked(
 					Err:     err,
 				})
 				return errors.Wrap(err, "MANIFEST create failed")
+			}
+			if dstbugs.Fix("manifest-durable-before-marker") {
+				// Upstream 79b311b8: make the MANIFEST durable before the marker.
+				if err := vs.manifestMarker.SyncDir(); err != nil {
+					return errors.Wrap(err, "MANIFEST directory sync failed")
+				}
 			}
 		}
 

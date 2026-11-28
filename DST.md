@@ -816,6 +816,35 @@ F4 fix, only seed 93 fails.
     reads Metrics. ZombieCount is -1.
   - The code is the same on master.
   - Candidate fix: subtract only the queue's memtables.
+- **F13 `manifest-durable-before-marker` and
+  `checkpoint-manifest-durable-before-marker` (#5825; fixed upstream
+  after the base by 79b311b8 and 15b500fb, both benchmark items).** Found
+  by step 2's first library piece, unordered directory changes
+  (go-dst-kit 3b28e8c).
+  - Mechanism. Rotating the MANIFEST creates it, then creates the marker
+    that names it. One directory sync, in Marker.Move, makes both
+    durable. A disk that keeps directory changes per name can keep the
+    marker and drop the MANIFEST. Open then fails with "could not open
+    manifest file ... file does not exist" (C3), and a checkpoint fails
+    the same way (C6).
+  - Seeds, all from the plant run on 3b28e8c:
+    - seed 107 under replay-past-corruption and seed 177 under
+      flush-stops-retrying fail C3. In seed 107 the last crash lost a
+      single change, "create db/MANIFEST-000041".
+    - seed 3 under replay-past-corruption fails C6
+      ("ckpt-6/MANIFEST-000222: file does not exist"). C6 is one of that
+      plant's checks, so the run counted it as a catch, but the plant
+      didn't cause it.
+  - The fixes are upstream's, ported behind the two switches: a
+    directory sync between the MANIFEST's create and the marker's. With
+    both on, all three seeds pass. Both are on in the plant sweeps.
+  - No real-FS test. A real disk can't be made to drop one directory
+    change and keep a later one on demand, so the seeds are the
+    reproduction.
+  - How often. A 300-seed sweep with all the other fixes on never hit
+    it. It shows up in about 3 of the plant run's 2,650 seeds (16.7% of
+    seeds draw unordered directories), so the rescore's 3,000 seeds
+    should reach it.
 
 F7, F8, F9 and F11 come from checks designed after the benchmark and
 the open issues were released (C12, C14, strict C6, C13). F10 was found
@@ -894,6 +923,11 @@ What would have reached more:
 - an unordered-metadata mode in simfs (the three marker commits);
 - EFOS and WAL failover in the workload (47a8eb6e, #6229);
 - a metrics check (#5064).
+
+**Update (step 2, go-dst-kit 3b28e8c):** with unordered directory
+changes in simfs, the sweeps now reach 79b311b8 and 15b500fb (F13, in
+11.1). d9a912e8 still needs remote storage. The score above is the
+frozen baseline's; the rescore (step 4) counts again.
 
 ## 14. Pebble's open issues compared with the findings (Prince's request)
 

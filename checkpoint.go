@@ -634,6 +634,12 @@ func (d *DB) writeCheckpointManifest(
 	if err != nil {
 		return err
 	}
+	if dstbugs.Fix("checkpoint-manifest-durable-before-marker") {
+		// Upstream 15b500fb: make the MANIFEST durable before the marker.
+		if err := manifestMarker.SyncDir(); err != nil {
+			return err
+		}
+	}
 	if err := manifestMarker.Move(base.MakeFilename(base.FileTypeManifest, manifestFileNum)); err != nil {
 		return err
 	}
