@@ -420,6 +420,8 @@ type DB struct {
 			cond dst.Cond
 			// True when a flush is in progress.
 			flushing bool
+			// Consecutive failed flushes (the background-backoff fix).
+			dstFlushErrs int
 			// The number of ongoing non-download compactions.
 			compactingCount int
 			// The number of calls to compact that have not yet finished. This is different

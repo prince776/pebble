@@ -1496,6 +1496,15 @@ func (d *DB) flush() {
 			if dstbugs.Bug("flush-stops-retrying") {
 				return // flushing stays set: no flush is scheduled again
 			}
+			if dstbugs.Fix("background-backoff") && !dstbugs.Bug("background-no-backoff") {
+				d.mu.compact.dstFlushErrs++
+				delay := min(time.Second, time.Millisecond<<min(d.mu.compact.dstFlushErrs-1, 10))
+				d.mu.Unlock()
+				dstworld.Or(d.opts.World).Sleep(delay)
+				d.mu.Lock()
+			}
+		} else {
+			d.mu.compact.dstFlushErrs = 0
 		}
 		d.mu.compact.flushing = false
 		d.mu.compact.noOngoingFlushStartTime = dstworld.NowMono(d.opts.World)

@@ -18,7 +18,7 @@ import (
 
 // knownFixes are the candidate fixes for findings so far (DST.md): the
 // plant sweeps run with them on, so that a failure is the plant's.
-const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest"
+const knownFixes = "blob-abort-after-finish,checklevels-iter-error,blob-rewrite-abort,open-trusts-unsynced-manifest,excise-wait-for-publish,checkpoint-empty-manifest,background-backoff"
 
 // A plant is a bug planted behind dstbugs.Bug, and the checks that must
 // catch it: its sweep must fail, and every failure must name one of them.
@@ -44,6 +44,7 @@ var w1Plants = []plant{
 	{"close-leaks-delete-pacer", []string{"C9"}, 50, "Close leaves the deletion pacer's goroutine running"},
 	{"blob-liveness-size", []string{"C10"}, 50, "sstables record a wrong size for their live blob values: invisible to reads"},
 	{"fatalf-on-read-eio", []string{"C11"}, 200, "a read error in table stats stops the process"},
+	{"background-no-backoff", []string{"C12"}, 200, "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop"},
 }
 
 // w1Sweep sweeps W1 with the given plant (none: "") and the known fixes.
