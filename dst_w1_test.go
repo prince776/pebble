@@ -122,8 +122,8 @@ func drawW1(seed uint64) w1cfg {
 	if r.IntN(2) == 0 {
 		c.ingestBand = max(4, c.keys/4)
 	}
-	if r.IntN(3) != 0 {
-		c.powerLoss = time.Duration(100+r.IntN(700)) * time.Millisecond
+	if r.IntN(4) != 0 {
+		c.powerLoss = time.Duration(50+r.IntN(350)) * time.Millisecond
 	}
 	return c
 }

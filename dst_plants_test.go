@@ -24,7 +24,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "wal-sync-noop", Checks: w1Check("C1", "C3"), Seeds: 50, Why: "the WAL reports a sync it didn't do: synced writes are lost to a power loss (C1), or a hole in the WAL's middle is found as corruption (C3)"},
 	{Bug: "wal-drop-record", Checks: w1Check("C1", "C2", "C6"), Seeds: 50, Why: "a record never reaches the WAL while later ones do: a gap after a crash, or in a checkpoint's copy of the WAL"},
 	{Bug: "replay-past-corruption", Checks: w1Check("C1", "C2", "C6"), Seeds: 300, Why: "replay skips a bad chunk and goes on: later records without earlier ones"},
-	{Bug: "replay-partial-batch", Checks: w1Check("C2"), Seeds: 50, Why: "replay applies part of a batch"},
+	{Bug: "replay-partial-batch", Checks: w1Check("C2", "C1"), Seeds: 50, Why: "replay applies part of a batch: no prefix (C2), or one that matches only below the durable floor (C1)"},
 	{Bug: "strict-tail", Checks: w1Check("C3"), Seeds: 50, Why: "a torn tail of the newest WAL is taken for corruption: Open fails"},
 	{Bug: "snapshot-off-by-one", Checks: w1Check("C4"), Seeds: 50, Why: "a snapshot reads one sequence number short: part of a batch"},
 	{Bug: "iter-skips-memtable-tombstone", Checks: w1Check("C4", "C5"), Seeds: 50, Why: "the memtable iterator steps over point deletions going forward (not back)"},
