@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"context"
+	"github.com/cockroachdb/pebble/internal/dstbugs"
 	"slices"
 
 	"github.com/cockroachdb/errors"
@@ -207,6 +208,12 @@ func (d *DB) exciseTable(
 			rightTable.ValidateVirtual(m)
 		} else {
 			rightTable = nil
+		}
+	}
+	if dstbugs.Fix("excise-blob-refs-within-original") && leftTable != nil && rightTable != nil {
+		if sum := leftTable.Size + rightTable.Size; sum > m.Size {
+			determineExcisedTableBlobReferences(m.BlobReferences, sum, leftTable, d.FormatMajorVersion())
+			determineExcisedTableBlobReferences(m.BlobReferences, sum, rightTable, d.FormatMajorVersion())
 		}
 	}
 	return leftTable, rightTable, nil
