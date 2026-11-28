@@ -845,7 +845,6 @@ F4 fix, only seed 93 fails.
     it. It shows up in about 3 of the plant run's 2,650 seeds (16.7% of
     seeds draw unordered directories), so the rescore's 3,000 seeds
     should reach it.
-
 - **F14 `open-error-waits-for-background-work` (no upstream issue
   found; open.go unchanged on master).** Found by step 2's second
   library piece, errors on directory operations, directory fsync and
