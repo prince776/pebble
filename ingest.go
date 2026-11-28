@@ -1856,8 +1856,10 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 			// the LSM. If the excise were to not wait, the [c, d) state that the
 			// EFOS needs in the LSM when transitioning to FOS will already have
 			// been excised.
-			overlapBounds = append(overlapBounds, exciseOverlapBounds(
-				d.cmp, &d.mu.snapshots.snapshotList, args.ExciseSpan, seqNum)...)
+			if !dstbugs.Bug("excise-ignores-efos") {
+				overlapBounds = append(overlapBounds, exciseOverlapBounds(
+					d.cmp, &d.mu.snapshots.snapshotList, args.ExciseSpan, seqNum)...)
+			}
 		}
 
 		// Check to see if any files overlap with any of the memtables. The queue
@@ -2505,7 +2507,7 @@ func (d *DB) ingestApply(
 	// computePossibleOverlaps steps should have forced these EFOS to transition
 	// to file-only snapshots by now. If we see any that conflict with this
 	// excise, panic.
-	if exciseSpan.Valid() {
+	if exciseSpan.Valid() && !dstbugs.Bug("excise-ignores-efos") {
 		for s := d.mu.snapshots.root.next; s != &d.mu.snapshots.root; s = s.next {
 			// Skip non-EFOS snapshots, and also skip any EFOS that were created
 			// *after* the excise, or are already closed.

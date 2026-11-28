@@ -1466,5 +1466,29 @@ sub('checkpoint.go', '''	if err := manifestMarker.Move(base.MakeFilename(base.Fi
 		return err
 	}''')
 
+# F17 (no upstream issue found; Move is the same on master): Marker.Move
+# creates the new marker, removes the old one, and syncs the directory
+# once, after both. A crash before that sync that keeps the removal but
+# not the creation (unordered directory changes) leaves no marker at all:
+# for the MANIFEST marker, no database. Candidate fix (ours): sync the
+# directory after creating the new marker, before removing the old one.
+sub('vfs/atomicfs/marker.go', '''	if err := f.Close(); err != nil {
+		return err
+	}
+
+	// Remove the now defunct file.''', '''	if err := f.Close(); err != nil {
+		return err
+	}
+	if oldFilename != "" && dstbugs.Fix("marker-durable-before-removing-old") {
+		// The new marker is durable before the old one can go.
+		if err := a.dirFD.Sync(); err != nil {
+			// Fsync errors are unrecoverable (as below).
+			panic(errors.WithStack(err))
+		}
+	}
+
+	// Remove the now defunct file.''')
+
+imports('vfs/atomicfs/marker.go', DB_)
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

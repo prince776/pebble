@@ -1345,11 +1345,19 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	// read inside its protected ranges agrees on one state, at a sequence
 	// number between the visible ones before and after it was made,
 	// whether it has become file-only or not, and across an excise of its
-	// ranges (which forces the transition). k is in its first range.
-	efosOnce := func(k int) {
-		var spans [][2]int
+	// ranges (which forces the transition). k is in its first range. With
+	// spans, those are its ranges, and during runs right after it is made
+	// (an excise of them: the adversarial moment); writeKey, if not -1, is
+	// written first.
+	efosOnce := func(k int, spans [][2]int, writeKey int, during func()) {
+		if c.ingestBand > 0 && r.IntN(2) == 0 {
+			k = c.keys - c.ingestBand + r.IntN(c.ingestBand) // where the ingests (and excises) go
+		}
 		var ranges []KeyRange
 		for i := range 1 + r.IntN(2) {
+			if during != nil {
+				break
+			}
 			lo := r.IntN(c.keys)
 			if i == 0 {
 				lo = max(0, k-r.IntN(8))
@@ -1372,12 +1380,36 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		for _, sp := range spans {
 			ranges = append(ranges, KeyRange{Start: w1Key(sp[0]), End: w1Key(sp[1])})
 		}
+		if writeKey >= 0 {
+			k := writeKey
+			b := cur.NewBatch()
+			id := m.newValue(k, valueSize())
+			mb := &w1Batch{name: fmt.Sprintf("efos k%03d=%d", k, id), ops: []w1Op{{kind: 's', key: k, id: id}}, b: b}
+			m.batches = append(m.batches, mb)
+			if err := b.Set(w1Key(k), m.value(id), nil); err != nil {
+				fail("batch op: %v", err)
+				return
+			}
+			switch err := b.Commit(NoSync); {
+			case err == nil:
+				mb.seq, mb.acked, mb.b = batchSeq(b), true, nil
+				w.Logf("model: %s -> seq %d", mb.name, mb.seq)
+				b.Close()
+			case diskErr(err):
+			default:
+				fail("%s: %v", mb.name, err)
+				return
+			}
+		}
 		lo := visible(cur)
 		es := cur.NewEventuallyFileOnlySnapshot(ranges)
 		cands, _ := m.statesIn(lo, visible(cur))
 		nExcised := len(excised)
 		defer es.Close()
-		w.Sleep(time.Duration(r.IntN(50)) * time.Millisecond)
+		if during != nil {
+			during()
+		}
+		w.Sleep(time.Duration(r.IntN(200)) * time.Millisecond)
 		if r.IntN(3) == 0 {
 			ctx, cancel := dst.WithTimeout(w, context.Background(), time.Second)
 			err := es.WaitForFileOnlySnapshot(ctx, time.Duration(r.IntN(2))*time.Millisecond)
@@ -1434,7 +1466,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		k := r.IntN(c.keys)
 		switch x := r.IntN(4); {
 		case x == 0 && efos:
-			efosOnce(k)
+			efosOnce(k, nil, -1, nil)
 		case x == 0 && snapshots:
 			// A snapshot reads one state, at some sequence number between
 			// the visible ones before and after it was taken: every read
@@ -1500,14 +1532,18 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	// sometimes excising the span first (C7). Plain snapshots and excises
 	// don't mix (an excise removes data below it that an older snapshot may
 	// read); eventually file-only snapshots do, by contract.
-	ingestOnce := func() {
+	//
+	// withEFOS makes it an excise under an eventually file-only snapshot
+	// of its span, where the format allows.
+	ingestOnce := func(withEFOS bool) {
 		lo := r.IntN(c.keys)
 		inBand := c.ingestBand > 0 && r.IntN(4) != 0
 		if inBand {
 			lo = c.keys - c.ingestBand + r.IntN(c.ingestBand)
 		}
 		hi := min(c.keys, lo+1+r.IntN(16))
-		excise := (!snapshots || efos) && cur.FormatMajorVersion() >= FormatMinForSharedObjects && r.IntN(3) == 0
+		canExcise := (!snapshots || efos) && cur.FormatMajorVersion() >= FormatMinForSharedObjects
+		excise := canExcise && (withEFOS || r.IntN(3) == 0)
 		mb := &w1Batch{ingest: true, excise: excise}
 		var names []string
 		if excise {
@@ -1552,9 +1588,38 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		m.batches = append(m.batches, mb)
 		cur.opts.private.dstIngestSeqNum = func(s base.SeqNum) { mb.seq = s }
 		var stats IngestOperationStats
-		if excise {
+		switch {
+		case excise && efos && (withEFOS || r.IntN(2) == 0):
+			// An eventually file-only snapshot over the span, made just
+			// before the excise, read after it.
+			// The snapshot's range reaches past the excise, and a write
+			// there leaves a memtable it must read, which the excise itself
+			// doesn't overlap: the excise must still wait for its flush (so
+			// the snapshot becomes file-only before the excise cuts the
+			// LSM), as ingest.go's exciseOverlapBounds explains.
+			sp := [2]int{max(0, lo-1-r.IntN(4)), min(c.keys, hi+1+r.IntN(4))}
+			var outside []int
+			for k := sp[0]; k < sp[1]; k++ {
+				if k < lo || k >= hi {
+					outside = append(outside, k)
+				}
+			}
+			writeKey := -1
+			if len(outside) > 0 {
+				writeKey = outside[r.IntN(len(outside))]
+			}
+			efosOnce(lo, [][2]int{sp}, writeKey, func() {
+				stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: w1Key(lo), End: w1Key(hi)})
+				if err == nil {
+					excised = append(excised, [2]int{lo, hi})
+				}
+			})
+			if err == nil {
+				excised = excised[:len(excised)-1] // appended again below
+			}
+		case excise:
 			stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: w1Key(lo), End: w1Key(hi)})
-		} else {
+		default:
 			stats, err = cur.IngestWithStats(context.Background(), []string{path})
 		}
 		cur.opts.private.dstIngestSeqNum = nil
@@ -1682,7 +1747,10 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			firsts = append(firsts, func() { life.RLock(); checkpointOnce(); life.RUnlock() })
 		}
 		if ingest {
-			firsts = append(firsts, func() { life.RLock(); ingestOnce(); life.RUnlock() })
+			firsts = append(firsts, func() { life.RLock(); ingestOnce(false); life.RUnlock() })
+		}
+		if ingest && efos {
+			firsts = append(firsts, func() { life.RLock(); ingestOnce(true); life.RUnlock() })
 		}
 		if admin {
 			firsts = append(firsts, flushOnce, compactOnce)
@@ -1708,7 +1776,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 			if ingest && r.IntN(2) == 0 {
 				life.RLock()
-				ingestOnce()
+				ingestOnce(false)
 				life.RUnlock()
 				continue
 			}

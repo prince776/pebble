@@ -43,6 +43,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "checkpoint-wal-unflushed", Checks: w1Check("C6"), Seeds: 300, Why: "a checkpoint's WAL copy keeps only the durable batches, and every ingest (#6255's shape): a crash's state, no prefix (the strict rule)", KnownBase: map[uint64]string{201: w1KnownF8b}},
 	{Bug: "checkpoint-leaks-options-file", Checks: w1Check("C13"), Seeds: 200, Why: "a checkpoint leaves the OPTIONS file it copied open (#6197's shape)"},
 	{Bug: "blob-metrics-double-count", Checks: w1Check("C14"), Seeds: 100, Why: "a new table's blob reference counts twice in BlobFiles.ReferencedValueSize"},
+	{Bug: "excise-ignores-efos", Checks: w1Check("C4"), Seeds: 200, Why: "an excise doesn't make an overlapping eventually file-only snapshot file-only first: the snapshot then reads a version the excise has cut"},
 	{Bug: "background-no-backoff", Checks: w1Check("C12"), Seeds: 200, Why: "a failed flush is retried at once (Pebble without the F7 fix): a full disk makes a hot loop", KnownBase: map[uint64]string{104: w1KnownF8b}},
 }
 
