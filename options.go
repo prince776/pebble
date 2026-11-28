@@ -1213,6 +1213,10 @@ type Options struct {
 		// dstIngestSeqNum, if set, is told each ingest's sequence number as
 		// it is allocated (the DST harness).
 		dstIngestSeqNum func(base.SeqNum)
+		// dstCheckpointFloor, if set, is the sequence number below which
+		// the DST harness holds batches durable (the plant
+		// checkpoint-wal-unflushed).
+		dstCheckpointFloor func() base.SeqNum
 
 		// timeNow returns the current time. It defaults to time.Now. It's
 		// configurable here so that tests can mock the current time.

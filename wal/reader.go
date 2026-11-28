@@ -382,9 +382,9 @@ func (r *virtualWALReader) nextFile() error {
 	return nil
 }
 
-// DSTCopySyncedLimit, if not negative, makes Copy leave out the batches at
-// or past that offset (the plant checkpoint-wal-unflushed).
-var DSTCopySyncedLimit int64 = -1
+// DSTCopyBelow, if not zero, makes Copy leave out the batches (not the
+// ingests) at or above it (the plant checkpoint-wal-unflushed).
+var DSTCopyBelow base.SeqNum
 
 // Copy copies the contents of the provided LogicalLog to a new WAL file on fs
 // within dstDir. The copy will be a logical copy and will not include the
@@ -415,7 +415,7 @@ func Copy(
 		}
 	}()
 	for {
-		rec, h, off, err := r.nextRecord()
+		rec, h, _, err := r.nextRecord()
 		if errors.Is(err, io.EOF) || errors.Is(err, record.ErrUnexpectedEOF) {
 			break
 		}
@@ -444,10 +444,10 @@ func Copy(
 		if err != nil {
 			return errors.Wrapf(err, "copying WAL file %s", ll.Num)
 		}
-		if limit := DSTCopySyncedLimit; limit >= 0 && off.Physical >= limit {
+		if limit := DSTCopyBelow; limit != 0 && h.SeqNum >= limit {
 			r := batchrepr.Read(b)
 			if kind, _, _, ok, _ := r.Next(); !ok || kind != base.InternalKeyKindIngestSST {
-				continue // the plant checkpoint-wal-unflushed: not synced yet
+				continue // the plant checkpoint-wal-unflushed: "still buffered"
 			}
 		}
 		if _, err := w.WriteRecord(b); err != nil {

@@ -220,10 +220,6 @@ func (d *DB) Checkpoint(
 	// flush that might mark a log that's relevant to `current` as obsolete
 	// before our call to List.
 	allLogicalLogs := d.mu.log.manager.List()
-	dstSynced := int64(-1)
-	if sw, ok := d.mu.log.writer.(interface{ DSTSyncedOffset() int64 }); ok && dstbugs.Bug("checkpoint-wal-unflushed") && !opt.flushWAL {
-		dstSynced = sw.DSTSyncedOffset()
-	}
 
 	// Collect SSTable files referenced by flushable ingest entries. These files
 	// are not yet part of the LSM (not in current) but are referenced by WAL
@@ -462,15 +458,15 @@ func (d *DB) Checkpoint(
 	//
 	// TODO(jackson): It would be desirable to copy all recycling and obsolete
 	// WALs to aid corruption postmortem debugging should we need them.
-	for i, log := range allLogicalLogs {
-		if i == len(allLogicalLogs)-1 {
-			wal.DSTCopySyncedLimit = dstSynced
-		}
+	if dstbugs.Bug("checkpoint-wal-unflushed") && !opt.flushWAL && d.opts.private.dstCheckpointFloor != nil {
+		wal.DSTCopyBelow = max(1, d.opts.private.dstCheckpointFloor())
+		defer func() { wal.DSTCopyBelow = 0 }()
+	}
+	for _, log := range allLogicalLogs {
 		ckErr = wal.Copy(fs, destDir, log, visibleSeqNum, record.LogWriterConfig{
 			World:               d.opts.World,
 			WriteWALSyncOffsets: func() bool { return formatVers > FormatWALSyncChunks },
 		})
-		wal.DSTCopySyncedLimit = -1
 		if ckErr != nil {
 			return ckErr
 		}
