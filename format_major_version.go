@@ -548,6 +548,11 @@ func (d *DB) ratchetFormatMajorVersionLocked(formatVers FormatMajorVersion) erro
 //
 // See formatMajorVersionMigrations.
 func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
+	if dstbugs.Bug("ratchet-skips-marker") {
+		d.mu.formatVers.vers.Store(uint64(formatVers))
+		d.opts.EventListener.FormatUpgrade(formatVers)
+		return nil
+	}
 	if err := d.writeFormatVersionMarker(formatVers); err != nil {
 		return err
 	}
@@ -557,9 +562,6 @@ func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
 }
 
 func (d *DB) writeFormatVersionMarker(formatVers FormatMajorVersion) error {
-	if dstbugs.Bug("ratchet-skips-marker") {
-		return nil
-	}
 	// We use the marker to encode the active format version in the
 	// marker filename. Unlike other uses of the atomic marker, there is
 	// no file with the filename `formatVers.String()` on the
