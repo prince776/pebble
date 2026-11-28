@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"context"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"math"
 	"time"
@@ -390,6 +391,14 @@ func (es *EventuallyFileOnlySnapshot) isClosed() bool {
 // `dur` duration. For immutable memtables, it schedules a flush and waits for
 // it to finish.
 func (es *EventuallyFileOnlySnapshot) waitForFlush(ctx context.Context, dur time.Duration) error {
+	if dstbugs.Fix("efos-wait-honors-context") {
+		stop := dst.AfterDone(ctx, func() {
+			es.db.mu.Lock()
+			es.db.mu.compact.cond.Broadcast()
+			es.db.mu.Unlock()
+		})
+		defer stop()
+	}
 	es.db.mu.Lock()
 	defer es.db.mu.Unlock()
 

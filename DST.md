@@ -905,6 +905,37 @@ F4 fix, only seed 93 fails.
   `TestFailedCheckpointMarkerLeaksNoFile` (dst_f10_test.go) fails each
   marker's create with EIO: on Pebble as it is, the checkpoint directory
   stays open after Close; with the fix nothing does.
+- **F17 `marker-durable-before-removing-old` (no upstream issue found;
+  Marker.Move is the same on master).** Marker.Move creates the new
+  marker file, removes the old one, and syncs the directory once, after
+  both. With directory changes that survive a crash each on its own
+  (UnorderedDirs, the model that found F13), a crash before that sync can
+  keep the removal and lose the creation: no marker at all, so for the
+  MANIFEST marker, "database does not exist".
+  - Seed 178 (C6): opening checkpoint ckpt-3 to check it moved its
+    MANIFEST marker; the directory sync failed (EIO), the marker's panic
+    stopped the process (a kill: the page cache kept both changes), and a
+    power loss later kept the removal and lost the creation.
+  - `TestMarkerMoveKeepsAMarker` (dst_f17_test.go): Pebble's crashable
+    MemFS, crashed right after the removal with the removal kept. Pebble's
+    own MemFS model never keeps an unsynced removal, so it can't show
+    this. How likely the ordering is on real file systems is the open
+    question: ext4 and XFS journal a directory's changes in order.
+  - Candidate fix (ours): sync the directory after creating the new
+    marker, before removing the old one (one more fsync per Move).
+- **F18 `efos-wait-honors-context` (no upstream issue found; the same on
+  master).** WaitForFileOnlySnapshot checks its context only between waits
+  on compact.cond. With dur 0 (no delayed flush) and the snapshot needing
+  the mutable memtable flushed, it marks that memtable for a forced flush,
+  which maybeScheduleFlush ignores (it flushes immutable memtables only).
+  On an idle DB it then waits forever, past its context's deadline.
+  - Seed 68 (C8): an EFOS reader waited at the end of the fault phase,
+    and the quiet run never finished.
+  - `TestEFOSWaitHonorsContext` (dst_f18_test.go): MemFS, one write, a
+    wait with a 100ms deadline and dur 0. It's still blocked 10s later on
+    Pebble as it is, and returns the deadline error with the fix.
+  - Candidate fix (ours): wake the wait when the context is done
+    (dst.AfterDone, then Broadcast).
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
@@ -1412,3 +1443,43 @@ background-no-backoff 104 (all F8b).
 | checkpoint-leaks-options-file | 5/200 |
 | blob-metrics-double-count | 29/100 |
 | background-no-backoff | 3/200 |
+
+## 18. Step 3, the workload: eventually file-only snapshots (as built)
+
+**Library pinned: go-dst-kit 53ebebf.** It restarts a machine after a
+power loss inside I/O during the fault phase. Before, nothing brought it
+back until the phase ended: 95 of 300 W1 seeds lost power inside I/O,
+some 3.5ms into a 3s phase.
+
+- **Feature "eventually file-only snapshots"** (on in about a quarter of
+  the seeds: with snapshots). The snapshot reads use EFOS:
+  - one or two protected ranges, merged so they are ordered and
+    disjoint, biased to the ingest band;
+  - Gets and bounded iterators inside them (C4, one state for every
+    read);
+  - sometimes WaitForFileOnlySnapshot (1s context, delayed flush 0 or
+    1ms) before reading.
+
+  Plain snapshots and IngestAndExcise don't mix. EFOS and excises do, by
+  contract, so with the feature on, excises run with snapshots on.
+- **The adversarial excise.** It happens early in the run and then in a
+  third of the ingests. The data is flushed into sstables first. A
+  write goes into the snapshot's range but outside the excise span, so a
+  memtable holds what the snapshot reads and the excise itself overlaps
+  none. Then the EFOS is made over the span, a little wider, and
+  IngestAndExcise runs. Three to six reads follow. This is the case
+  ingest.go's exciseOverlapBounds comment describes.
+- **Plant `excise-ignores-efos`** (C4, 200 seeds): the excise neither
+  waits for the EFOS's memtables nor asserts afterwards. 8 of 300 seeds
+  caught it in its sweep.
+- **C10 now includes Pebble's assertions.** A panic for which
+  errors.IsAssertionFailure holds is reported as C10 ("C10 CheckLevels
+  and Pebble's assertions pass"). ingest-ignores-memtable-overlap reaches
+  the EFOS assertion in ingest.go, which C10 names.
+- **C13 leaves out files a failed Close left open** (w1Model.leftOpen,
+  cleared at each boot). C13 doesn't judge a failed Close. Its leftovers
+  used to count against the next Close: seed 109, a regression from
+  switching to Machine.OpenFiles, which isn't per DB as w1FS was.
+- Findings: F17 (Marker.Move removes the old marker before the new one is
+  durable) and F18 (WaitForFileOnlySnapshot ignores its context while it
+  waits), both in 11.1. A 300-seed sweep with all fixes is clean.

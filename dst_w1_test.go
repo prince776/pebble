@@ -316,6 +316,10 @@ func (b *w1Batch) end() base.SeqNum {
 }
 
 type w1Model struct {
+	// leftOpen are the files still open after a Close that failed (C13
+	// doesn't apply to it): C13 for a later Close of the same boot leaves
+	// them out. A boot clears it (a crash closes everything).
+	leftOpen []string
 	ckpts   int // checkpoints taken (they are named by it)
 	cfg     w1cfg
 	sizes   map[uint32]int // value id -> size
@@ -930,7 +934,19 @@ func w1(h *dsttest.Harness) {
 	c.chk = newW1Checks(h)
 	m := newW1Model(c)
 	h.Logf("pebble W1 config: %v", c)
-	h.OnPanic(failStop)
+	h.OnPanic(func(v any) bool {
+		if failStop(v) {
+			return true
+		}
+		// One of Pebble's own assertions (C10): reported as that check,
+		// which the next step fails the seed with; the process dies, as
+		// it would.
+		if err, ok := v.(error); ok && errors.IsAssertionFailure(err) {
+			c.chk.failf(h, "C10: a Pebble assertion failed: %v", err)
+			return true
+		}
+		return false
+	})
 	reopen, snapshots, admin, ingest, ckpt := h.Feature(featReopen), h.Feature(featSnapshots), h.Feature(featAdmin), h.Feature(featIngest), h.Feature(featCkpt)
 	var ckpts []*w1Ckpt
 	boots := 0
@@ -939,6 +955,7 @@ func w1(h *dsttest.Harness) {
 	var mach *dsttest.Machine
 	mach = h.Machine("db", func(w *dst.World) {
 		boots++
+		m.leftOpen = nil
 		if c.powerLoss > 0 && h.Phase() == dsttest.Faulty {
 			boot := boots
 			h.Go(func(w *dst.World) {
@@ -1046,7 +1063,7 @@ func w1(h *dsttest.Harness) {
 				c.chk.failf(h, "close after the final power loss: %v", err)
 				return
 			}
-			if err := w1Closed(h, w, mach, running, "close after the final power loss", d); err != nil {
+			if err := w1Closed(h, w, mach, m, running, "close after the final power loss", d); err != nil {
 				c.chk.failf(h, "%v", err)
 				return
 			}
@@ -1104,17 +1121,26 @@ func pebbleGoroutines(mach *dsttest.Machine) []string {
 // It also checks C13, if d is the DB that Close returned nil for: no file
 // it opened is still open (Close releases everything, an implicit
 // contract), within the same 1s.
-func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, running int, what string, d *DB) error {
+func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, running int, what string, d *DB) error {
 	if running > 0 {
 		h.Sometimes("closed with Pebble goroutines running")
 	}
 	// The files open on the machine (go-dst-kit's OpenFiles), when Close
-	// returned nil.
+	// returned nil, but those an earlier failed Close left open.
 	open := func() []string {
 		if d == nil {
 			return nil
 		}
-		return mach.OpenFiles()
+		names := mach.OpenFiles()
+		for _, n := range m.leftOpen {
+			if i := slices.Index(names, n); i >= 0 {
+				names = slices.Delete(names, i, i+1)
+			}
+		}
+		return names
+	}
+	if d == nil {
+		defer func() { m.leftOpen = mach.OpenFiles() }()
 	}
 	// 1s, plus the time the machine couldn't make progress in it (a disk
 	// stall, a pause): a goroutine blocked on a stalled fsync is late, not
@@ -1424,7 +1450,11 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 			w.Sleep(time.Duration(r.IntN(50)) * time.Millisecond)
 		}
-		for range 1 + r.IntN(3) {
+		reads := 1 + r.IntN(3)
+		if during != nil {
+			reads = 3 + r.IntN(4) // after the excise: look hard
+		}
+		for range reads {
 			sp := spans[r.IntN(len(spans))]
 			if r.IntN(2) == 0 {
 				k := sp[0] + r.IntN(sp[1]-sp[0])
@@ -1608,6 +1638,13 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			if len(outside) > 0 {
 				writeKey = outside[r.IntN(len(outside))]
 			}
+			// A flush first, so the span's data is in sstables (what an
+			// excise cuts) and no memtable overlaps the excise itself (which
+			// would make it wait anyway).
+			if err := cur.Flush(); err != nil && !diskErr(err) {
+				fail("flush before an excise under a snapshot: %v", err)
+				return
+			}
 			efosOnce(lo, [][2]int{sp}, writeKey, func() {
 				stats, err = cur.IngestAndExcise(context.Background(), []string{path}, nil, nil, KeyRange{Start: w1Key(lo), End: w1Key(hi)})
 				if err == nil {
@@ -1776,7 +1813,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 			if ingest && r.IntN(2) == 0 {
 				life.RLock()
-				ingestOnce(false)
+				ingestOnce(efos && r.IntN(3) == 0)
 				life.RUnlock()
 				continue
 			}
@@ -1803,7 +1840,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				if closeErr != nil {
 					closed = nil // a failed Close: C13 doesn't apply
 				}
-				if err := w1Closed(h, w, mach, running, "clean close", closed); err != nil {
+				if err := w1Closed(h, w, mach, m, running, "clean close", closed); err != nil {
 					fail("%v", err)
 					life.Unlock()
 					return
@@ -1979,7 +2016,7 @@ func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model
 	if err := d.Close(); err != nil {
 		return fmt.Errorf("C8: quiet run: close: %v", err)
 	}
-	if err := w1Closed(h, w, mach, running, "quiet run, close", d); err != nil {
+	if err := w1Closed(h, w, mach, m, running, "quiet run, close", d); err != nil {
 		return err
 	}
 	d2, err := Open("db", c.options(w, h, mach, nil))

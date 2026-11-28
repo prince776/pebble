@@ -26,7 +26,7 @@ var w1CheckNames = map[string]string{
 	"C7":  "C7 an ingest is visible once it returns",
 	"C8":  "C8 a quiet run finishes",
 	"C9":  "C9 Close stops Pebble's goroutines",
-	"C10": "C10 CheckLevels passes",
+	"C10": "C10 CheckLevels and Pebble's assertions pass",
 	"C11": "C11 Fatalf only at its stop sites",
 	"C12": "C12 a failing background job backs off",
 	"C13": "C13 Close closes Pebble's files",
