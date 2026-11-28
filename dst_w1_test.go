@@ -84,6 +84,12 @@ type w1cfg struct {
 	// memtable and becomes a flushable ingest.
 	ingestBand int
 
+	// powerLoss, if not 0, is the mean time from a boot to a power loss
+	// W1 causes itself (in the fault phase): with the swarm's crashes,
+	// often kills that keep the page cache, too few crashes lost unsynced
+	// writes for torn writes and holes to reach most seeds.
+	powerLoss time.Duration
+
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
 }
 
@@ -116,13 +122,16 @@ func drawW1(seed uint64) w1cfg {
 	if r.IntN(2) == 0 {
 		c.ingestBand = max(4, c.keys/4)
 	}
+	if r.IntN(3) != 0 {
+		c.powerLoss = time.Duration(100+r.IntN(700)) * time.Millisecond
+	}
 	return c
 }
 
 func (c w1cfg) String() string {
-	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f eio=%v band=%d",
+	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f eio=%v band=%d powerloss=%v",
 		c.keys, c.writers, c.readers, c.maxBatch, c.memtable>>10, c.l0Compact, c.lbase>>10, c.targetFile>>10, c.cacheSize>>10,
-		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.eioCost.Round(time.Microsecond), c.ingestBand)
+		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.eioCost.Round(time.Microsecond), c.ingestBand, c.powerLoss)
 }
 
 func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, el *EventListener) *Options {
@@ -899,6 +908,19 @@ func w1(h *dsttest.Harness) {
 	var mach *dsttest.Machine
 	mach = h.Machine("db", func(w *dst.World) {
 		boots++
+		if c.powerLoss > 0 && h.Phase() == dsttest.Faulty {
+			boot := boots
+			h.Go(func(w *dst.World) {
+				w.Sleep(time.Duration(w.Rand().Int64N(int64(2 * c.powerLoss))))
+				if boots != boot || mach.Dead() || h.Phase() != dsttest.Faulty {
+					return
+				}
+				h.Sometimes("power loss mid-workload")
+				mach.Crash()
+				w.Sleep(time.Duration(50+w.Rand().IntN(250)) * time.Millisecond)
+				mach.Restart()
+			})
+		}
 		inFlight := 0
 		for _, b := range m.batches {
 			if !b.acked {
@@ -1452,7 +1474,51 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			mach.Crash() // the calling goroutine stops here
 		}
 	}
+	flushOnce := func() {
+		life.RLock()
+		at := visible(cur)
+		if err := cur.Flush(); err == nil {
+			m.markDurable(at)
+			h.Sometimes("flush")
+		} else if !diskErr(err) {
+			fail("flush: %v", err)
+		}
+		life.RUnlock()
+	}
+	compactOnce := func() {
+		life.RLock()
+		lo := r.IntN(c.keys)
+		hi := lo + 1 + r.IntN(c.keys-lo)
+		if err := cur.Compact(context.Background(), w1Key(lo), w1Key(hi), r.IntN(2) == 0); err == nil {
+			h.Sometimes("manual compaction")
+		} else if !diskErr(err) {
+			fail("compact: %v", err)
+		}
+		life.RUnlock()
+	}
 	administrator := func() {
+		// Coverage: each feature that's on is used soon after every boot,
+		// in a random order, before fail-stops and full disks can take the
+		// fault phase (a 3s phase left a third of the seeds with a feature
+		// on but never reached).
+		var firsts []func()
+		if ckpt {
+			firsts = append(firsts, func() { life.RLock(); checkpointOnce(); life.RUnlock() })
+		}
+		if ingest {
+			firsts = append(firsts, func() { life.RLock(); ingestOnce(); life.RUnlock() })
+		}
+		if admin {
+			firsts = append(firsts, flushOnce, compactOnce)
+		}
+		r.Shuffle(len(firsts), func(i, j int) { firsts[i], firsts[j] = firsts[j], firsts[i] })
+		for _, f := range firsts {
+			w.Sleep(time.Duration(r.IntN(20)) * time.Millisecond)
+			if stop || h.Phase() != dsttest.Faulty {
+				return
+			}
+			f()
+		}
 		for !stop && h.Phase() == dsttest.Faulty {
 			w.Sleep(time.Duration(5+r.IntN(100)) * time.Millisecond)
 			if stop || h.Phase() != dsttest.Faulty {
@@ -1472,25 +1538,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			}
 			switch x := r.IntN(10); {
 			case x < 4 && admin:
-				life.RLock()
-				at := visible(cur)
-				if err := cur.Flush(); err == nil {
-					m.markDurable(at)
-					h.Sometimes("flush")
-				} else if !diskErr(err) {
-					fail("flush: %v", err)
-				}
-				life.RUnlock()
+				flushOnce()
 			case x < 7 && admin:
-				life.RLock()
-				lo := r.IntN(c.keys)
-				hi := lo + 1 + r.IntN(c.keys-lo)
-				if err := cur.Compact(context.Background(), w1Key(lo), w1Key(hi), r.IntN(2) == 0); err == nil {
-					h.Sometimes("manual compaction")
-				} else if !diskErr(err) {
-					fail("compact: %v", err)
-				}
-				life.RUnlock()
+				compactOnce()
 			case x < 8 && reopen:
 				life.Lock()
 				if err := w1Metrics(cur); err != nil {
