@@ -1036,6 +1036,31 @@ sub('checkpoint.go', '''	current.Ref()
 		}
 	}
 ''')
+# F10 syncing-close-always-closes: syncingFile.Close syncs dirty data
+# first and, if that sync fails, returns without closing the file: a
+# flush or compaction output that hits ENOSPC or EIO is aborted through
+# Close, and its file descriptor leaks (C13). Candidate fix: close the file
+# whatever the sync returned.
+sub('vfs/syncing_file.go', '''			if _, err := f.File.SyncTo(off); err != nil {
+				return err
+			}
+			f.ratchetSyncOffset(off)
+		} else if err := f.Sync(); err != nil {
+			return errors.WithStack(err)
+		}''', '''			if _, err := f.File.SyncTo(off); err != nil {
+				if dstbugs.Fix("syncing-close-always-closes") {
+					return errors.CombineErrors(err, f.File.Close())
+				}
+				return err
+			}
+			f.ratchetSyncOffset(off)
+		} else if err := f.Sync(); err != nil {
+			if dstbugs.Fix("syncing-close-always-closes") {
+				return errors.CombineErrors(errors.WithStack(err), f.File.Close())
+			}
+			return errors.WithStack(err)
+		}''')
+imports('vfs/syncing_file.go', DB_)
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {

@@ -1,0 +1,123 @@
+// Copyright 2026 The LevelDB-Go and Pebble Authors. All rights reserved. Use
+// of this source code is governed by a BSD-style license that can be found in
+// the LICENSE file.
+
+// Finding F10 (DST.md): it fails on Pebble as it is, and passes with the
+// candidate fix (DSTFIX=syncing-close-always-closes), so it builds only
+// with the dstbugs tag.
+
+//go:build dstbugs
+
+package pebble
+
+import (
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/cockroachdb/pebble/vfs/errorfs"
+)
+
+// f10OpenFS counts the files open through it.
+type f10OpenFS struct {
+	vfs.FS
+	mu   sync.Mutex
+	open map[*f10File]string
+}
+
+type f10File struct {
+	vfs.File
+	fs *f10OpenFS
+}
+
+func (fs *f10OpenFS) track(name string, f vfs.File, err error) (vfs.File, error) {
+	if err != nil {
+		return nil, err
+	}
+	tf := &f10File{File: f, fs: fs}
+	fs.mu.Lock()
+	fs.open[tf] = name
+	fs.mu.Unlock()
+	return tf, nil
+}
+
+func (fs *f10OpenFS) Create(name string, c vfs.DiskWriteCategory) (vfs.File, error) {
+	f, err := fs.FS.Create(name, c)
+	return fs.track(name, f, err)
+}
+
+func (fs *f10OpenFS) Open(name string, opts ...vfs.OpenOption) (vfs.File, error) {
+	f, err := fs.FS.Open(name, opts...)
+	return fs.track(name, f, err)
+}
+
+func (fs *f10OpenFS) OpenReadWrite(name string, c vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
+	f, err := fs.FS.OpenReadWrite(name, c, opts...)
+	return fs.track(name, f, err)
+}
+
+func (fs *f10OpenFS) OpenDir(name string) (vfs.File, error) {
+	f, err := fs.FS.OpenDir(name)
+	return fs.track(name, f, err)
+}
+
+func (fs *f10OpenFS) ReuseForWrite(o, n string, c vfs.DiskWriteCategory) (vfs.File, error) {
+	f, err := fs.FS.ReuseForWrite(o, n, c)
+	return fs.track(n, f, err)
+}
+
+func (f *f10File) Close() error {
+	f.fs.mu.Lock()
+	delete(f.fs.open, f)
+	f.fs.mu.Unlock()
+	return f.File.Close()
+}
+
+// TestFailedFlushLeaksNoFile checks that a DB that is closed leaves no file
+// open, after a flush whose sstable writes fail with ENOSPC (the disk is
+// full). The flush aborts its output through syncingFile.Close, which
+// syncs the dirty data first, and used to return the sync's error without
+// closing the file.
+func TestFailedFlushLeaksNoFile(t *testing.T) {
+	var full atomic.Bool
+	inj := errorfs.InjectorFunc(func(op errorfs.Op) error {
+		if full.Load() && strings.HasSuffix(op.Path, ".sst") &&
+			(op.Kind == errorfs.OpFileWrite || op.Kind == errorfs.OpFileWriteAt || op.Kind == errorfs.OpFileSync) {
+			return syscall.ENOSPC
+		}
+		return nil
+	})
+	fs := &f10OpenFS{FS: errorfs.Wrap(vfs.Default, inj), open: map[*f10File]string{}}
+	opts := &Options{FS: fs}
+	opts.EventListener = &EventListener{BackgroundError: func(error) {}}
+	d, err := Open(filepath.Join(t.TempDir(), "db"), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 100 {
+		if err := d.Set([]byte{byte(i)}, make([]byte, 1000), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full.Store(true)
+	if err := d.Flush(); err == nil {
+		t.Log("the flush succeeded")
+	}
+	full.Store(false)
+	if err := d.Close(); err != nil {
+		t.Logf("Close: %v", err)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if len(fs.open) > 0 {
+		var names []string
+		for _, n := range fs.open {
+			names = append(names, n)
+		}
+		t.Fatalf("files still open after Close: %v", names)
+	}
+}
