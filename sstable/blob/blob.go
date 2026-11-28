@@ -381,7 +381,7 @@ func (w *FileWriter) Close() (FileWriterStats, error) {
 	}()
 	if err != nil {
 		w.err = err
-		if !finished || !dstbugs.Fix("blob-abort-after-finish") {
+		if !dstbugs.Fix("blob-abort-after-finish") || !finished {
 			w.w.Abort()
 		}
 		w.w = nil

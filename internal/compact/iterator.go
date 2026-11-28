@@ -427,6 +427,11 @@ func (i *Iter) First() *base.InternalKV {
 
 	if i.iterKV != nil {
 		i.curSnapshotIdx, i.curSnapshotSeqNum = i.cfg.Snapshots.IndexAndSeqNum(i.iterKV.SeqNum())
+	} else if dstbugs.Fix("compaction-first-checks-error") {
+		if err := i.iter.Error(); err != nil {
+			i.err = err
+			return nil
+		}
 	}
 	i.pos = iterPosNext
 	i.iterStripeChange = newStripeNewKey

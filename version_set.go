@@ -218,7 +218,7 @@ func (vs *versionSet) initNewDB(
 			vs.opts.Logger.Fatalf("MANIFEST sync failed: %v", err)
 		}
 	}
-	if err == nil && dstbugs.Fix("manifest-durable-before-marker") {
+	if dstbugs.Fix("manifest-durable-before-marker") && err == nil {
 		// Upstream 79b311b8: make the MANIFEST durable before the marker.
 		if err = vs.manifestMarker.SyncDir(); err != nil {
 			vs.opts.Logger.Fatalf("MANIFEST directory sync failed: %v", err)

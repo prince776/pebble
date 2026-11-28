@@ -2743,7 +2743,7 @@ func (i *Iterator) SetOptions(o *IterOptions) {
 	// the slow path that reconstructs the iterator in finishInitializingIter.
 	if i.batch != nil {
 		nextBatchSeqNum := (base.SeqNum(len(i.batch.batch.data)) | base.SeqNumBatchBit)
-		if nextBatchSeqNum != i.batch.batchSeqNum {
+		if nextBatchSeqNum != i.batch.batchSeqNum && !dstbugs.Bug("batch-refresh-skipped") {
 			i.batch.batchSeqNum = nextBatchSeqNum
 			if i.merging != nil {
 				i.merging.batchSnapshot = nextBatchSeqNum
@@ -2833,6 +2833,7 @@ func (i *Iterator) SetOptions(o *IterOptions) {
 		}
 	}
 	// Slow path.
+	dstOldKeyTypes := i.opts.KeyTypes
 
 	// The options changed. Save the new ones to i.opts.
 	if boundsEqual {
@@ -2857,6 +2858,9 @@ func (i *Iterator) SetOptions(o *IterOptions) {
 		}
 	}
 
+	if dstbugs.Bug("setoptions-keeps-key-types") {
+		i.opts.KeyTypes = dstOldKeyTypes
+	}
 	// Even though this is not a positioning operation, the invalidation of the
 	// iterator stack means we cannot optimize Seeks by using Next.
 	i.invalidate()

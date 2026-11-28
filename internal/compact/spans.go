@@ -11,6 +11,7 @@ import (
 	"github.com/cockroachdb/pebble/internal/keyspan"
 	"github.com/cockroachdb/pebble/internal/rangekey"
 	"github.com/cockroachdb/pebble/sstable"
+	"github.com/prince776/go-dst-kit/dstbugs"
 )
 
 // RangeDelSpanCompactor coalesces RANGEDELs within snapshot stripes and elides
@@ -166,7 +167,7 @@ func (c *RangeKeySpanCompactor) elideInLastStripe(
 	k := 0
 	for j := range keys {
 		if (keys[j].Kind() == base.InternalKeyKindRangeKeyUnset || keys[j].Kind() == base.InternalKeyKindRangeKeyDelete) &&
-			c.elider.ShouldElide(start, end) {
+			(c.elider.ShouldElide(start, end) || (dstbugs.Bug("rangekey-delete-elided-early") && keys[j].Kind() == base.InternalKeyKindRangeKeyDelete)) {
 			continue
 		}
 		keys[k] = keys[j]

@@ -116,6 +116,10 @@ type w1cfg struct {
 	// whose result is the newest operand (w1Merger): the model reads a
 	// Merge as a Set, and Pebble's merging must still pick the newest.
 	merges bool
+	// rangeKeys has writers write range keys (RangeKeySet, Unset, Delete)
+	// and readers check them, masking too under crdbKeys (w1Model's
+	// range-key slots).
+	rangeKeys bool
 
 	chk *w1Checks // the run's named checks (set by w1, not drawn)
 }
@@ -163,6 +167,7 @@ func drawW1(seed uint64) w1cfg {
 			c.ingestBand = max(4, c.keys/4) &^ 3
 		}
 	}
+	c.rangeKeys = r.IntN(2) == 0
 	if c.walLayout == walFailover {
 		unhealthy := []time.Duration{20, 50, 100, 200}[r.IntN(4)] * time.Millisecond
 		c.failover = wal.FailoverOptions{
@@ -395,9 +400,13 @@ func w1Value(key int, id uint32, size int) []byte {
 // ---- the model ----
 
 type w1Op struct {
-	kind   byte // 's' set, 'd' delete, 'r' delete range [key, end)
+	// 's' set, 'm' merge, 'd' delete, 'x' single delete, 'r' delete range
+	// [key, end); on range-key slots (w1Model.slot): 'R' set to id (0: an
+	// unset) every stride-th slot in [key, end), 'D' clear [key, end).
+	kind   byte
 	key    int
 	end    int
+	stride int
 	id     uint32
 	nbytes int
 }
@@ -431,6 +440,13 @@ func (b *w1Batch) end() base.SeqNum {
 type w1Model struct {
 	keyBytes [][]byte       // key i (key)
 	keyIdx   map[string]int // keyIndex
+	// A state is a value id per key (0: absent), then, with range keys,
+	// one per (unit, suffix) (slot): a range key's value there. A unit is
+	// what range-key bounds can split: a key, or a roach key's four
+	// versions under crdbKeys (bounds are bare keys there).
+	units, nsfx, nslots int
+	sfx                 [][]byte // the range-key suffixes, newest first
+	sfxTS               []int    // their timestamps (wall*100+logical; crdbKeys)
 	// minFormat is the format every Open must find at least (C16): the
 	// configured one, raised by each ratchet that returned; maxFormat
 	// the highest one asked for.
@@ -461,8 +477,52 @@ func newW1Model(c w1cfg) *w1Model {
 		m.keyBytes = append(m.keyBytes, k)
 		m.keyIdx[string(k)] = i
 	}
+	m.units, m.nslots = c.keys, c.keys
+	switch {
+	case c.rangeKeys && c.crdbKeys:
+		// Between the points' timestamps (3.0, 2.5, 2.0), so a mask
+		// hides some versions and not others.
+		m.units = c.keys / 4
+		m.sfxTS = []int{400, 201, 100}
+		for _, ts := range m.sfxTS {
+			m.sfx = append(m.sfx, dstcrdb.NewTimestampSuffix(uint64(ts/100), uint32(ts%100)))
+		}
+	case c.rangeKeys:
+		m.sfx = [][]byte{nil} // the default comparer has no suffixes
+	}
+	m.nsfx = len(m.sfx)
+	m.nslots = c.keys + m.units*m.nsfx
 	return m
 }
+
+// unitKey is unit u's first key (u = units: the upper bound of all).
+func (m *w1Model) unitKey(u int) int {
+	if m.cfg.crdbKeys {
+		return 4 * u
+	}
+	return u
+}
+
+func (m *w1Model) unitOf(k int) int {
+	if m.cfg.crdbKeys {
+		return k / 4
+	}
+	return k
+}
+
+// slot is the state's index of the range key at unit u, suffix s.
+func (m *w1Model) slot(u, s int) int { return m.cfg.keys + u*m.nsfx + s }
+
+func (m *w1Model) slotName(i int) string {
+	if i < m.cfg.keys {
+		return fmt.Sprintf("k%03d", i)
+	}
+	u, s := (i-m.cfg.keys)/m.nsfx, (i-m.cfg.keys)%m.nsfx
+	return fmt.Sprintf("rk%03d@%d", m.unitKey(u), s)
+}
+
+// pointTS is versioned key k's timestamp (w1CRDBKey), 0 for a bare key.
+func pointTS(k int) int { return []int{0, 300, 205, 200}[k%4] }
 
 // checkFormat is C16: an open DB's format is at least every format a
 // ratchet returned for (and the configured one, which Open ratchets to),
@@ -525,9 +585,11 @@ func apply(state []uint32, b *w1Batch) {
 			state[op.key] = op.id
 		case 'd', 'x': // 'x' a SingleDelete: it meets exactly one Set (sdBand)
 			state[op.key] = 0
-		case 'r':
-			for k := op.key; k < op.end; k++ {
-				state[k] = 0
+		case 'r', 'D':
+			clear(state[op.key:op.end])
+		case 'R':
+			for i := op.key; i < op.end; i += op.stride {
+				state[i] = op.id
 			}
 		}
 	}
@@ -535,7 +597,7 @@ func apply(state []uint32, b *w1Batch) {
 
 // stateAt is the state with exactly the batches below sequence number s.
 func (m *w1Model) stateAt(s base.SeqNum) []uint32 {
-	state := make([]uint32, m.cfg.keys)
+	state := make([]uint32, m.nslots)
 	for _, b := range m.sequenced() {
 		if b.seq >= s {
 			break
@@ -553,9 +615,9 @@ func (m *w1Model) stateAt(s base.SeqNum) []uint32 {
 // past: so the states without it are candidates too.
 func (m *w1Model) statesIn(lo, hi base.SeqNum) (states [][]uint32, at []base.SeqNum) {
 	seq := m.sequenced()
-	states, at = statesOf(m.cfg.keys, seq, lo, hi)
+	states, at = statesOf(m.nslots, seq, lo, hi)
 	if slices.ContainsFunc(seq, func(b *w1Batch) bool { return b.ingest && !b.acked }) {
-		s2, a2 := statesOf(m.cfg.keys, slices.DeleteFunc(slices.Clone(seq), func(b *w1Batch) bool { return b.ingest && !b.acked }), lo, hi)
+		s2, a2 := statesOf(m.nslots, slices.DeleteFunc(slices.Clone(seq), func(b *w1Batch) bool { return b.ingest && !b.acked }), lo, hi)
 		states, at = append(states, s2...), append(at, a2...)
 	}
 	return states, at
@@ -579,7 +641,7 @@ func (m *w1Model) describe(state []uint32) string {
 	var parts []string
 	for k, id := range state {
 		if id != 0 {
-			parts = append(parts, fmt.Sprintf("k%03d=%d", k, id))
+			parts = append(parts, fmt.Sprintf("%s=%d", m.slotName(k), id))
 		}
 	}
 	return "{" + strings.Join(parts, " ") + "}"
@@ -602,7 +664,7 @@ func w1Included(b *w1Batch, s base.SeqNum, withLast bool, inFlight *w1Batch) boo
 // w1Matches returns every way the batches seq (in sequence order) explain
 // got, read at sequence number visible, by boundary; and the ingest in
 // flight, if any.
-func w1Matches(keys int, seq []*w1Batch, got []uint32, visible base.SeqNum) (matches []w1Match, inFlight *w1Batch, err error) {
+func w1Matches(nslots int, seq []*w1Batch, got []uint32, visible base.SeqNum) (matches []w1Match, inFlight *w1Batch, err error) {
 	// The recovered state must be the WAL's batches below some boundary,
 	// with every acknowledged ingest, and perhaps the one in flight, each
 	// at its own sequence number.
@@ -625,7 +687,7 @@ func w1Matches(keys int, seq []*w1Batch, got []uint32, visible base.SeqNum) (mat
 		if withLast && inFlight == nil {
 			continue
 		}
-		prefix := make([]uint32, keys)
+		prefix := make([]uint32, nslots)
 		try := func(s base.SeqNum, from int) {
 			state := slices.Clone(prefix)
 			for _, b := range seq[from:] {
@@ -659,7 +721,7 @@ func w1Matches(keys int, seq []*w1Batch, got []uint32, visible base.SeqNum) (mat
 // the durable floor (C1). It drops the batches at or after S, which the
 // crash took, and every batch that never got a sequence number.
 func (m *w1Model) recoverAt(got []uint32, visible base.SeqNum, kill bool) (base.SeqNum, error) {
-	matches, inFlight, err := w1Matches(m.cfg.keys, m.sequenced(), got, visible)
+	matches, inFlight, err := w1Matches(m.nslots, m.sequenced(), got, visible)
 	if err != nil {
 		return 0, err
 	}
@@ -677,14 +739,14 @@ func (m *w1Model) recoverAt(got []uint32, visible base.SeqNum, kill bool) (base.
 				lost = append(lost, fmt.Sprintf("%s @%d", b.name, b.seq))
 			}
 		}
-		if ms, _, _ := w1Matches(m.cfg.keys, noIngests, got, visible); len(ms) > 0 && len(lost) > 0 {
+		if ms, _, _ := w1Matches(m.nslots, noIngests, got, visible); len(ms) > 0 && len(lost) > 0 {
 			return 0, fmt.Errorf("C1: the recovered state is the batches below %d without the acknowledged ingests (lost one of: %s)", ms[len(ms)-1].s, strings.Join(lost, ", "))
 		}
 		want := m.stateAt(m.durable)
 		var diffs []string
 		for k := range got {
 			if got[k] != want[k] {
-				diffs = append(diffs, fmt.Sprintf("k%03d: got %d, the durable floor's state has %d", k, got[k], want[k]))
+				diffs = append(diffs, fmt.Sprintf("%s: got %d, the durable floor's state has %d", m.slotName(k), got[k], want[k]))
 			}
 		}
 		if len(diffs) > 8 {
@@ -743,7 +805,7 @@ func (m *w1Model) whoWrote(id uint32) string {
 	}
 	for _, b := range m.batches {
 		for _, op := range b.ops {
-			if (op.kind == 's' || op.kind == 'm') && op.id == id {
+			if (op.kind == 's' || op.kind == 'm' || op.kind == 'R') && op.id == id {
 				return fmt.Sprintf("%d was written by %s, seq %d, acked %v", id, b.name, b.seq, b.acked)
 			}
 		}
@@ -782,13 +844,37 @@ func visible(d *DB) base.SeqNum { return d.mu.versions.visibleSeqNum.Load() }
 // readAll scans the whole keyspace with an iterator and returns the state
 // it saw and the sequence number it read at.
 func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
-	it, err := d.NewIter(nil)
+	var opts *IterOptions
+	if m.nsfx > 0 {
+		opts = &IterOptions{KeyTypes: IterKeyTypePointsAndRanges}
+	}
+	it, err := d.NewIter(opts)
 	if err != nil {
 		return nil, 0, err
 	}
-	got := make([]uint32, m.cfg.keys)
+	got := make([]uint32, m.nslots)
 	prev := -1 // keys sort by index, in either key format
 	for valid := it.First(); valid; valid = it.Next() {
+		hasPoint, hasRange := it.HasPointAndRange()
+		if hasRange && it.RangeKeyChanged() {
+			rs, re, keys, err := m.rangeKey(it)
+			if err != nil {
+				it.Close()
+				return nil, 0, err
+			}
+			if m.unitKey(m.unitOf(rs)) != rs || m.unitKey(m.unitOf(re)) != re {
+				it.Close()
+				return nil, 0, fmt.Errorf("C5: an unbounded scan's range key [%s, %s) is cut inside a roach key (no range key bound is there)", m.slotName(rs), m.slotName(re))
+			}
+			for u := m.unitOf(rs); u < m.unitOf(re); u++ {
+				for _, rk := range keys {
+					got[m.slot(u, rk[0])] = uint32(rk[1])
+				}
+			}
+		}
+		if !hasPoint {
+			continue
+		}
 		k, ok := m.keyIndex(it.Key())
 		if !ok {
 			it.Close()
@@ -814,6 +900,248 @@ func readAll(d *DB, m *w1Model) ([]uint32, base.SeqNum, error) {
 		return nil, 0, err
 	}
 	return got, seq, nil
+}
+
+// rangeKey reads the iterator's range key: its bounds (key indexes, at
+// unit boundaries) and its keys (suffix index, value id), in suffix order.
+func (m *w1Model) rangeKey(it *Iterator) (start, end int, keys [][2]int, err error) {
+	s, e := it.RangeBounds()
+	var ok1, ok2 bool
+	start, ok1 = m.keyIdx[string(s)]
+	end, ok2 = m.keyIdx[string(e)]
+	if !ok1 || !ok2 || start >= end {
+		return 0, 0, nil, fmt.Errorf("C4: a range key's bounds are no keys written: [%q, %q)", s, e)
+	}
+	for _, rk := range it.RangeKeys() {
+		si := slices.IndexFunc(m.sfx, func(x []byte) bool { return bytes.Equal(x, rk.Suffix) })
+		if si < 0 {
+			return 0, 0, nil, fmt.Errorf("C4: range key [%s, %s) has a suffix never written: %q", m.slotName(start), m.slotName(end), rk.Suffix)
+		}
+		id, err := m.decode(m.cfg.keys, rk.Value)
+		if err != nil {
+			return 0, 0, nil, fmt.Errorf("C4: range key [%s, %s)@%d: %v", m.slotName(start), m.slotName(end), si, err)
+		}
+		if n := len(keys); n > 0 && keys[n-1][0] >= si {
+			return 0, 0, nil, fmt.Errorf("C5: range key [%s, %s): its keys are out of suffix order: @%d after @%d", m.slotName(start), m.slotName(end), si, keys[n-1][0])
+		}
+		keys = append(keys, [2]int{si, int(id)})
+	}
+	return start, end, keys, nil
+}
+
+// rangePositions is what a full scan of an iterator over [lo, hi) with
+// key types kt yields in a state, under a mask at timestamp mask (0: none):
+// every point not masked, and every range key at its start (clipped to
+// lo), with neighbouring units that hold the same range keys as one
+// (defragmented). A position reads "kKKK", then "=ID" for a point, then
+// "[kS,kE)@s=ID..." for a range key over it.
+func (m *w1Model) rangePositions(state []uint32, lo, hi, mask int, kt IterKeyType) (out []string, masked int) {
+	if kt == IterKeyTypePointsOnly { // no range keys, so no mask either
+		for k := lo; k < hi; k++ {
+			if state[k] != 0 {
+				out = append(out, w1Position(k, state[k], 0, 0, nil))
+			}
+		}
+		return out, 0
+	}
+	keysAt := func(k int) [][2]int {
+		var ks [][2]int
+		for s := range m.nsfx {
+			if id := state[m.slot(m.unitOf(k), s)]; id != 0 {
+				ks = append(ks, [2]int{s, int(id)})
+			}
+		}
+		return ks
+	}
+	same := func(a, b [][2]int) bool { return slices.Equal(a, b) }
+	for k := lo; k < hi; k++ {
+		ks := keysAt(k)
+		start := len(ks) > 0 && (k == lo || !same(keysAt(k-1), ks))
+		pt := state[k]
+		if kt == IterKeyTypeRangesOnly {
+			pt = 0
+		}
+		if pt != 0 && mask != 0 && k%4 != 0 {
+			// The newest range key at or below the mask hides the point
+			// versions older than it (RangeKeyMasking).
+			active := 0
+			for _, rk := range ks {
+				if ts := m.sfxTS[rk[0]]; ts <= mask {
+					active = max(active, ts)
+				}
+			}
+			if pointTS(k) < active {
+				pt = 0
+				masked++
+			}
+		}
+		if !start && pt == 0 {
+			continue
+		}
+		var rs, re int
+		if len(ks) > 0 {
+			for rs = k; rs > lo && same(keysAt(rs-1), ks); rs-- {
+			}
+			for re = k + 1; re < hi && same(keysAt(re), ks); re++ {
+			}
+		}
+		out = append(out, w1Position(k, pt, rs, re, ks))
+	}
+	return out, masked
+}
+
+func w1Position(k int, pt uint32, rs, re int, ks [][2]int) string {
+	p := fmt.Sprintf("k%03d", k)
+	if pt != 0 {
+		p += fmt.Sprintf("=%d", pt)
+	}
+	if len(ks) > 0 {
+		p += fmt.Sprintf("[k%03d,k%03d)", rs, re)
+		for _, rk := range ks {
+			p += fmt.Sprintf("@%d=%d", rk[0], rk[1])
+		}
+	}
+	return p
+}
+
+// checkRanges scans an iterator with range keys over random bounds both
+// ways (masked at a random timestamp under crdbKeys), then up to twice
+// more after SetOptions with other bounds, key types or mask (or the same
+// ones: SetOptions' fast path). C5 if a scan's directions disagree or step
+// out of order or bounds; C4 if no one state it may read explains every
+// scan (rangePositions). It returns how many points the masks hid,
+// whether there were range keys, and how many scans it checked.
+//
+// For an indexed batch's iterator, mutate writes more to the batch before
+// each SetOptions (which must refresh the iterator's view of it), and
+// view(scan, state) is what scan reads over a state of the DB: the batch
+// as it was then, on top.
+func checkRanges(r dst.Rand, m *w1Model, kind string,
+	newIter func(*IterOptions) (*Iterator, [][]uint32, error),
+	mutate func(), view func(scan int, state []uint32) []uint32) (masked int, ranges bool, nscans int, err error) {
+	if view == nil {
+		view = func(_ int, state []uint32) []uint32 { return state }
+	}
+	type scan struct {
+		lo, hi, mask int
+		kt           IterKeyType
+		what         string
+		got          []string
+	}
+	draw := func(kt IterKeyType) (*IterOptions, scan) {
+		sc := scan{kt: kt}
+		sc.lo = r.IntN(m.cfg.keys)
+		sc.hi = sc.lo + 1 + r.IntN(m.cfg.keys-sc.lo)
+		o := &IterOptions{KeyTypes: kt, LowerBound: m.key(sc.lo), UpperBound: m.key(sc.hi)}
+		sc.what = fmt.Sprintf("%s [k%03d, k%03d)", map[IterKeyType]string{IterKeyTypePointsOnly: "points", IterKeyTypeRangesOnly: "ranges", IterKeyTypePointsAndRanges: "points and ranges"}[kt], sc.lo, sc.hi)
+		if m.cfg.crdbKeys && r.IntN(3) != 0 {
+			sc.mask = []int{500, 300, 201, 150}[r.IntN(4)]
+			o.RangeKeyMasking.Suffix = dstcrdb.NewTimestampSuffix(uint64(sc.mask/100), uint32(sc.mask%100))
+			sc.what += fmt.Sprintf(" masked at %d", sc.mask)
+		}
+		return o, sc
+	}
+	opts, cur := draw(IterKeyTypePointsAndRanges)
+	it, cands, err := newIter(opts)
+	if err != nil {
+		return 0, false, 0, err
+	}
+	defer it.Close()
+	var scans []scan
+	for round := 0; ; round++ {
+		lo, hi := cur.lo, cur.hi
+		pos := func() (string, error) {
+			k, ok := m.keyIndex(it.Key())
+			if !ok || k < lo || k >= hi {
+				return "", fmt.Errorf("C5: %s iterator (%s) yielded %q", kind, cur.what, it.Key())
+			}
+			hasPoint, hasRange := it.HasPointAndRange()
+			var pt uint32
+			if hasPoint {
+				v, err := it.ValueAndErr()
+				if err != nil {
+					return "", err
+				}
+				if pt, err = m.decode(k, v); err != nil {
+					return "", fmt.Errorf("C4: %s iterator: %v", kind, err)
+				}
+			}
+			var rs, re int
+			var ks [][2]int
+			if hasRange {
+				if rs, re, ks, err = m.rangeKey(it); err != nil {
+					return "", fmt.Errorf("%s iterator: %w", kind, err)
+				}
+				if rs < lo || re > hi || k < rs || k >= re {
+					return "", fmt.Errorf("C5: %s iterator (%s) at k%03d has a range key over [k%03d, k%03d)", kind, cur.what, k, rs, re)
+				}
+			}
+			return w1Position(k, pt, rs, re, ks), nil
+		}
+		var fwd, bwd []string
+		for valid := it.First(); valid; valid = it.Next() {
+			p, err := pos()
+			if err != nil {
+				return 0, false, 0, err
+			}
+			fwd = append(fwd, p)
+		}
+		if err := it.Error(); err != nil {
+			return 0, false, 0, err
+		}
+		for valid := it.Last(); valid; valid = it.Prev() {
+			p, err := pos()
+			if err != nil {
+				return 0, false, 0, err
+			}
+			bwd = append(bwd, p)
+		}
+		if err := it.Error(); err != nil {
+			return 0, false, 0, err
+		}
+		slices.Reverse(bwd)
+		if !slices.Equal(fwd, bwd) {
+			return 0, false, 0, fmt.Errorf("C5: %s iterator (%s): forward %v, backward %v", kind, cur.what, fwd, bwd)
+		}
+		cur.got = fwd
+		scans = append(scans, cur)
+		ranges = ranges || slices.ContainsFunc(fwd, func(p string) bool { return strings.Contains(p, "[") })
+		if round == 2 || r.IntN(2) == 0 {
+			break
+		}
+		// SetOptions: the same options a quarter of the time, else new ones.
+		if r.IntN(4) != 0 {
+			opts, cur = draw([]IterKeyType{IterKeyTypePointsOnly, IterKeyTypeRangesOnly, IterKeyTypePointsAndRanges}[r.IntN(3)])
+		}
+		cur.what = "after SetOptions, " + cur.what
+		if mutate != nil {
+			mutate()
+		}
+		it.SetOptions(opts)
+	}
+	for _, c := range cands {
+		total, ok := 0, true
+		for j, sc := range scans {
+			want, n := m.rangePositions(view(j, c), sc.lo, sc.hi, sc.mask, sc.kt)
+			if !slices.Equal(sc.got, want) {
+				ok = false
+				break
+			}
+			total += n
+		}
+		if ok {
+			return total, ranges, len(scans), nil
+		}
+	}
+	// Report the first scan the latest state doesn't explain.
+	last := cands[len(cands)-1]
+	for j, sc := range scans {
+		if want, _ := m.rangePositions(view(j, last), sc.lo, sc.hi, sc.mask, sc.kt); !slices.Equal(sc.got, want) {
+			return 0, ranges, 0, fmt.Errorf("C4: %s iterator (%s; scans %d) yielded %v, but the latest state it may read yields %v",
+				kind, sc.what, len(scans), sc.got, want)
+		}
+	}
+	return 0, ranges, 0, fmt.Errorf("C4: %s iterator: no one state it may read explains its %d scans", kind, len(scans))
 }
 
 // A move is one iterator call and what it returned: whether the iterator
@@ -1513,7 +1841,7 @@ func w1CheckCkpt(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machin
 		}
 		return fmt.Errorf("C6: checkpoint %s: %v", ck.dir, err)
 	}
-	matches, _, err := w1Matches(c.keys, ck.batches, got, seq)
+	matches, _, err := w1Matches(m.nslots, ck.batches, got, seq)
 	if err != nil {
 		return fmt.Errorf("C6: checkpoint %s: %v", ck.dir, err)
 	}
@@ -1527,7 +1855,7 @@ func w1CheckCkpt(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machin
 	// prefix of the commit sequence, ingests included: unlike a crash,
 	// where an acknowledged ingest is durable on its own and may outlive
 	// an earlier unsynced batch (the rule above).
-	state := make([]uint32, c.keys)
+	state := make([]uint32, m.nslots)
 	var at []base.SeqNum
 	if slices.Equal(state, got) {
 		at = append(at, 0)
@@ -1621,6 +1949,35 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			for range n {
 				k := c.sdBand + r.IntN(c.keys-c.ingestBand-c.sdBand)
 				var err error
+				if m.nsfx > 0 && r.IntN(6) == 0 {
+					u0 := r.IntN(m.units)
+					u1 := min(m.units, u0+1+r.IntN(4))
+					sx := r.IntN(m.nsfx)
+					lo, hi := m.key(m.unitKey(u0)), m.key(m.unitKey(u1))
+					span := fmt.Sprintf("k%03d-k%03d", m.unitKey(u0), m.unitKey(u1))
+					switch x := r.IntN(5); {
+					case x < 3:
+						id := m.newValue(c.keys, 12)
+						mb.ops = append(mb.ops, w1Op{kind: 'R', key: m.slot(u0, sx), end: m.slot(u1, sx), stride: m.nsfx, id: id})
+						names = append(names, fmt.Sprintf("rangekeyset %s@%d=%d", span, sx, id))
+						err = b.RangeKeySet(lo, hi, m.sfx[sx], m.value(id), nil)
+						h.Sometimes("RangeKeySet")
+					case x == 3:
+						mb.ops = append(mb.ops, w1Op{kind: 'R', key: m.slot(u0, sx), end: m.slot(u1, sx), stride: m.nsfx})
+						names = append(names, fmt.Sprintf("rangekeyunset %s@%d", span, sx))
+						err = b.RangeKeyUnset(lo, hi, m.sfx[sx], nil)
+						h.Sometimes("RangeKeyUnset")
+					default:
+						mb.ops = append(mb.ops, w1Op{kind: 'D', key: m.slot(u0, 0), end: m.slot(u1, 0)})
+						names = append(names, fmt.Sprintf("rangekeydel %s", span))
+						err = b.RangeKeyDelete(lo, hi, nil)
+						h.Sometimes("RangeKeyDelete")
+					}
+					if err != nil {
+						fail("batch op: %v", err)
+					}
+					continue
+				}
 				switch x := r.IntN(20); {
 				case x < 14 && c.merges && r.IntN(3) == 0:
 					id := m.newValue(k, valueSize())
@@ -1852,8 +2209,121 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		h.Sometimes("read at an eventually file-only snapshot")
 	}
 
+	// indexedOnce reads through an indexed batch that it writes and then
+	// discards: its iterator (checkRanges) sees the DB at one state with
+	// the batch on top, and SetOptions refreshes it to the batch's later
+	// writes; a Get sees the batch at once.
+	indexedOnce := func() {
+		ib := cur.NewIndexedBatch()
+		defer ib.Close()
+		var ops []w1Op
+		var marks []int // len(ops) at each scan
+		write := func() {
+			for range 1 + r.IntN(6) {
+				k := r.IntN(c.keys)
+				var err error
+				switch x := r.IntN(10); {
+				case x < 4:
+					id := m.newValue(k, valueSize())
+					ops = append(ops, w1Op{kind: 's', key: k, id: id})
+					err = ib.Set(m.key(k), m.value(id), nil)
+				case x < 5:
+					id := m.newValue(k, valueSize())
+					ops = append(ops, w1Op{kind: 'm', key: k, id: id})
+					err = ib.Merge(m.key(k), m.value(id), nil)
+				case x < 7:
+					ops = append(ops, w1Op{kind: 'd', key: k})
+					err = ib.Delete(m.key(k), nil)
+				case x < 8 || m.nsfx == 0:
+					end := min(c.keys, k+1+r.IntN(8))
+					ops = append(ops, w1Op{kind: 'r', key: k, end: end})
+					err = ib.DeleteRange(m.key(k), m.key(end), nil)
+				default:
+					u0 := r.IntN(m.units)
+					u1 := min(m.units, u0+1+r.IntN(4))
+					sx := r.IntN(m.nsfx)
+					lo, hi := m.key(m.unitKey(u0)), m.key(m.unitKey(u1))
+					if x == 8 {
+						id := m.newValue(c.keys, 12)
+						ops = append(ops, w1Op{kind: 'R', key: m.slot(u0, sx), end: m.slot(u1, sx), stride: m.nsfx, id: id})
+						err = ib.RangeKeySet(lo, hi, m.sfx[sx], m.value(id), nil)
+					} else {
+						ops = append(ops, w1Op{kind: 'D', key: m.slot(u0, 0), end: m.slot(u1, 0)})
+						err = ib.RangeKeyDelete(lo, hi, nil)
+					}
+				}
+				if err != nil {
+					fail("indexed batch op: %v", err)
+				}
+			}
+			marks = append(marks, len(ops))
+		}
+		write()
+		view := func(scan int, state []uint32) []uint32 {
+			st := slices.Clone(state)
+			apply(st, &w1Batch{ops: ops[:marks[scan]]})
+			return st
+		}
+		_, _, nscans, err := checkRanges(r, m, "indexed batch", func(o *IterOptions) (*Iterator, [][]uint32, error) {
+			lo := visible(cur)
+			it, err := ib.NewIter(o)
+			cands, _ := m.statesIn(lo, visible(cur))
+			return it, cands, err
+		}, write, view)
+		switch {
+		case err != nil && !diskErr(err):
+			fail("%v", err)
+			return
+		case err == nil:
+			h.Sometimes("an indexed batch's iterator checked")
+			if nscans > 1 {
+				h.Sometimes("an indexed batch's iterator checked after a refresh")
+			}
+		}
+		// A Get through the batch sees all of it, over the DB's state now.
+		k := r.IntN(c.keys)
+		lo := visible(cur)
+		v, closer, err := ib.Get(m.key(k))
+		if closer != nil {
+			defer closer.Close()
+		}
+		states, _ := m.statesIn(lo, visible(cur))
+		marks = append(marks, len(ops))
+		for i := range states {
+			states[i] = view(len(marks)-1, states[i])
+		}
+		if err := checkGet(m, k, v, err, states); err != nil && !diskErr(err) {
+			fail("C4: indexed batch get: %v", err)
+		}
+	}
+
 	readOnce := func() {
 		k := r.IntN(c.keys)
+		if r.IntN(10) == 0 {
+			indexedOnce()
+			return
+		}
+		if (m.nsfx > 0 && r.IntN(3) == 0) || r.IntN(8) == 0 {
+			masked, ranges, nscans, err := checkRanges(r, m, "db", func(o *IterOptions) (*Iterator, [][]uint32, error) {
+				lo := visible(cur)
+				it, err := cur.NewIter(o)
+				cands, _ := m.statesIn(lo, visible(cur))
+				return it, cands, err
+			}, nil, nil)
+			switch {
+			case err != nil && !diskErr(err):
+				fail("%v", err)
+			case err == nil && ranges:
+				h.Sometimes("an iterator read range keys")
+			}
+			if masked > 0 {
+				h.Sometimes("a range key masked a point")
+			}
+			if nscans > 1 {
+				h.Sometimes("an iterator checked after SetOptions")
+			}
+			return
+		}
 		switch x := r.IntN(4); {
 		case x == 0 && efos:
 			efosOnce(k, nil, -1, nil)
@@ -1943,6 +2413,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		var names []string
 		if excise {
 			mb.ops = append(mb.ops, w1Op{kind: 'r', key: lo, end: hi})
+			if m.nsfx > 0 { // an excise takes the span's range keys too
+				mb.ops = append(mb.ops, w1Op{kind: 'D', key: m.slot(m.unitOf(lo), 0), end: m.slot(m.unitOf(hi), 0)})
+			}
 			names = append(names, fmt.Sprintf("excise k%03d-k%03d", lo, hi))
 		}
 		path := fmt.Sprintf("ingest-%d.sst", nextIngest)
@@ -2052,7 +2525,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		}
 		// C7: visible at once, shadowing what was there.
 		for _, op := range mb.ops {
-			if op.kind == 'r' {
+			if op.kind == 'r' || op.kind == 'D' {
 				continue
 			}
 			lo := visible(cur)
@@ -2330,6 +2803,13 @@ func checkGet(m *w1Model, k int, v []byte, err error, states [][]uint32) error {
 func w1Quiet(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, d *DB, c w1cfg) error {
 	check := func(when string) error {
 		got, seq, err := readAll(d, m)
+		// A read the faulty phase failed may still be in flight (a table
+		// open another reader shares): it surfaces once, and a retry reads.
+		for attempt := 0; diskErr(err) && when == "at the start" && attempt < 50; attempt++ {
+			h.Sometimes("quiet run: a read failed by the faulty phase surfaced")
+			w.Sleep(100 * time.Millisecond)
+			got, seq, err = readAll(d, m)
+		}
 		if err != nil {
 			return fmt.Errorf("quiet run, %s: %v", when, err)
 		}

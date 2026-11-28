@@ -30,6 +30,7 @@ type f15FS struct {
 	vfs.FS
 	target atomic.Value // string: the file name's suffix
 	armed  atomic.Bool
+	skip   atomic.Int64 // reads of the target to let through first
 }
 
 type f15File struct {
@@ -52,7 +53,7 @@ func (fs *f15FS) Open(name string, opts ...vfs.OpenOption) (vfs.File, error) {
 
 func (f *f15File) fail() bool {
 	t, _ := f.fs.target.Load().(string)
-	return f.fs.armed.Load() && t != "" && strings.HasSuffix(f.name, t)
+	return f.fs.armed.Load() && t != "" && strings.HasSuffix(f.name, t) && f.fs.skip.Add(-1) < 0
 }
 
 func (f *f15File) ReadAt(p []byte, off int64) (int, error) {

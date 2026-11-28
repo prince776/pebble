@@ -1368,7 +1368,7 @@ func (i *Iterator) constructPointIter(
 			// during a call to SetOptions—in this case, we need to reconstruct
 			// the point iterator to add the batch rangedel iterator.
 			var rangeDelIter keyspan.FragmentIterator
-			if i.batch.rangeDelIter.Count() > 0 {
+			if i.batch.rangeDelIter.Count() > 0 && !dstbugs.Bug("batch-iter-drops-rangedels") {
 				rangeDelIter = &i.batch.rangeDelIter
 			}
 			mlevels = append(mlevels, mergingIterLevel{

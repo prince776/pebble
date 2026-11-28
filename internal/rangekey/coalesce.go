@@ -5,6 +5,7 @@
 package rangekey
 
 import (
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"math"
 	"slices"
 
@@ -90,6 +91,17 @@ func CoalesceInto(
 		if keys[i].Kind() == base.InternalKeyKindRangeKeyDelete {
 			deleteIdx = i
 			break
+		}
+		if dstbugs.Bug("rangekey-unset-ignored") && keys[i].Kind() == base.InternalKeyKindRangeKeyUnset {
+			continue
+		}
+		if dstbugs.Bug("rangekey-set-older-wins") && keys[i].Kind() == base.InternalKeyKindRangeKeySet {
+			if j := slices.IndexFunc(dst, func(k keyspan.Key) bool {
+				return k.Kind() == base.InternalKeyKindRangeKeySet && suffixCmp(k.Suffix, keys[i].Suffix) == 0
+			}); j >= 0 {
+				dst[j] = keys[i] // the older Set takes the newer one's place
+				continue
+			}
 		}
 		dst = append(dst, keys[i])
 	}

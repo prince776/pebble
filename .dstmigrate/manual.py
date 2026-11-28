@@ -487,6 +487,47 @@ sub('iterator.go', 'i.readSampling.bytesUntilReadSampling += uint64(__w.Rand().U
     'i.readSampling.bytesUntilReadSampling += uint64(i.readState.db.opts.World.Rand().Int64N(int64(2 * uint32(samplingPeriod))))')
 sub('iterator.go', 'if __w.Rand().Uint64N(i.readSampling.bytesUntilReadSampling) > bytesRead {',
     'if uint64(i.readState.db.opts.World.Rand().Int64N(int64(i.readSampling.bytesUntilReadSampling))) > bytesRead {')
+# An indexed batch's skiplists draw node heights from a generator seeded
+# from the global one (batchskl Init), so a simulated run that reads
+# through indexed batches isn't decided by its seed (seed 31 differed
+# between runs). Batches with a simulated World seed them from it, as the
+# memtables draw from it (SetRand above).
+sub('internal/batchskl/skl.go', '''// Init the skiplist to empty and re-initialize.''', '''// SetSeed reseeds the generator that draws node heights (a simulation's
+// batches seed it from their World, so a run is decided by its seed).
+func (s *Skiplist) SetSeed(seed uint64) { s.rand.Seed(0, seed) }
+
+// Init the skiplist to empty and re-initialize.''')
+sub('batch.go', '''	i.batch.index.Init(&i.batch.data, comparer.Compare, comparer.AbbreviatedKey)
+''', '''	i.batch.index.Init(&i.batch.data, comparer.Compare, comparer.AbbreviatedKey)
+	i.batch.dstSeed(i.batch.index)
+''')
+for kind in ('rangeDelIndex', 'rangeKeyIndex'):
+    s_old = '''b.%s = batchskl.NewSkiplist(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)''' % kind
+    s_new = s_old + "\n\t\t\tb.dstSeed(b.%s)" % kind
+    # two sites each (apply, and the deferred op), different indents
+    src = open('batch.go').read()
+    assert src.count(s_old) == 2, (kind, src.count(s_old))
+    src = src.replace('''\t\t\t\t\t\t''' + s_old, '''\t\t\t\t\t\t''' + s_old + "\n\t\t\t\t\t\tb.dstSeed(b.%s)" % kind)
+    src = src.replace('''\t\t\t''' + s_old + "\n\t\t}", '''\t\t\t''' + s_old + "\n\t\t\tb.dstSeed(b.%s)\n\t\t}" % kind)
+    open('batch.go', 'w').write(src)
+sub('batch.go', '''	if b.index != nil {
+		b.index.Init(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+	}
+}''', '''	if b.index != nil {
+		b.index.Init(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+		b.dstSeed(b.index)
+	}
+}
+
+// dstSeed seeds a skiplist of b's from b's DB's World, if simulated.
+func (b *Batch) dstSeed(s *batchskl.Skiplist) {
+	if b.db != nil {
+		if w := b.db.opts.World; w != nil && w.Simulated() {
+			s.SetSeed(w.Rand().Uint64())
+		}
+	}
+}''')
+
 # invariants.Sometimes is Pebble's buggify: no World reaches it (44 call
 # sites, no owner), so it is dst.Current's one use (approved).
 sub('internal/invariants/on.go', '''	return rand.Uint32N(100) < uint32(percent)''', '''	return dst.Current().Rand().IntN(100) < percent //dst:ok no World reaches invariants (Prince, checkpoint 1)''')
@@ -1210,7 +1251,7 @@ sub('sstable/blob/blob.go', '''		w.stats.FileLen += uint64(len(footerBuf))
 	}()
 	if err != nil {
 		w.err = err
-		if !finished || !dstbugs.Fix("blob-abort-after-finish") {
+		if !dstbugs.Fix("blob-abort-after-finish") || !finished {
 			w.w.Abort()
 		}''')
 imports('sstable/blob/blob.go', DB_)
@@ -1340,7 +1381,7 @@ imports('open.go', DB_)
 # have rotated it), so copy all of it.
 sub('checkpoint.go', '''	manifestSize := d.mu.versions.manifest.Size()
 ''', '''	manifestSize := d.mu.versions.manifest.Size()
-	if d.mu.versions.manifest == nil && dstbugs.Fix("checkpoint-empty-manifest") {
+	if dstbugs.Fix("checkpoint-empty-manifest") && d.mu.versions.manifest == nil {
 		// No version edit since Open loaded this MANIFEST (the first one
 		// rotates it), so the whole file is the current version.
 		fi, err := d.opts.FS.Stat(base.MakeFilepath(d.opts.FS, d.dirname, base.FileTypeManifest, manifestFileNum))
@@ -1381,7 +1422,7 @@ func (a *Marker) SyncDir() error {
 ''')
 sub('version_set.go', '''	if err == nil {
 		// NB: Move() is responsible for syncing the data directory.
-		if err = vs.manifestMarker.Move(''', '''	if err == nil && dstbugs.Fix("manifest-durable-before-marker") {
+		if err = vs.manifestMarker.Move(''', '''	if dstbugs.Fix("manifest-durable-before-marker") && err == nil {
 		// Upstream 79b311b8: make the MANIFEST durable before the marker.
 		if err = vs.manifestMarker.SyncDir(); err != nil {
 			vs.opts.Logger.Fatalf("MANIFEST directory sync failed: %v", err)
@@ -1423,7 +1464,7 @@ sub('checkpoint.go', '''	if err := manifestMarker.Move(base.MakeFilename(base.Fi
 # validation to finish.
 sub('open.go', '''		if r := recover(); db == nil {
 			// If there's an unused, recycled memtable, we need to release its memory.''', '''		if r := recover(); db == nil {
-			if compactionSchedulerRegistered && dstbugs.Fix("open-error-waits-for-background-work") {
+			if dstbugs.Fix("open-error-waits-for-background-work") && compactionSchedulerRegistered {
 				// Stop and wait for background work as Close does, before
 				// releasing what it uses.
 				d.compactionScheduler.Unregister()
@@ -1458,13 +1499,13 @@ sub('excise.go', '''		if kv := iters.Point().SeekLT(exciseSpanStart, base.SeekLT
 			leftTable.ExtendPointKeyBounds(cmp, originalTable.PointKeyBounds.Smallest(), kv.K.Clone())
 		}''', '''		if kv := iters.Point().SeekLT(exciseSpanStart, base.SeekLTFlagsNone); kv != nil {
 			leftTable.ExtendPointKeyBounds(cmp, originalTable.PointKeyBounds.Smallest(), kv.K.Clone())
-		} else if err := iters.Point().Error(); err != nil && dstbugs.Fix("excise-bounds-check-iter-error") {
-			return err
+		} else if dstbugs.Fix("excise-bounds-check-iter-error") && iters.Point().Error() != nil {
+			return iters.Point().Error()
 		}''')
 sub('excise.go', '''			rightTable.ExtendPointKeyBounds(cmp, kv.K.Clone(), originalTable.PointKeyBounds.Largest())
 		}''', '''			rightTable.ExtendPointKeyBounds(cmp, kv.K.Clone(), originalTable.PointKeyBounds.Largest())
-		} else if err := iters.Point().Error(); err != nil && dstbugs.Fix("excise-bounds-check-iter-error") {
-			return err
+		} else if dstbugs.Fix("excise-bounds-check-iter-error") && iters.Point().Error() != nil {
+			return iters.Point().Error()
 		}''')
 
 # F16 (fixed upstream after the base by 4e40d1dc, a benchmark item, which
@@ -1503,7 +1544,7 @@ sub('vfs/atomicfs/marker.go', '''	if err := f.Close(); err != nil {
 	// Remove the now defunct file.''', '''	if err := f.Close(); err != nil {
 		return err
 	}
-	if oldFilename != "" && dstbugs.Fix("marker-durable-before-removing-old") {
+	if dstbugs.Fix("marker-durable-before-removing-old") && oldFilename != "" {
 		// The new marker is durable before the old one can go.
 		if err := a.dirFD.Sync(); err != nil {
 			// Fsync errors are unrecoverable (as below).
@@ -1547,7 +1588,7 @@ sub('checkpoint.go', '''		visitKeyValue: func(startOff, endOff int, section, key
 			}''', '''		visitKeyValue: func(startOff, endOff int, section, key, value string) error {
 			if section == "WAL Failover" {
 				buf.WriteString("# ")
-			} else if section == "Options" && key == "wal_dir" && dstbugs.Fix("checkpoint-drops-wal-dir") {
+			} else if dstbugs.Fix("checkpoint-drops-wal-dir") && section == "Options" && key == "wal_dir" {
 				buf.WriteString("# ")
 			}''')
 
@@ -1622,7 +1663,7 @@ sub('wal/failover_manager.go', '''	fmOpts := failoverMonitorOptions{
 		logger:          o.Logger,
 	}''')
 sub('wal/failover_manager.go', '''				if switchDir {
-					lastWriter.numSwitches++''', '''				if !switchDir && writerErr != nil && m.opts.logger != nil && dstbugs.Fix("failover-fail-stops-when-stuck") {
+					lastWriter.numSwitches++''', '''				if dstbugs.Fix("failover-fail-stops-when-stuck") && !switchDir && writerErr != nil && m.opts.logger != nil {
 					// A writer with an error never writes again, and there
 					// is no switch: fail-stop, as the standalone WAL does on a
 					// write error, rather than block every commit forever.
@@ -1634,8 +1675,9 @@ sub('wal/failover_manager.go', '''					if m.mu.writer != nil {
 						_ = m.mu.writer.switchToNewDir(dir)
 					}
 					m.mu.Unlock()''', '''					if m.mu.writer != nil {
-						if err := m.mu.writer.switchToNewDir(dir); err != nil && writerErr != nil && m.opts.logger != nil &&
-							dstbugs.Fix("failover-fail-stops-when-stuck") {
+						if !dstbugs.Fix("failover-fail-stops-when-stuck") {
+							_ = m.mu.writer.switchToNewDir(dir)
+						} else if err := m.mu.writer.switchToNewDir(dir); err != nil && writerErr != nil && m.opts.logger != nil {
 							m.mu.Unlock()
 							m.opts.logger.Fatalf("pebble: WAL %s failed and failover can't switch: %v (%v)", m.opts.dirs[1-dirIndex].Dirname, writerErr, err)
 							continue
@@ -1775,6 +1817,103 @@ sub('internal/compact/iterator.go', '''		case base.InternalKeyKindSet, base.Inte
 			// This SingleDelete deletes the Set/Merge, and we can now elide the
 			// SingleDel as well.''')
 imports('internal/compact/iterator.go', DB_)
+# F23 compaction-first-checks-error: compact.Iter.First doesn't read its
+# input's error when the input's First returns nil, and the interleaving
+# iterator's Close drops a range-key error. So a compaction whose first
+# input range-key block read fails (EIO) sees an empty input, writes no
+# output, succeeds and deletes its inputs: every key in them is lost.
+# Candidate fix: First reads the input's error when it returns nil, as
+# iterNext does.
+sub('internal/compact/iterator.go', '''		i.iterKV = i.iter.First()
+		i.nextMeta = base.KVMeta{}
+	}
+
+	if i.iterKV != nil {
+		i.curSnapshotIdx, i.curSnapshotSeqNum = i.cfg.Snapshots.IndexAndSeqNum(i.iterKV.SeqNum())
+	}''', '''		i.iterKV = i.iter.First()
+		i.nextMeta = base.KVMeta{}
+	}
+
+	if i.iterKV != nil {
+		i.curSnapshotIdx, i.curSnapshotSeqNum = i.cfg.Snapshots.IndexAndSeqNum(i.iterKV.SeqNum())
+	} else if dstbugs.Fix("compaction-first-checks-error") {
+		if err := i.iter.Error(); err != nil {
+			i.err = err
+			return nil
+		}
+	}''')
+
+# Range-key plants, one per operation (W1's checkRanges and readAll, C4):
+# rangekey-set-older-wins: of two RangeKeySets at one suffix, the older
+# wins (coalescing, on reads and in compactions).
+# rangekey-unset-ignored: a RangeKeyUnset shadows nothing.
+sub('internal/rangekey/coalesce.go', '''		if keys[i].Kind() == base.InternalKeyKindRangeKeyDelete {
+			deleteIdx = i
+			break
+		}
+		dst = append(dst, keys[i])''', '''		if keys[i].Kind() == base.InternalKeyKindRangeKeyDelete {
+			deleteIdx = i
+			break
+		}
+		if dstbugs.Bug("rangekey-unset-ignored") && keys[i].Kind() == base.InternalKeyKindRangeKeyUnset {
+			continue
+		}
+		if dstbugs.Bug("rangekey-set-older-wins") && keys[i].Kind() == base.InternalKeyKindRangeKeySet {
+			if j := slices.IndexFunc(dst, func(k keyspan.Key) bool {
+				return k.Kind() == base.InternalKeyKindRangeKeySet && suffixCmp(k.Suffix, keys[i].Suffix) == 0
+			}); j >= 0 {
+				dst[j] = keys[i] // the older Set takes the newer one's place
+				continue
+			}
+		}
+		dst = append(dst, keys[i])''')
+imports('internal/rangekey/coalesce.go', DB_)
+# rangekey-delete-elided-early: a compaction drops a RangeKeyDelete even
+# when older range keys may lie below its output (not the bottommost
+# data): they come back.
+sub('internal/compact/spans.go', '''		if (keys[j].Kind() == base.InternalKeyKindRangeKeyUnset || keys[j].Kind() == base.InternalKeyKindRangeKeyDelete) &&
+			c.elider.ShouldElide(start, end) {''', '''		if (keys[j].Kind() == base.InternalKeyKindRangeKeyUnset || keys[j].Kind() == base.InternalKeyKindRangeKeyDelete) &&
+			(c.elider.ShouldElide(start, end) || (dstbugs.Bug("rangekey-delete-elided-early") && keys[j].Kind() == base.InternalKeyKindRangeKeyDelete)) {''')
+imports('internal/compact/spans.go', DB_)
+# masking-ignores-threshold: every range key masks, not only those at or
+# below RangeKeyMasking.Suffix.
+sub('range_keys.go', '''				if m.suffixCmp(s.Keys[j].Suffix, m.parent.opts.RangeKeyMasking.Suffix) < 0 {
+					continue
+				}''', '''				if m.suffixCmp(s.Keys[j].Suffix, m.parent.opts.RangeKeyMasking.Suffix) < 0 && !dstbugs.Bug("masking-ignores-threshold") {
+					continue
+				}''')
+imports('range_keys.go', DB_)
+
+# setoptions-keeps-key-types: SetOptions' slow path keeps the old key
+# types (points, ranges, or both) when it copies the new options.
+sub('iterator.go', '''	// Slow path.
+
+	// The options changed. Save the new ones to i.opts.
+	if boundsEqual {''', '''	// Slow path.
+	dstOldKeyTypes := i.opts.KeyTypes
+
+	// The options changed. Save the new ones to i.opts.
+	if boundsEqual {''')
+sub('iterator.go', '''	// Even though this is not a positioning operation, the invalidation of the
+	// iterator stack means we cannot optimize Seeks by using Next.
+	i.invalidate()''', '''	if dstbugs.Bug("setoptions-keeps-key-types") {
+		i.opts.KeyTypes = dstOldKeyTypes
+	}
+	// Even though this is not a positioning operation, the invalidation of the
+	// iterator stack means we cannot optimize Seeks by using Next.
+	i.invalidate()''')
+
+# Indexed-batch plants (W1's indexedOnce, C4):
+# batch-refresh-skipped: SetOptions doesn't refresh an iterator's view of
+# its indexed batch: writes made since it was opened stay unseen.
+sub('iterator.go', '''		nextBatchSeqNum := (base.SeqNum(len(i.batch.batch.data)) | base.SeqNumBatchBit)
+		if nextBatchSeqNum != i.batch.batchSeqNum {''', '''		nextBatchSeqNum := (base.SeqNum(len(i.batch.batch.data)) | base.SeqNumBatchBit)
+		if nextBatchSeqNum != i.batch.batchSeqNum && !dstbugs.Bug("batch-refresh-skipped") {''')
+# batch-iter-drops-rangedels: an indexed batch's iterator leaves out the
+# batch's own range deletions: keys it deleted show through.
+sub('db.go', '''			var rangeDelIter keyspan.FragmentIterator
+			if i.batch.rangeDelIter.Count() > 0 {''', '''			var rangeDelIter keyspan.FragmentIterator
+			if i.batch.rangeDelIter.Count() > 0 && !dstbugs.Bug("batch-iter-drops-rangedels") {''')
 
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its

@@ -187,7 +187,7 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 		// allocated memory resources. Note that rather than look for an error, we
 		// look for the return of a nil DB pointer.
 		if r := recover(); db == nil {
-			if compactionSchedulerRegistered && dstbugs.Fix("open-error-waits-for-background-work") {
+			if dstbugs.Fix("open-error-waits-for-background-work") && compactionSchedulerRegistered {
 				// Stop and wait for background work as Close does, before
 				// releasing what it uses.
 				d.compactionScheduler.Unregister()

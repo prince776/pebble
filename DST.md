@@ -993,6 +993,29 @@ F4 fix, only seed 93 fails.
   - Candidate fix (ours): ValueAndErr. DB.Get and Snapshot.Get go through
     getInternal and aren't affected. No other public Get returns
     iter.Value().
+- **F23 `compaction-first-checks-error` (no upstream issue found; the
+  same on master f546ea14).** A compaction whose first read of an input
+  range-key block fails (EIO) loses every key in its inputs.
+  - compact.Iter.First doesn't read its input's error when the input's
+    First returns nil. iterNext does read it, and upstream's f546ea14
+    (#6253) fixed a neighbouring case there.
+  - The interleaving iterator returns nil on a range-key error, and its
+    Close drops that error.
+  - So the compaction sees an empty input, writes no output, succeeds,
+    and deletes its inputs. Points go too, not just the range keys.
+  - Seed 281 of the range-key workload caught it, as C4: two range keys
+    missing. Its JOB 7 compacted "L0 [000061 000066] + L6 [000058] -> L6
+    [] (0B)" right after an EIO reading 000066's range-key block. The
+    debug stack ran from compact.NewRunner through Iter.First and the
+    InterleavingIter to readRangeKeyBlock.
+  - `TestCompactionKeepsDataOnReadError` (real disk): two L0 tables of
+    the same 200 keys, each with a range key. A Get loads their point
+    blocks first, so the compaction's next reads are the range-key block
+    reads. With the first of them failing, Compact returns nil and 0 of
+    200 keys remain. The control without range keys passes: every
+    failing read there fails the compaction.
+  - Candidate fix (ours): First reads the input's error when it returns
+    nil, as iterNext does. Both tests pass with it.
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
@@ -1751,3 +1774,129 @@ some 3.5ms into a 3s phase.
 - **Results:**
   - The plant run passes (26 plants).
   - The no-plant 300-seed sweep, with all fixes, is clean.
+
+## 24. Step 3, the workload: range keys and masking (as built)
+
+- **The model.** With w1cfg.rangeKeys (half the seeds), a state has one
+  more slot per (unit, suffix): the range key's value there, or 0.
+  - A unit is what range-key bounds can split: a key, or under crdbKeys
+    a roach key's four versions (the bounds are bare keys).
+  - The suffixes are timestamps 4.0, 2.1 and 1.0 under crdbKeys. They
+    fall between the points' 3.0, 2.5 and 2.0, so a mask hides some
+    versions and not others. Without crdbKeys there is one empty suffix.
+  - Ops: 'R' sets every stride-th slot (id 0 is an Unset), and 'D'
+    clears a run of slots (RangeKeyDelete, and an excise's range keys).
+  - Because range keys are part of the state, every existing check
+    covers them unchanged: recovery (C1, C2), checkpoints (C6), the quiet
+    run, and C4 reads.
+- **readAll** scans points and ranges together. Each range key's bounds
+  must be keys written, at unit boundaries (C5), with suffixes and values
+  written, in suffix order (C4, C5).
+- **checkRanges** is a reader op, a third of reads when range keys are on.
+  - It scans random bounds forward and backward. Under crdbKeys, two
+    thirds of scans are masked at 5.0, 3.0, 2.01 or 1.5.
+  - The two directions must agree (C5).
+  - Some candidate state must explain every position (C4):
+    - every point the mask doesn't hide;
+    - every range key at its start, clipped to the lower bound;
+    - neighbouring units with the same keys merged (defragmented);
+    - the bounds and keys at each position.
+- **Writers** give a sixth of their ops to RangeKeySet, Unset or Delete
+  (3:1:1), over 1 to 4 units.
+- **Coverage over 300 seeds:**
+  - RangeKeySet in 129, Unset in 127, Delete in 126;
+  - an iterator read range keys in 88;
+  - a range key masked a point in 19.
+- **Plants** (100 seeds each, caught only by their own checks):
+  - `rangekey-set-older-wins` (coalescing): 41.
+  - `rangekey-unset-ignored`: 42.
+  - `rangekey-delete-elided-early` (compaction elision): 33.
+  - `masking-ignores-threshold`: 10 (C4).
+- **F23 was found here** (11.1): a compaction loses its inputs on a
+  range-key block read error. Its fix is in knownFixes.
+- With all fixes, the no-plant 300-seed sweep is clean.
+
+## 25. Step 3, the workload: iterator SetOptions (as built)
+
+- **checkRanges runs up to two more scans after `SetOptions`.** It now
+  runs on every seed: with range keys on, a third of reads; otherwise an
+  eighth.
+  - After each scan, half the time it calls SetOptions and scans again.
+  - Three times in four the new options are fresh: new bounds, key types
+    (points, ranges, or both) and, under crdbKeys, a mask.
+  - The other time they are the same options, which takes SetOptions'
+    fast path.
+  - One candidate state must explain every scan: the iterator's view of
+    the DB doesn't move.
+- **rangePositions takes the key types.**
+  - Points only: every point, and no mask, since there are no range keys.
+  - Ranges only: the range-key starts only.
+- **Coverage over 300 seeds:** an iterator was checked after SetOptions in
+  185 seeds.
+- **Plant `setoptions-keeps-key-types`** (C4, C5): the slow path keeps the
+  old key types. Caught in 52 of 100 seeds.
+  - A first plant, which skipped passing new bounds to the range-key
+    stack, changed nothing. A direct test showed the same results with and
+    without it, because the bounds reach the range keys another way.
+  - So it was replaced, not kept as a plant that can't fail.
+
+## 26. Step 3, the workload: indexed-batch iterators with refresh (as built)
+
+- **indexedOnce**, a tenth of reads, opens an indexed batch, writes to it,
+  reads through it, and discards it.
+  - Writes: 1 to 6 Sets, Merges, Deletes and DeleteRanges, plus
+    RangeKeySet and RangeKeyDelete when range keys are on. Any key works:
+    the batch is never committed.
+  - checkRanges reads through `ib.NewIter`. Before each SetOptions it
+    writes more, and SetOptions must refresh the view.
+  - Scan j must read the DB at one candidate state with the batch's
+    first marks[j] ops on top (view).
+  - A final `ib.Get` must see all of the batch over the DB's state now.
+- **Coverage over 300 seeds:**
+  - an indexed batch's iterator was checked in 191 seeds;
+  - checked after a refresh in 183.
+- **Plants** (C4, 100 seeds each):
+  - `batch-refresh-skipped`: SetOptions doesn't refresh the view. 47.
+  - `batch-iter-drops-rangedels`: the batch's own range deletions are left
+    out of its iterator. 51.
+- With all fixes, the no-plant 300-seed sweep is clean.
+- **Checks widened in the plant run.** Each plant now also counts a check
+  that catches a consequence of its own break:
+  - merge-older-wins counts C5: forward and reverse merges disagree.
+  - singledel-keeps-set counts C6: the resurrected key is in a
+    checkpoint.
+  - ingest-ignores-memtable-overlap counts C2: after a crash, the ingest
+    sits below writes that came before it.
+  - F8b's known seed moved to 149.
+- **A determinism gap, closed.** An indexed batch's skiplists seed their
+  node-height generator from the global one (batchskl Init). So once W1
+  read through indexed batches, seed 31 ran differently from run to run:
+  the plant run reported it, and 5 replays gave 2 to 6 distinct traces.
+  - The fix is the one the memtables already had: a batch with a
+    simulated World seeds its skiplists from it (Batch.dstSeed, at Init,
+    Reset and the lazy range-del and range-key indexes).
+  - Seeds 31 and 4 then gave one trace in 8 replays each.
+  - Bisecting confirmed the cause: the commit before indexed batches was
+    deterministic on seed 31.
+- **Fix switches test the switch first.** The rule (dstbugs's package doc,
+  learned on raft): a switch's off path must be the original code
+  exactly.
+  - Most conditions read only locals or fields first. Those were
+    reordered to put dstbugs.Fix first:
+    - checkpoint-empty-manifest
+    - manifest-durable-before-marker
+    - open-error-waits-for-background-work
+    - checkpoint-drops-wal-dir
+    - marker-durable-before-removing-old
+    - blob-abort-after-finish
+    - F21's first site
+  - Two changed their off paths:
+    - F15's off path no longer calls the iterator's Error().
+    - F21's second site off path is `_ = switchToNewDir(dir)` again.
+  - No switch read a lock, channel or clock before testing itself.
+- **The quiet run's first read retries a disk error** (up to 50 times,
+  100ms apart).
+  - Seed 26's first read at 3s, just after faults stopped, failed with
+    an EIO opening a table's footer, from a read failed at 2.98s. A
+    second read went through.
+  - An error that persists into the quiet run still fails the check.

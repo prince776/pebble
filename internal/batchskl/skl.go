@@ -162,6 +162,10 @@ func (s *Skiplist) Reset() {
 	}
 }
 
+// SetSeed reseeds the generator that draws node heights (a simulation's
+// batches seed it from their World, so a run is decided by its seed).
+func (s *Skiplist) SetSeed(seed uint64) { s.rand.Seed(0, seed) }
+
 // Init the skiplist to empty and re-initialize.
 func (s *Skiplist) Init(storage *[]byte, cmp base.Compare, abbreviatedKey base.AbbreviatedKey) {
 	*s = Skiplist{

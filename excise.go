@@ -332,8 +332,8 @@ func determineLeftTableBounds(
 		// This file will probably contain point keys.
 		if kv := iters.Point().SeekLT(exciseSpanStart, base.SeekLTFlagsNone); kv != nil {
 			leftTable.ExtendPointKeyBounds(cmp, originalTable.PointKeyBounds.Smallest(), kv.K.Clone())
-		} else if err := iters.Point().Error(); err != nil && dstbugs.Fix("excise-bounds-check-iter-error") {
-			return err
+		} else if dstbugs.Fix("excise-bounds-check-iter-error") && iters.Point().Error() != nil {
+			return iters.Point().Error()
 		}
 		rdel, err := iters.RangeDeletion().SeekLT(exciseSpanStart)
 		if err != nil {
@@ -392,8 +392,8 @@ func determineRightTableBounds(
 				return base.AssertionFailedf("cannot excise with an inclusive end key and data overlap at end key")
 			}
 			rightTable.ExtendPointKeyBounds(cmp, kv.K.Clone(), originalTable.PointKeyBounds.Largest())
-		} else if err := iters.Point().Error(); err != nil && dstbugs.Fix("excise-bounds-check-iter-error") {
-			return err
+		} else if dstbugs.Fix("excise-bounds-check-iter-error") && iters.Point().Error() != nil {
+			return iters.Point().Error()
 		}
 		rdel, err := iters.RangeDeletion().SeekGE(exciseSpanEnd.Key)
 		if err != nil {

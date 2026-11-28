@@ -220,7 +220,7 @@ func (a *Marker) Move(newValue string) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if oldFilename != "" && dstbugs.Fix("marker-durable-before-removing-old") {
+	if dstbugs.Fix("marker-durable-before-removing-old") && oldFilename != "" {
 		// The new marker is durable before the old one can go.
 		if err := a.dirFD.Sync(); err != nil {
 			// Fsync errors are unrecoverable (as below).

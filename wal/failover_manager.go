@@ -490,7 +490,7 @@ func (m *failoverMonitor) monitorLoop(shouldQuiesce dst.Chan[struct{}]) {
 						}
 					}
 				}
-				if !switchDir && writerErr != nil && m.opts.logger != nil && dstbugs.Fix("failover-fail-stops-when-stuck") {
+				if dstbugs.Fix("failover-fail-stops-when-stuck") && !switchDir && writerErr != nil && m.opts.logger != nil {
 					// A writer with an error never writes again, and there
 					// is no switch: fail-stop, as the standalone WAL does on a
 					// write error, rather than block every commit forever.
@@ -517,8 +517,9 @@ func (m *failoverMonitor) monitorLoop(shouldQuiesce dst.Chan[struct{}]) {
 						m.mu.lastFailBackTime = now
 					}
 					if m.mu.writer != nil {
-						if err := m.mu.writer.switchToNewDir(dir); err != nil && writerErr != nil && m.opts.logger != nil &&
-							dstbugs.Fix("failover-fail-stops-when-stuck") {
+						if !dstbugs.Fix("failover-fail-stops-when-stuck") {
+							_ = m.mu.writer.switchToNewDir(dir)
+						} else if err := m.mu.writer.switchToNewDir(dir); err != nil && writerErr != nil && m.opts.logger != nil {
 							m.mu.Unlock()
 							m.opts.logger.Fatalf("pebble: WAL %s failed and failover can't switch: %v (%v)", m.opts.dirs[1-dirIndex].Dirname, writerErr, err)
 							continue

@@ -480,6 +480,7 @@ func newIndexedBatch(db *DB, comparer *Comparer) *Batch {
 	i.batch.db = db
 	i.batch.index = &i.index
 	i.batch.index.Init(&i.batch.data, comparer.Compare, comparer.AbbreviatedKey)
+	i.batch.dstSeed(i.batch.index)
 	i.batch.opts.ensureDefaults()
 	return &i.batch
 }
@@ -658,6 +659,7 @@ func (b *Batch) Apply(batch *Batch, _ *WriteOptions) error {
 					b.tombstonesSeqNum = 0
 					if b.rangeDelIndex == nil {
 						b.rangeDelIndex = batchskl.NewSkiplist(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+						b.dstSeed(b.rangeDelIndex)
 					}
 					err = b.rangeDelIndex.Add(uint32(offset))
 				case InternalKeyKindRangeKeySet, InternalKeyKindRangeKeyUnset, InternalKeyKindRangeKeyDelete:
@@ -665,6 +667,7 @@ func (b *Batch) Apply(batch *Batch, _ *WriteOptions) error {
 					b.rangeKeysSeqNum = 0
 					if b.rangeKeyIndex == nil {
 						b.rangeKeyIndex = batchskl.NewSkiplist(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+						b.dstSeed(b.rangeKeyIndex)
 					}
 					err = b.rangeKeyIndex.Add(uint32(offset))
 				default:
@@ -1037,6 +1040,7 @@ func (b *Batch) DeleteRangeDeferred(startLen, endLen int) *DeferredBatchOp {
 		// Range deletions are rare, so we lazily allocate the index for them.
 		if b.rangeDelIndex == nil {
 			b.rangeDelIndex = batchskl.NewSkiplist(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+			b.dstSeed(b.rangeDelIndex)
 		}
 		b.deferredOp.index = b.rangeDelIndex
 	}
@@ -1092,6 +1096,7 @@ func (b *Batch) incrementRangeKeysCount() {
 		// Range keys are rare, so we lazily allocate the index for them.
 		if b.rangeKeyIndex == nil {
 			b.rangeKeyIndex = batchskl.NewSkiplist(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+			b.dstSeed(b.rangeKeyIndex)
 		}
 		b.deferredOp.index = b.rangeKeyIndex
 	}
@@ -1644,6 +1649,16 @@ func (b *Batch) reset() {
 	}
 	if b.index != nil {
 		b.index.Init(&b.data, b.comparer.Compare, b.comparer.AbbreviatedKey)
+		b.dstSeed(b.index)
+	}
+}
+
+// dstSeed seeds a skiplist of b's from b's DB's World, if simulated.
+func (b *Batch) dstSeed(s *batchskl.Skiplist) {
+	if b.db != nil {
+		if w := b.db.opts.World; w != nil && w.Simulated() {
+			s.SetSeed(w.Rand().Uint64())
+		}
 	}
 }
 

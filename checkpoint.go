@@ -197,7 +197,7 @@ func (d *DB) Checkpoint(
 	formatVers := d.FormatMajorVersion()
 	manifestFileNum := d.mu.versions.manifestFileNum
 	manifestSize := d.mu.versions.manifest.Size()
-	if d.mu.versions.manifest == nil && dstbugs.Fix("checkpoint-empty-manifest") {
+	if dstbugs.Fix("checkpoint-empty-manifest") && d.mu.versions.manifest == nil {
 		// No version edit since Open loaded this MANIFEST (the first one
 		// rotates it), so the whole file is the current version.
 		fi, err := d.opts.FS.Stat(base.MakeFilepath(d.opts.FS, d.dirname, base.FileTypeManifest, manifestFileNum))
@@ -524,7 +524,7 @@ func copyCheckpointOptions(fs vfs.FS, srcPath, dstPath string) error {
 		visitKeyValue: func(startOff, endOff int, section, key, value string) error {
 			if section == "WAL Failover" {
 				buf.WriteString("# ")
-			} else if section == "Options" && key == "wal_dir" && dstbugs.Fix("checkpoint-drops-wal-dir") {
+			} else if dstbugs.Fix("checkpoint-drops-wal-dir") && section == "Options" && key == "wal_dir" {
 				buf.WriteString("# ")
 			}
 			buf.Write(b[startOff:endOff])
