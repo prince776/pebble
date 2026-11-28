@@ -1636,10 +1636,14 @@ in_func('wal/failover_manager.go', 'func (wm *failoverManager) init(', 'wm.opts.
 # C16 ratchet-skips-marker: a format upgrade updates the in-memory version
 # but never moves the format-version marker: after a restart the DB is back
 # at the old format.
-sub('format_major_version.go', '''func (d *DB) writeFormatVersionMarker(formatVers FormatMajorVersion) error {''', '''func (d *DB) writeFormatVersionMarker(formatVers FormatMajorVersion) error {
+sub('format_major_version.go', '''func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
+	if err := d.writeFormatVersionMarker(formatVers); err != nil {''', '''func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
 	if dstbugs.Bug("ratchet-skips-marker") {
+		d.mu.formatVers.vers.Store(uint64(formatVers))
+		d.opts.EventListener.FormatUpgrade(formatVers)
 		return nil
-	}''')
+	}
+	if err := d.writeFormatVersionMarker(formatVers); err != nil {''')
 imports('format_major_version.go', DB_)
 
 if failed:

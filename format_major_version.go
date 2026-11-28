@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"fmt"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"strconv"
 
 	"github.com/cockroachdb/errors"
@@ -556,6 +557,9 @@ func (d *DB) finalizeFormatVersUpgrade(formatVers FormatMajorVersion) error {
 }
 
 func (d *DB) writeFormatVersionMarker(formatVers FormatMajorVersion) error {
+	if dstbugs.Bug("ratchet-skips-marker") {
+		return nil
+	}
 	// We use the marker to encode the active format version in the
 	// marker filename. Unlike other uses of the atomic marker, there is
 	// no file with the filename `formatVers.String()` on the
