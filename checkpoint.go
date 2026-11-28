@@ -495,7 +495,9 @@ func copyCheckpointOptions(fs vfs.FS, srcPath, dstPath string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	if !dstbugs.Bug("checkpoint-leaks-options-file") {
+		defer f.Close()
+	}
 	b, err := io.ReadAll(f)
 	if err != nil {
 		return err
