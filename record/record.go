@@ -570,7 +570,7 @@ func (r *Reader) readAheadForCorruption() error {
 				}
 				// If the encountered chunk offset promises durability beyond the invalid offset,
 				// the invalid offset must have been corruption.
-				if syncedOffset > r.invalidOffset {
+				if syncedOffset > r.invalidOffset && !dstbugs.Bug("wal-ignore-sync-offset") {
 					if r.loggerForTesting != nil {
 						r.loggerForTesting.logf("\tCorruption confirmed: syncedOffset %d exceeds invalidOffset %d\n", syncedOffset, r.invalidOffset)
 					}

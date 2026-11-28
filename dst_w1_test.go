@@ -123,7 +123,7 @@ type w1cfg struct {
 	// range-key slots).
 	rangeKeys bool
 
-	chk *w1Checks // the run's named checks (set by w1, not drawn)
+	chk *w1Checks  // the run's named checks (set by w1, not drawn)
 	cor *w1Corrupt // the run's silent corruptions (set by w1, not drawn)
 	// ext is the run's external object store (set by w1, not drawn): in
 	// memory, outside the simulated disks, so it outlives every crash, as
