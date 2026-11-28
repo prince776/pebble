@@ -6,6 +6,7 @@ package pebble
 
 import (
 	"io/fs"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -73,5 +74,33 @@ func TestW1FailStopMarker(t *testing.T) {
 	}
 	if failStop(notDisk) {
 		t.Fatal("failStop accepts a panic that isn't a disk error")
+	}
+}
+
+// TestW1RecoverAtSeqNumGap checks C1's rule when Pebble's sequence
+// numbers run ahead of its batches (seed 55 on go-dst-kit 3b28e8c: a
+// MANIFEST's LastSeqNum counted batches a power loss then took, and a
+// flush acknowledged everything below the visible sequence number). A
+// recovered state below the durable floor is a loss only if a batch sits
+// between them. Fails if: the gap alone fails C1, or (the negative) a
+// batch between the recovered prefix and the floor goes missing without
+// failing C1.
+func TestW1RecoverAtSeqNumGap(t *testing.T) {
+	model := func(withMiddle bool) *w1Model {
+		m := newW1Model(w1cfg{keys: 4})
+		a, b := m.newValue(0, 8), m.newValue(1, 8)
+		m.batches = append(m.batches, &w1Batch{name: "a", ops: []w1Op{{kind: 's', key: 0, id: a}}, seq: 10, acked: true})
+		if withMiddle {
+			m.batches = append(m.batches, &w1Batch{name: "middle", ops: []w1Op{{kind: 's', key: 1, id: b}}, seq: 50, acked: true})
+		}
+		m.durable = 100 // a flush acknowledged everything below 100
+		return m
+	}
+	got := []uint32{1, 0, 0, 0} // batch a only
+	if _, err := model(false).recoverAt(got, 100, false); err != nil {
+		t.Fatalf("a sequence-number gap with no batch in it failed: %v", err)
+	}
+	if _, err := model(true).recoverAt(got, 100, false); err == nil || !strings.Contains(err.Error(), "C1:") {
+		t.Fatalf("losing the batch between the recovered prefix and the floor gave %v, want C1", err)
 	}
 }

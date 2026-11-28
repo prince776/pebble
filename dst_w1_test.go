@@ -541,7 +541,12 @@ func (m *w1Model) recoverAt(got []uint32, visible base.SeqNum, kill bool) (base.
 	}
 	mt := matches[len(matches)-1]
 	s := mt.s
-	if s < m.durable {
+	// The floor is a sequence number (a flush acknowledges everything
+	// below the visible one), and Pebble's sequence numbers can run ahead
+	// of its batches: a MANIFEST's LastSeqNum counts batches a later power
+	// loss took. So S below the floor is a loss only if a batch sits
+	// between them.
+	if s < m.durable && m.anyBatchIn(s, m.durable) {
 		return 0, fmt.Errorf("C1: the recovered state is the batches below %d, but everything below %d was acknowledged durable (%s)",
 			s, m.durable, m.lostDurable(s))
 	}
@@ -558,6 +563,11 @@ func (m *w1Model) recoverAt(got []uint32, visible base.SeqNum, kill bool) (base.
 		m.durable = s // a power loss: what was recovered was on the platter
 	}
 	return s, nil
+}
+
+// anyBatchIn reports whether a sequenced batch starts in [lo, hi).
+func (m *w1Model) anyBatchIn(lo, hi base.SeqNum) bool {
+	return slices.ContainsFunc(m.sequenced(), func(b *w1Batch) bool { return b.seq >= lo && b.seq < hi })
 }
 
 func (m *w1Model) lostDurable(s base.SeqNum) string {

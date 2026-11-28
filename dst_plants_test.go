@@ -30,7 +30,7 @@ var w1Plants = []dsttest.Plant{
 	{Bug: "iter-skips-memtable-tombstone", Checks: w1Check("C4", "C5"), Seeds: 50, Why: "the memtable iterator steps over point deletions going forward (not back)"},
 	{Bug: "seekge-skips-equal", Checks: w1Check("C4", "C5"), Seeds: 50, Why: "SeekGE lands past a key equal to its target"},
 	{Bug: "checkpoint-no-dir-sync", Checks: w1Check("C6"), Seeds: 200, Why: "a checkpoint's directory isn't synced: a power loss takes its files"},
-	{Bug: "ingest-ignores-memtable-overlap", Checks: w1Check("C7", "C4"), Seeds: 50, Why: "an ingest overlapping a memtable goes beneath it: reads find the memtable's older data"},
+	{Bug: "ingest-ignores-memtable-overlap", Checks: w1Check("C7", "C4", "C10"), Seeds: 50, Why: "an ingest overlapping a memtable goes beneath it: reads find the memtable's older data (C7, C4), or a later flush puts the older data above it, which CheckLevels sees (C10)"},
 	{Bug: "flush-stops-retrying", Checks: w1Check("C8"), Seeds: 200, Why: "after a failed flush no flush runs again: writes stall for good"},
 	{Bug: "close-leaks-delete-pacer", Checks: w1Check("C9"), Seeds: 50, Why: "Close leaves the deletion pacer's goroutine running"},
 	{Bug: "blob-liveness-size", Checks: w1Check("C10"), Seeds: 50, Why: "sstables record a wrong size for their live blob values: invisible to reads"},
