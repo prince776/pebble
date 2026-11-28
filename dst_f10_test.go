@@ -184,3 +184,46 @@ func TestFailedCheckpointLeaksNoFile(t *testing.T) {
 		t.Errorf("still open after the failed checkpoint and Close: %s", n)
 	}
 }
+
+// TestFailedCheckpointMarkerLeaksNoFile is F16 (DST.md): a checkpoint
+// whose marker can't be moved (here, its new marker file can't be
+// created) returns without closing the marker, so the marker's handle on
+// the checkpoint directory stays open. It fails on Pebble as it is and
+// passes with DSTFIX=checkpoint-close-markers-on-error (upstream's
+// 4e40d1dc). Fails if a file or directory is still open after the failed
+// checkpoint and Close.
+func TestFailedCheckpointMarkerLeaksNoFile(t *testing.T) {
+	for _, marker := range []string{"marker.format-version", "marker.manifest"} {
+		t.Run(marker, func(t *testing.T) {
+			dir := t.TempDir()
+			var armed atomic.Bool
+			inj := errorfs.InjectorFunc(func(op errorfs.Op) error {
+				if armed.Load() && strings.Contains(op.Path, "checkpoint") && strings.Contains(op.Path, marker) && op.Kind == errorfs.OpCreate {
+					return syscall.EIO
+				}
+				return nil
+			})
+			fs := &f10OpenFS{FS: errorfs.Wrap(vfs.Default, inj), open: map[*f10File]string{}}
+			d, err := Open(filepath.Join(dir, "db"), &Options{FS: fs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.Set([]byte("a"), []byte("1"), Sync); err != nil {
+				t.Fatal(err)
+			}
+			armed.Store(true)
+			if err := d.Checkpoint(filepath.Join(dir, "checkpoint")); err == nil {
+				t.Fatal("the checkpoint succeeded: the injected error didn't happen")
+			}
+			armed.Store(false)
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			fs.mu.Lock()
+			defer fs.mu.Unlock()
+			for _, n := range fs.open {
+				t.Errorf("still open after the failed checkpoint and Close: %s", n)
+			}
+		})
+	}
+}

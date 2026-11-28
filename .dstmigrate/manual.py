@@ -1431,5 +1431,28 @@ sub('excise.go', '''			rightTable.ExtendPointKeyBounds(cmp, kv.K.Clone(), origin
 			return err
 		}''')
 
+# F16 (fixed upstream after the base by 4e40d1dc, a benchmark item, which
+# ported here behind a switch): Checkpoint returns from a failed Move of
+# the format-version marker, or of the MANIFEST marker, without closing the
+# marker, leaking its directory handle on the checkpoint's directory.
+sub('checkpoint.go', '''		ckErr = versionMarker.Move(formatVers.String())
+		if ckErr != nil {
+			return ckErr
+		}''', '''		ckErr = versionMarker.Move(formatVers.String())
+		if ckErr != nil {
+			if dstbugs.Fix("checkpoint-close-markers-on-error") {
+				_ = versionMarker.Close() // upstream 4e40d1dc
+			}
+			return ckErr
+		}''')
+sub('checkpoint.go', '''	if err := manifestMarker.Move(base.MakeFilename(base.FileTypeManifest, manifestFileNum)); err != nil {
+		return err
+	}''', '''	if err := manifestMarker.Move(base.MakeFilename(base.FileTypeManifest, manifestFileNum)); err != nil {
+		if dstbugs.Fix("checkpoint-close-markers-on-error") {
+			_ = manifestMarker.Close() // upstream 4e40d1dc
+		}
+		return err
+	}''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))
