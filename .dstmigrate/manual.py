@@ -1529,10 +1529,12 @@ sub('checkpoint.go', '''		visitKeyValue: func(startOff, endOff int, section, key
 
 # F20 (no upstream issue found; the same on master): the failover WAL
 # manager's init returns on a failed write of the secondary's
-# failover_source file without closing it, and on a failed OpenDir of the
-# secondary without closing the primary's handle: a failed Open leaks them
-# (and a process retrying Open leaks one per attempt). Candidate fix (ours):
-# close them on those paths.
+# failover_source file without closing it, on a failed OpenDir of the
+# secondary without closing the primary's handle, and on a failed Stat of an
+# initial WAL with its monitor and prober goroutines running and both
+# directories open (the standalone manager closes there): a failed Open
+# leaks them, and a process retrying Open leaks a set per attempt (the
+# prober ticks forever). Candidate fix (ours): close them on those paths.
 sub('wal/failover_manager.go', '''		o.Primary.Dirname,
 		dstworld.Or(wm.opts.World).Now(),
 	)); err != nil {
@@ -1552,6 +1554,18 @@ sub('wal/failover_manager.go', '''		f, err := dir.FS.OpenDir(dir.Dirname)
 				for j := range i {
 					_ = dirs[j].File.Close()
 				}
+			}
+			return err
+		}''')
+sub('wal/failover_manager.go', '''		wm.initialObsolete, err = appendDeletableLogs(wm.initialObsolete, ll)
+		if err != nil {
+			return err
+		}''', '''		wm.initialObsolete, err = appendDeletableLogs(wm.initialObsolete, ll)
+		if err != nil {
+			if dstbugs.Fix("failover-init-closes-on-error") {
+				// The monitor and prober run, and the dirs are open: stop
+				// and close them, as the standalone manager does here.
+				_ = wm.Close()
 			}
 			return err
 		}''')

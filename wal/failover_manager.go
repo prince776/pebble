@@ -7,6 +7,7 @@ package wal
 import (
 	"cmp"
 	"fmt"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"os"
 	"slices"
@@ -593,6 +594,9 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 		o.Primary.Dirname,
 		dstworld.Or(wm.opts.World).Now(),
 	)); err != nil {
+		if dstbugs.Fix("failover-init-closes-on-error") {
+			_ = f.Close()
+		}
 		return errors.Newf("failed to write metadata to WAL secondary dir: %v", err)
 	}
 	if err := errors.CombineErrors(f.Sync(), f.Close()); err != nil {
@@ -608,6 +612,11 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 		openStart := dstworld.NowMono(dstworld.Or(wm.opts.World))
 		f, err := dir.FS.OpenDir(dir.Dirname)
 		if err != nil {
+			if dstbugs.Fix("failover-init-closes-on-error") {
+				for j := range i {
+					_ = dirs[j].File.Close()
+				}
+			}
 			return err
 		}
 		openLatency := dstworld.MonoElapsed(dstworld.Or(wm.opts.World), openStart)
