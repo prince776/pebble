@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"regexp"
 	"slices"
@@ -72,9 +73,10 @@ type w1cfg struct {
 	bytesPerSync,
 	walBytesPerSync int
 	format    FormatMajorVersion
-	largeVals float64 // share of values of 4-32KB
-	syncShare float64 // share of batches committed with Sync
-	waitShare float64 // share of synced batches committed with ApplyNoSyncWait+SyncWait
+	largeVals float64       // share of values of 4-32KB
+	syncShare float64       // share of batches committed with Sync
+	waitShare float64       // share of synced batches committed with ApplyNoSyncWait+SyncWait
+	eioCost   time.Duration // the disk's latency to fail an operation with EIO (w1FS)
 }
 
 func drawW1(seed uint64) w1cfg {
@@ -101,19 +103,21 @@ func drawW1(seed uint64) w1cfg {
 	if r.IntN(2) == 0 {
 		c.walBytesPerSync = (16 + r.IntN(512)) << 10
 	}
+	// Drawn after everything above, so each seed keeps its earlier draws.
+	c.eioCost = time.Duration(float64(time.Millisecond) * math.Pow(1000, r.Float64()))
 	return c
 }
 
 func (c w1cfg) String() string {
-	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f",
+	return fmt.Sprintf("keys=%d writers=%d readers=%d maxBatch=%d memtable=%dKB l0=%d lbase=%dKB target=%dKB cache=%dKB compactions=%d bytesPerSync=%d walBytesPerSync=%d format=%s large=%.2f sync=%.1f wait=%.1f eio=%v",
 		c.keys, c.writers, c.readers, c.maxBatch, c.memtable>>10, c.l0Compact, c.lbase>>10, c.targetFile>>10, c.cacheSize>>10,
-		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare)
+		c.compactions, c.bytesPerSync, c.walBytesPerSync, c.format, c.largeVals, c.syncShare, c.waitShare, c.eioCost.Round(time.Microsecond))
 }
 
 func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, el *EventListener) *Options {
 	o := &Options{
 		World:                       w,
-		FS:                          &costlyErrFS{FS: vfs.NewDSTFS(w.FS()), w: w},
+		FS:                          newW1FS(w, vfs.NewDSTFS(w.FS()), c.eioCost),
 		FormatMajorVersion:          c.format,
 		MemTableSize:                c.memtable,
 		MemTableStopWritesThreshold: 4,
@@ -816,6 +820,39 @@ type w1Events struct {
 	manifests            int
 	walRecycled          int
 	bgErrors             int
+
+	// C12: with now and fail set, more than c12Burst background errors
+	// within c12Window of simulated time fail the run.
+	now      func() time.Time
+	fail     func(format string, args ...any)
+	errTimes []time.Time
+}
+
+// C12: a failing background job backs off. Pebble's own TODOs in DB.flush
+// and handleCompactFailure ("count consecutive ... errors and backoff")
+// state the intent, and #6139 is upstream's report of the loop. 50 errors
+// in 100ms is a hot loop: a job with any backoff retries a handful of
+// times there, even with every compaction slot failing at once.
+const (
+	c12Burst  = 50
+	c12Window = 100 * time.Millisecond
+)
+
+func (e *w1Events) backgroundError(err error) {
+	e.bgErrors++
+	if e.now == nil {
+		return
+	}
+	now := e.now()
+	e.errTimes = append(e.errTimes, now)
+	if len(e.errTimes) > c12Burst {
+		e.errTimes = e.errTimes[len(e.errTimes)-c12Burst:]
+	}
+	if len(e.errTimes) == c12Burst && now.Sub(e.errTimes[0]) <= c12Window {
+		e.fail("C12: %d background errors within %v, a retry loop without backoff (the last: %v)",
+			c12Burst, now.Sub(e.errTimes[0]), err)
+		e.now = nil
+	}
 }
 
 func (e *w1Events) listener() *EventListener {
@@ -825,7 +862,7 @@ func (e *w1Events) listener() *EventListener {
 		CompactionBegin: func(CompactionInfo) { e.compacting++ },
 		CompactionEnd:   func(CompactionInfo) { e.compacting--; e.compactions++ },
 		ManifestCreated: func(ManifestCreateInfo) { e.manifests++ },
-		BackgroundError: func(error) { e.bgErrors++ },
+		BackgroundError: e.backgroundError,
 		WALCreated: func(info WALCreateInfo) {
 			if info.RecycledFileNum != 0 {
 				e.walRecycled++
@@ -845,7 +882,7 @@ func w1(h *dsttest.Harness) {
 	boots := 0
 	quietDone, finalDone := false, false
 	var quietErr error
-	ev := &w1Events{}
+	ev := &w1Events{now: h.World().Now, fail: h.Failf}
 	var mach *dsttest.Machine
 	mach = h.Machine("db", func(w *dst.World) {
 		boots++
@@ -1593,62 +1630,3 @@ var w1Faults = dsttest.Faults{Crash: true, Kill: true, Disk: true, DiskErrors: t
 func TestDSTW1(t *testing.T) {
 	dsttest.Run(t, dsttest.Options{Seeds: 50, Faults: w1Faults, FaultPhase: 3 * time.Second, RecoveryPhase: 3 * time.Second}, w1)
 }
-
-// costlyErrFS makes a failed disk operation take simulated time, as it
-// does on a real disk: the simulated disk answers instantly, so code that
-// retries a failed write at once (DB.flush: "TODO(peter): count
-// consecutive flush errors and backoff") would retry forever at one
-// instant instead of until the disk has room again.
-type costlyErrFS struct {
-	vfs.FS
-	w *dst.World
-}
-
-const failedIOCost = time.Millisecond
-
-func (fs *costlyErrFS) cost(err error) error {
-	if err != nil {
-		fs.w.Sleep(failedIOCost)
-	}
-	return err
-}
-
-func (fs *costlyErrFS) wrap(f vfs.File, err error) (vfs.File, error) {
-	if err != nil {
-		return nil, fs.cost(err)
-	}
-	return &costlyErrFile{File: f, fs: fs}, nil
-}
-
-func (fs *costlyErrFS) Create(name string, cat vfs.DiskWriteCategory) (vfs.File, error) {
-	return fs.wrap(fs.FS.Create(name, cat))
-}
-
-func (fs *costlyErrFS) OpenReadWrite(name string, cat vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
-	return fs.wrap(fs.FS.OpenReadWrite(name, cat, opts...))
-}
-
-func (fs *costlyErrFS) ReuseForWrite(oldname, newname string, cat vfs.DiskWriteCategory) (vfs.File, error) {
-	return fs.wrap(fs.FS.ReuseForWrite(oldname, newname, cat))
-}
-
-func (fs *costlyErrFS) Unwrap() vfs.FS { return fs.FS }
-
-type costlyErrFile struct {
-	vfs.File
-	fs *costlyErrFS
-}
-
-func (f *costlyErrFile) Write(p []byte) (int, error) {
-	n, err := f.File.Write(p)
-	return n, f.fs.cost(err)
-}
-
-func (f *costlyErrFile) WriteAt(p []byte, off int64) (int, error) {
-	n, err := f.File.WriteAt(p, off)
-	return n, f.fs.cost(err)
-}
-
-func (f *costlyErrFile) Sync() error { return f.fs.cost(f.File.Sync()) }
-
-func (f *costlyErrFile) SyncData() error { return f.fs.cost(f.File.SyncData()) }

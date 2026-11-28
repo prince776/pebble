@@ -884,6 +884,37 @@ sub('compaction.go', '''			// TODO(peter): count consecutive flush errors and ba
 		}
 		d.mu.compact.flushing = false''')
 imports('compaction.go', DB_)
+# F7 background-backoff (#6139): DB.flush retries a failed flush at once,
+# with no backoff (its TODO), so a full disk makes a hot loop of flushes.
+# Candidate fix: wait before the next attempt, 1ms doubling to 1s, while
+# flushing stays set (so nothing else schedules one); a success resets it.
+# The plant background-no-backoff turns the fix off again (C12).
+sub('compaction.go', '''			if dstbugs.Bug("flush-stops-retrying") {
+				return // flushing stays set: no flush is scheduled again
+			}
+		}
+		d.mu.compact.flushing = false''', '''			if dstbugs.Bug("flush-stops-retrying") {
+				return // flushing stays set: no flush is scheduled again
+			}
+			if dstbugs.Fix("background-backoff") && !dstbugs.Bug("background-no-backoff") {
+				d.mu.compact.dstFlushErrs++
+				delay := min(time.Second, time.Millisecond<<min(d.mu.compact.dstFlushErrs-1, 10))
+				d.mu.Unlock()
+				dstworld.Or(d.opts.World).Sleep(delay)
+				d.mu.Lock()
+			}
+		} else {
+			d.mu.compact.dstFlushErrs = 0
+		}
+		d.mu.compact.flushing = false''')
+sub('db.go', '''			// True when a flush is in progress.
+			flushing bool
+''', '''			// True when a flush is in progress.
+			flushing bool
+			// Consecutive failed flushes (the background-backoff fix).
+			dstFlushErrs int
+''')
+imports('compaction.go', DW, 'time')
 # C9 close-leaks-delete-pacer: Close doesn't stop the deletion pacer, so
 # its goroutine outlives the DB.
 sub('db.go', '''	d.deletePacer.Close()''', '''	if !dstbugs.Bug("close-leaks-delete-pacer") {
