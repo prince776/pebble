@@ -478,9 +478,9 @@ sub('mem_table.go', '''	m.rangeKeySkl.Reset(arena, m.cmp)
 	}
 	m.reserved = arena.Size()''')
 # Read sampling decides read-triggered compactions.
-sub('iterator.go', 'i.readSampling.bytesUntilReadSampling += uint64(rand.Uint32N(2 * uint32(samplingPeriod)))',
+sub('iterator.go', 'i.readSampling.bytesUntilReadSampling += uint64(__w.Rand().Uint32N(2 * uint32(samplingPeriod)))',
     'i.readSampling.bytesUntilReadSampling += uint64(i.readState.db.opts.World.Rand().Int64N(int64(2 * uint32(samplingPeriod))))')
-sub('iterator.go', 'if rand.Uint64N(i.readSampling.bytesUntilReadSampling) > bytesRead {',
+sub('iterator.go', 'if __w.Rand().Uint64N(i.readSampling.bytesUntilReadSampling) > bytesRead {',
     'if uint64(i.readState.db.opts.World.Rand().Int64N(int64(i.readSampling.bytesUntilReadSampling))) > bytesRead {')
 # invariants.Sometimes is Pebble's buggify: no World reaches it (44 call
 # sites, no owner), so it is dst.Current's one use (approved).
@@ -490,8 +490,6 @@ sub('internal/invariants/on.go', '''	"math/rand/v2"
 ''', '')
 imports('internal/invariants/on.go', DST)
 
-sub('iterator.go', '''	"math/rand/v2"
-''', '')
 # The adaptive compressor's sampling seed decides which algorithm each
 # block gets, so file bytes and sizes: writers draw it from their World.
 sub('sstable/block/compressor.go', '''func MakeCompressor(profile *CompressionProfile) Compressor {
