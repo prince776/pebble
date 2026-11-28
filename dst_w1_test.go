@@ -1378,7 +1378,10 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		if flushed {
 			opts = append(opts, WithFlushedWAL())
 		}
-		if err := cur.Checkpoint(dir, opts...); err != nil {
+		cur.opts.private.dstCheckpointFloor = func() base.SeqNum { return floor }
+		err := cur.Checkpoint(dir, opts...)
+		cur.opts.private.dstCheckpointFloor = nil
+		if err != nil {
 			if !diskErr(err) {
 				fail("C6: checkpoint %s: %v", dir, err)
 			}
