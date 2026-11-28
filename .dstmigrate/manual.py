@@ -929,7 +929,7 @@ sub('checkpoint.go', '''	for _, log := range allLogicalLogs {
 			var newest base.SeqNum
 			for l := range current.Levels {
 				for f := range current.Levels[l].All() {
-					newest = max(newest, f.LargestSeqNum)
+					newest = max(newest, f.SeqNums.High)
 				}
 			}
 			if newest > 0 {
