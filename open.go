@@ -426,6 +426,31 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 			d.mu.versions.logSeqNum.Store(maxSeqNum)
 		}
 	}
+	if dstbugs.Fix("open-syncs-replayed-wals") && !d.opts.ReadOnly {
+		for _, w := range rs.walsReplay {
+			for i := range w.NumSegments() {
+				fs, path := w.SegmentLocation(i)
+				f, err := fs.OpenReadWrite(path, vfs.WriteCategoryUnspecified)
+				if err != nil {
+					return nil, err
+				}
+				err = f.Sync()
+				err = firstError(err, f.Close())
+				if err != nil {
+					return nil, err
+				}
+				dir, err := fs.OpenDir(fs.PathDir(path))
+				if err != nil {
+					return nil, err
+				}
+				err = dir.Sync()
+				err = firstError(err, dir.Close())
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	if d.mu.mem.mutable == nil {
 		// Recreate the mutable memtable if replayWAL got rid of it.
 		var entry *flushableEntry

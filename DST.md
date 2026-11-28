@@ -940,6 +940,11 @@ F4 fix, only seed 93 fails.
     removing obsolete markers. Both F17 tests pass with it.
   - The caveat stands for both paths: they need unordered directory
     changes.
+  - Seed 235 first looked like a regression from this fix. It wasn't:
+    that is F25. Before RemoveObsolete removes the fallback marker, the
+    current marker's MANIFEST is already durable: logAndApply syncs it,
+    and its directory, before Move. So the directory sync is the one
+    missing piece there.
 - **F18 `efos-wait-honors-context` (no upstream issue found; the same on
   master).** WaitForFileOnlySnapshot checks its context only between waits
   on compact.cond. With dur 0 (no delayed flush) and the snapshot needing
@@ -1049,6 +1054,40 @@ F4 fix, only seed 93 fails.
     so the next write rotates to a new one (a snapshot, then the batch).
   - remoteobjcat is now migrated too. Its mutex was a real sync.Mutex
     held across file system calls.
+- **F25 `open-syncs-replayed-wals` (no upstream issue found; the same on
+  master).** A kill followed later by a power loss loses writes that
+  were served, and even made durable by later acknowledged syncs, in
+  between. Open replays the WALs a killed process left, reading their
+  unsynced tails from the page cache, and never fsyncs them.
+  - Seed 235's trace:
+    - Boot 9 writes WAL 000068 and is killed.
+    - Boot 10's Open replays 068 (1,726 bytes, 10 batches), serves them,
+      and acknowledges synced writes into its own new WAL.
+    - Boot 10's replay flush fails (sync EIO on 000071.sst). Open goes on.
+      The retry flushes to 000074, but its version edit's MANIFEST sync
+      fails, and Pebble stops the process (a kill).
+    - Boot 11 reads that unsynced MANIFEST tail from the page cache, so
+      068 is obsolete and nobody replays it.
+    - A power loss at 2.005s takes both tails. Boot 12 recovers from the
+      MANIFEST without the flush and replays 068 at 596 bytes (4 batches).
+    - Its MANIFEST-000086 then fixes that state. Boot 15 finds durable
+      writes (k028=614, seq 887) gone while later ones survive (C2).
+  - Not a model artifact: a killed process's writes stay in the kernel's
+    page cache, readable by the next process, and are durable only once
+    someone fsyncs them. Pebble never does.
+  - Upstream has the same exposure with no change of ours. It needs a
+    kill, then an Open whose replay flush doesn't make the data durable
+    before new synced writes are acknowledged, then a power loss.
+  - Candidate fix (ours): after replay, fsync every replayed WAL segment
+    and its directory before Open returns. With it, seed 235 passes with
+    F17's second-path fix on and off. Without it, 235 fails.
+  - The 1000-seed all-fixes hunt with it: one failure, seed 19, C14,
+    F8b's known signature (excises present).
+  - No crash-clone repro yet. Two attempts couldn't make Open return with
+    the replay unflushed without a fault injector that fails exactly the
+    first flush's sync (in the run, the backoff sleep let Open go on), so
+    their tests passed without the fix and were deleted. The seed is the
+    repro for now.
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
@@ -2092,25 +2131,11 @@ metrics mismatch.
 - **Coverage over 300 seeds:** external ingest in 32 seeds, with a
   synthetic suffix in 5. The plants are not built yet.
 - **F24 was found here** (11.1).
-- **Open: seed 235 fails C2 with F17's second-path fix on, and passes
-  without it.**
-  - The recovered state has later unsynced batches (seq 953 and on) but
-    lacks durable ones (k028=614, seq 887).
-  - It needs only the RemoveObsolete half of the fix: with the Move half
-    alone, the seed passes.
-  - The history: boot 12's Open flushed and died on a failed directory
-    sync (a kill, the page cache kept). Then came a full disk and a
-    crash, and boot 15 recovered with the loss.
-  - Narrowed to one marker: the extra sync matters only in the MANIFEST
-    marker's RemoveObsolete at Open (recovery.go). With the sync limited
-    to the format-version marker, or to the catalog's marker, the seed
-    passes.
-  - The working guess (not confirmed): the killed process left a new
-    MANIFEST marker pointing at a new MANIFEST. The sync at Open makes
-    that marker durable while the MANIFEST's own contents may not be. A
-    later power loss then leaves a durable marker over a MANIFEST that is
-    torn or short, so recovery reads an older LSM whose WALs are gone. If
-    so, the right second-path fix syncs the MANIFEST before the directory
-    there, or applies to the format marker only.
+- **Seed 235, resolved: F25** (11.1). It is not caused by F17's
+  second-path fix. Two things misled the first narrowing:
+  - With the fix off, the run diverges at 0.81s, long before the loss.
+    The extra sync is a scheduling point and a fault draw, so the fix-off
+    pass was another history, not a counterexample.
+  - The history that loses data involves no marker at all.
   - Not yet understood. Seeds 817 and 880 need the format marker's half
     only.
