@@ -941,7 +941,7 @@ F4 fix, only seed 93 fails.
   - The caveat stands for both paths: they need unordered directory
     changes.
   - Seed 235 first looked like a regression from this fix. It wasn't:
-    that is F25. Before RemoveObsolete removes the fallback marker, the
+    that is F25 (#984). Before RemoveObsolete removes the fallback marker, the
     current marker's MANIFEST is already durable: logAndApply syncs it,
     and its directory, before Move. So the directory sync is the one
     missing piece there.
@@ -1054,40 +1054,66 @@ F4 fix, only seed 93 fails.
     so the next write rotates to a new one (a snapshot, then the batch).
   - remoteobjcat is now migrated too. Its mutex was a real sync.Mutex
     held across file system calls.
-- **F25 `open-syncs-replayed-wals` (no upstream issue found; the same on
-  master).** A kill followed later by a power loss loses writes that
-  were served, and even made durable by later acknowledged syncs, in
-  between. Open replays the WALs a killed process left, reading their
-  unsynced tails from the page cache, and never fsyncs them.
-  - Seed 235's trace:
-    - Boot 9 writes WAL 000068 and is killed.
-    - Boot 10's Open replays 068 (1,726 bytes, 10 batches), serves them,
-      and acknowledges synced writes into its own new WAL.
-    - Boot 10's replay flush fails (sync EIO on 000071.sst). Open goes on.
-      The retry flushes to 000074, but its version edit's MANIFEST sync
-      fails, and Pebble stops the process (a kill).
-    - Boot 11 reads that unsynced MANIFEST tail from the page cache, so
-      068 is obsolete and nobody replays it.
-    - A power loss at 2.005s takes both tails. Boot 12 recovers from the
-      MANIFEST without the flush and replays 068 at 596 bytes (4 batches).
-    - Its MANIFEST-000086 then fixes that state. Boot 15 finds durable
-      writes (k028=614, seq 887) gone while later ones survive (C2).
-  - Not a model artifact: a killed process's writes stay in the kernel's
-    page cache, readable by the next process, and are durable only once
-    someone fsyncs them. Pebble never does.
-  - Upstream has the same exposure with no change of ours. It needs a
-    kill, then an Open whose replay flush doesn't make the data durable
-    before new synced writes are acknowledged, then a power loss.
-  - Candidate fix (ours): after replay, fsync every replayed WAL segment
-    and its directory before Open returns. With it, seed 235 passes with
-    F17's second-path fix on and off. Without it, 235 fails.
-  - The 1000-seed all-fixes hunt with it: one failure, seed 19, C14,
-    F8b's known signature (excises present).
-  - No crash-clone repro yet. Two attempts couldn't make Open return with
-    the replay unflushed without a fault injector that fails exactly the
-    first flush's sync (in the run, the backoff sleep let Open go on), so
-    their tests passed without the fix and were deleted. The seed is the
-    repro for now.
+- **F25 `open-writes-new-manifest` (upstream #984, closed as stale in
+  2022 without a fix; the same on master).** After Pebble stops itself on
+  a failed MANIFEST sync, the next Open reads that MANIFEST, unsynced
+  tail and all. The page cache keeps the tail readable, but after the
+  failed sync it will never be durable (fsyncgate). Open serves that
+  state and makes new writes durable on top of it before any new MANIFEST
+  is written. A power loss then takes the tail, and the writes it
+  depended on, while the new ones survive.
+  - Seed 235's trace (event and info logs, and the version at the failing
+    recovery):
+    - Boot 9 acknowledges synced writes up to seq 945 in WAL 000068. Its
+      next WAL sync fails, it writes 946–951 regardless (readable, never
+      durable), and stops (Fatalf).
+    - Boot 10's Open replays all of 068 (1,726 bytes) and flushes it into
+      a synced table, 000074. The version edit's MANIFEST sync fails, and
+      Pebble stops: that edit is readable, never durable.
+    - Boot 11's Open reads MANIFEST-076 with that edit. 068 is obsolete,
+      so nothing is replayed, there is no version edit, and no new
+      MANIFEST is written. Boot 11 writes 952+ into a new WAL, which
+      reaches the disk.
+    - A power loss at 2.005s takes 076's tail. Recovery replays 068 as it
+      is on disk: 596 bytes, 942–945, the synced part.
+    - So 946–951 are gone while 952+ survive: a gap (C2), which boot 12's
+      MANIFEST-086 then fixes in place.
+  - F7's fix is not involved. Upstream's Open also waits for its replay
+    flush (flush() reschedules before it broadcasts), but no Open in the
+    trace acknowledges a write while a replay is unflushed. Boot 10 never
+    returned. The acknowledging process is boot 11, which had nothing to
+    replay. Replays with F7's fix off take other histories (235 passes
+    with it off, with or without F25), so the code reading decides.
+  - logAndApply's own comment assumes the missing step: after a MANIFEST
+    write error "we rely on the standard recovery mechanism run when a
+    database is open. In particular, that mechanism generates a new
+    MANIFEST and ensures it is synced." Open writes one only with its
+    first version edit. #984 (jbowens, 2022) describes this sequence and
+    proposes to "rotate MANIFEST on recovery". It was closed as stale.
+  - Candidate fix (ours): Open writes a new MANIFEST (a synced snapshot,
+    and the marker) before it accepts writes, when no version edit of
+    its own has written one. With it, seed 235 passes; without it, 235
+    fails.
+  - A first candidate, fsyncing the replayed WALs at Open, was wrong and
+    has been replaced. Under fsyncgate a re-sync can't make those pages
+    durable, and simfs models that faithfully. 235's pass with it was
+    another history.
+  - No crash-clone test yet. A MemFS script must reach "a second edit's
+    sync fails inside Open" (a rotation's first sync must succeed). Two
+    attempts passed without the fix and were deleted. The seed is the
+    repro.
+  - The 1000-seed all-fixes hunt with it, and the catalog fix below,
+    leaves only F8b's known C14 signature: seeds 33, 94 and 766, each
+    with excises.
+- **Upstream 077bb4f9 backported: `catalog-durable-before-marker`.**
+  - Once every run configured remote storage (external ingest), seeds
+    384 and 957 failed C3, and seed 562 failed C6 on a checkpoint.
+  - In each, the remote object catalog's marker survived a power loss
+    and the catalog file it names didn't. Upstream fixed this after our
+    base: sync the directory before the marker Move, in
+    createNewCatalogFileLocked and in Checkpoint.
+  - Seed 666 (C13: the "db" directory handle open after Close) passes
+    since. That may be another history, so it is still unexplained.
 - **Seed 201, F8's second mechanism (known base bug).** In the same sweep,
   seed 201 fails C14 after Open: blob file B000029 (28,609 bytes of
   values) is referenced by a compaction's output with exactly 28,609 and
@@ -2129,10 +2155,15 @@ metrics mismatch.
   - Objects are named once per run (m.extObjs): Pebble knows an external
     backing by its name.
 - **Coverage over 300 seeds:** external ingest in 32 seeds, with a
-  synthetic suffix in 5. The plants are not built yet.
+  synthetic suffix in 5.
+- **Plants:**
+  - `external-drops-prefix` (C4, C7; 200 seeds): 24.
+  - `external-drops-suffix` (C4, C7; 300 seeds): 4. That is low,
+    because synthetic suffixes are rare (crdbKeys seeds only).
+  - Both list seed 19 as KnownBase (F8b).
 - **F24 was found here** (11.1).
-- **Seed 235, resolved: F25** (11.1). It is not caused by F17's
-  second-path fix. Two things misled the first narrowing:
+- **Seed 235, resolved: F25** (11.1, upstream #984). It is not caused by
+  F17's second-path fix. Two things misled the first narrowing:
   - With the fix off, the run diverges at 0.81s, long before the loss.
     The extra sync is a scheduling point and a fault draw, so the fix-off
     pass was another history, not a counterexample.

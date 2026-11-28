@@ -406,6 +406,12 @@ func (c *Catalog) Checkpoint(fs vfs.FS, dir string) error {
 	if err != nil {
 		return err
 	}
+	if dstbugs.Fix("catalog-durable-before-marker") {
+		// Upstream 077bb4f9: the catalog file is durable before the marker.
+		if err := catalogMarker.SyncDir(); err != nil {
+			return err
+		}
+	}
 	if err := catalogMarker.Move(c.mu.catalogFilename); err != nil {
 		return err
 	}
