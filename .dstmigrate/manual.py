@@ -1571,5 +1571,27 @@ sub('wal/failover_manager.go', '''		wm.initialObsolete, err = appendDeletableLog
 		}''')
 imports('wal/failover_manager.go', DB_)
 
+# F21 (no upstream issue found; the same on master): the failover monitor
+# doesn't consider a switch while on the primary once the secondary has
+# failed twice for the current writer (a misconfigured secondary). If the
+# primary's writer then fails too (both disks full), nothing ever creates a
+# new file: a writer with an error never writes again, and commits block
+# forever, even after both disks work again. Candidate fix (ours): in that
+# case, retry the primary with a new file at each sample.
+sub('wal/failover_manager.go', '''				if switchDir {
+					lastWriter.numSwitches++''', '''				if !switchDir && writerErr != nil && failoverEnabled && dirIndex == primaryDirIndex &&
+					dstbugs.Fix("failover-retries-errored-primary") {
+					// Not switching to the secondary, which failed too often,
+					// but the primary's writer failed: retry the primary.
+					lastWriter.errorCounts[primaryDirIndex]++
+					m.mu.Lock()
+					if m.mu.writer != nil {
+						_ = m.mu.writer.switchToNewDir(m.opts.dirs[primaryDirIndex])
+					}
+					m.mu.Unlock()
+				}
+				if switchDir {
+					lastWriter.numSwitches++''')
+
 if failed:
     sys.exit("manual.py:\n  " + "\n  ".join(failed))

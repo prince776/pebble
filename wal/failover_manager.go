@@ -646,6 +646,11 @@ func (wm *failoverManager) init(o Options, initial Logs) error {
 		var err error
 		wm.initialObsolete, err = appendDeletableLogs(wm.initialObsolete, ll)
 		if err != nil {
+			if dstbugs.Fix("failover-init-closes-on-error") {
+				// The monitor and prober run, and the dirs are open: stop
+				// and close them, as the standalone manager does here.
+				_ = wm.Close()
+			}
 			return err
 		}
 	}
