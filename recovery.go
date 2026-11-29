@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"github.com/cockroachdb/pebble/internal/crc"
 	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"slices"
@@ -298,8 +299,19 @@ func recoverVersion(
 	defer manifestFile.Close()
 	rr := record.NewReader(manifestFile, 0 /* logNum */)
 	for {
+		dstOff := rr.Offset()
 		r, err := rr.Next()
 		if err == io.EOF || record.IsInvalidRecord(err) {
+			if DSTOnManifestTail != nil && err != io.EOF {
+				_, later := dstRecordAfter(opts.FS, manifestPath, dstOff)
+				DSTOnManifestTail(later)
+			}
+			if dstbugs.Fix("manifest-corruption-checks-later-records") && err != io.EOF {
+				if later, ok := dstRecordAfter(opts.FS, manifestPath, dstOff); ok {
+					return nil, base.CorruptionErrorf("pebble: corruption in manifest file %q: an invalid record at offset %d, and a valid one at %d after it",
+						errors.Safe(manifestFilename), dstOff, later)
+				}
+			}
 			break
 		}
 		if err != nil {
@@ -312,6 +324,12 @@ func recoverVersion(
 			// Break instead of returning an error if the record is corrupted
 			// or invalid.
 			if err == io.EOF || record.IsInvalidRecord(err) {
+				if dstbugs.Fix("manifest-corruption-checks-later-records") {
+					if later, ok := dstRecordAfter(opts.FS, manifestPath, dstOff); ok {
+						return nil, base.CorruptionErrorf("pebble: corruption in manifest file %q: an invalid record at offset %d, and a valid one at %d after it",
+							errors.Safe(manifestFilename), dstOff, later)
+					}
+				}
 				break
 			}
 			return nil, err
@@ -744,3 +762,38 @@ func (d *DB) replayIngestedFlushable(
 
 	return d.newIngestedFlushableEntry(meta, seqNum, logNum, exciseSpan, blobFiles)
 }
+
+// dstRecordAfter reports the offset of an intact record start in the file
+// after offset off, if any: a full or first chunk (record's legacy
+// encodings, as a MANIFEST is written) whose checksum is valid and which
+// lies within its 32KB block (F29, DST.md).
+func dstRecordAfter(fs vfs.FS, path string, off int64) (int64, bool) {
+	f, err := fs.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return 0, false
+	}
+	const header, block = 7, 32 << 10
+	for p := int(off) + 1; p+header <= len(b); p++ {
+		if typ := b[p+6]; typ != 1 && typ != 2 {
+			continue
+		}
+		end := p + header + int(binary.LittleEndian.Uint16(b[p+4:p+6]))
+		if end > len(b) || p%block+header+(end-p-header) > block {
+			continue
+		}
+		if binary.LittleEndian.Uint32(b[p:p+4]) == crc.New(b[p+6:end]).Value() {
+			return int64(p), true
+		}
+	}
+	return 0, false
+}
+
+// DSTOnManifestTail, if set (by W1's C15), is told when MANIFEST replay
+// stops at an invalid record: whether an intact record follows it. For a
+// simulation only: production never sets it.
+var DSTOnManifestTail func(laterValid bool)

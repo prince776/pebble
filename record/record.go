@@ -445,6 +445,43 @@ func (r *Reader) Next() (io.Reader, error) {
 	return singleReader{r, r.seq}, nil
 }
 
+// maxSyncedInBlock returns the largest synced offset that an intact WAL
+// sync chunk (its encoding, log number and checksum) records, at any offset
+// in the rest of the block holding the invalid chunk (r.buf[:r.n], after
+// r.invalidOffset), or 0 if there is none. Past r.invalidOffset, the invalid
+// chunk was synced, so it is a corruption, not a torn tail (F27, DST.md).
+func (r *Reader) maxSyncedInBlock() uint64 {
+	var max uint64
+	base := uint64(r.blockNum) * blockSize
+	if r.blockNum < 0 || r.invalidOffset < base || r.invalidOffset >= base+uint64(r.n) {
+		return 0
+	}
+	for p := int(r.invalidOffset-base) + 1; p+walSyncHeaderSize <= r.n; p++ {
+		enc := r.buf[p+6]
+		if int(enc) >= len(headerFormatMappings) || headerFormatMappings[enc].wireFormat != walSyncWireFormat {
+			continue
+		}
+		length := int(binary.LittleEndian.Uint16(r.buf[p+4 : p+6]))
+		end := p + walSyncHeaderSize + length
+		if end > r.n || binary.LittleEndian.Uint32(r.buf[p+7:p+11]) != r.logNum {
+			continue
+		}
+		if binary.LittleEndian.Uint32(r.buf[p:p+4]) != crc.New(r.buf[p+6:end]).Value() {
+			continue
+		}
+		if so := binary.LittleEndian.Uint64(r.buf[p+11 : p+19]); so > max {
+			max = so
+		}
+	}
+	return max
+}
+
+// DSTOnTornTail, if set (by W1's C15), is told when a reader takes an
+// invalid chunk for a torn tail: its log number, the invalid chunk's offset,
+// and the largest synced offset an intact WAL sync chunk after it records
+// (0 if none). For a simulation only: production never sets it.
+var DSTOnTornTail func(logNum uint32, invalidOffset, maxSyncedAfter uint64)
+
 // readAheadForCorruption scans ahead in the log to detect corruption.
 // It loads in blocks and reads chunks until it either detects corruption
 // due to an offset (encoded in a chunk header) exceeding the invalid offset,
@@ -462,6 +499,13 @@ func (r *Reader) Next() (io.Reader, error) {
 func (r *Reader) readAheadForCorruption() error {
 	if r.loggerForTesting != nil {
 		r.loggerForTesting.logf("Starting read ahead for corruption. Block corrupted %d.\n", r.blockNum)
+	}
+	if dstbugs.Fix("wal-corruption-scans-own-block") && r.maxSyncedInBlock() > r.invalidOffset {
+		return r.err
+	}
+	var dstMaxSynced uint64
+	if DSTOnTornTail != nil {
+		dstMaxSynced = r.maxSyncedInBlock()
 	}
 
 	for {
@@ -485,6 +529,9 @@ func (r *Reader) readAheadForCorruption() error {
 			// represented by ErrUnexpectedEOF.
 			if r.loggerForTesting != nil {
 				r.loggerForTesting.logf("\tEncountered io.EOF; returning ErrUnexpectedEOF since no sync offset found.\n")
+			}
+			if DSTOnTornTail != nil {
+				DSTOnTornTail(r.logNum, r.invalidOffset, dstMaxSynced)
 			}
 			return ErrUnexpectedEOF
 		}
@@ -565,6 +612,9 @@ func (r *Reader) readAheadForCorruption() error {
 			// Decode offset in header when chunk has the WAL Sync wire format.
 			if wireFormat == walSyncWireFormat {
 				syncedOffset := binary.LittleEndian.Uint64(r.buf[r.begin-headerSize+11 : r.begin-headerSize+19])
+				if syncedOffset > dstMaxSynced {
+					dstMaxSynced = syncedOffset
+				}
 				if r.loggerForTesting != nil {
 					r.loggerForTesting.logf("\tBlock %d: Found WAL sync chunk with syncedOffset=%d (invalidOffset=%d)\n", r.blockNum, syncedOffset, r.invalidOffset)
 				}

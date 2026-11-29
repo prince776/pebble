@@ -1472,6 +1472,10 @@ type w1Events struct {
 	// sometimes (h.Sometimes) marks WAL failover's moves.
 	sometimes   func(string)
 	onSecondary bool
+
+	// walCreated, if set, is told of each WAL Pebble creates (C15: its
+	// wire format).
+	walCreated func(path string)
 }
 
 // C12: a failing background job backs off. Pebble's own TODOs in DB.flush
@@ -1531,6 +1535,9 @@ func (e *w1Events) listener() *EventListener {
 			if info.RecycledFileNum != 0 {
 				e.walRecycled++
 			}
+			if e.walCreated != nil && info.Err == nil {
+				e.walCreated(info.Path)
+			}
 			if e.sometimes == nil || info.Err != nil {
 				return
 			}
@@ -1574,13 +1581,14 @@ func w1(h *dsttest.Harness) {
 	var ckpts []*w1Ckpt
 	boots := 0
 	quietDone, finalDone := false, false
-	ev := &w1Events{now: h.World().Now, fail: func(format string, args ...any) { c.chk.failf(h, format, args...) }, sometimes: h.Sometimes}
+	ev := &w1Events{now: h.World().Now, fail: func(format string, args ...any) { c.chk.failf(h, format, args...) }, sometimes: h.Sometimes, walCreated: c.cor.walCreated}
 	var machOpts []dsttest.MachineOption
 	if c.walLayout != walNone {
 		machOpts = append(machOpts, dsttest.Mount("wal"))
 	}
 	var mach *dsttest.Machine
 	mach = h.Machine("db", func(w *dst.World) {
+		c.cor.register(w)
 		boots++
 		m.leftOpen = nil
 		if c.powerLoss > 0 && h.Phase() == dsttest.Faulty {
@@ -1717,19 +1725,19 @@ func w1(h *dsttest.Harness) {
 		})
 	}, machOpts...)
 	h.Final(w1FinalName("C8"), func(w *dst.World) error {
-		if !quietDone && c.cor.detected == "" { // a corrupt DB, reported, needn't finish
+		if !quietDone && !c.cor.over() { // a corrupt DB needn't finish
 			return errors.New("C8: the quiet run after the fault phase never finished")
 		}
 		return nil
 	})
 	h.Final(w1FinalName("C3"), func(w *dst.World) error {
-		if !quietDone || c.cor.detected != "" {
+		if !quietDone || c.cor.over() {
 			return nil // C8 failed, or the DB is known corrupt
 		}
 		mach.Crash()
 		mach.Restart()
 		for range 3000 {
-			if finalDone || c.cor.detected != "" {
+			if finalDone || c.cor.over() {
 				return nil
 			}
 			w.Sleep(10 * time.Millisecond)
@@ -1740,6 +1748,11 @@ func w1(h *dsttest.Harness) {
 		"checkpoint opened after a crash", "checkpoint with a flushed WAL", "power loss right after a checkpoint",
 		"recovered after a kill", "crash during a compaction", "snapshot read across a compaction",
 		"clean reopen", "fail-stop on a disk error", "closed with Pebble goroutines running")
+	// Last, after C3's final recovery has reported.
+	h.Final("C15's torn-tail reports end with the run", func(w *dst.World) error {
+		c.cor.unregister(mach.World())
+		return nil
+	})
 }
 
 // pebbleGoroutines is the machine's live goroutines that Pebble started:
@@ -2085,6 +2098,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 		switch err := cur.RatchetFormatMajorVersion(target); {
 		case err == nil:
 			m.minFormat = max(m.minFormat, target)
+			c.cor.format = target
 			if got := cur.FormatMajorVersion(); got != target {
 				fail("C16: ratcheted to %s, the DB reports %s", target, got)
 				return

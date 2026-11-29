@@ -2096,6 +2096,192 @@ sub('internal/manual/manual_nocgo.go', '''	"sync"
 ''', '''''')
 imports('internal/manual/manual_nocgo.go', DST)
 
+# F27 wal-corruption-scans-own-block: on an invalid chunk, the WAL reader
+# confirms a corruption only from a later chunk whose synced offset passes
+# the invalid one, and readAheadForCorruption starts with the next 32KB
+# block: chunks later in the corrupt chunk's own block are never looked at.
+# A corruption in a WAL's last block then reads as a torn tail, and the
+# synced, acknowledged writes after it are lost silently (C15). Candidate
+# fix (ours): first scan the rest of that block, at every offset, for an
+# intact WAL sync chunk (its encoding, log number and checksum) whose
+# synced offset passes the invalid one.
+sub('record/record.go', '''		r.loggerForTesting.logf("Starting read ahead for corruption. Block corrupted %d.\\n", r.blockNum)
+	}
+''', '''		r.loggerForTesting.logf("Starting read ahead for corruption. Block corrupted %d.\\n", r.blockNum)
+	}
+	if dstbugs.Fix("wal-corruption-scans-own-block") && r.maxSyncedInBlock() > r.invalidOffset {
+		return r.err
+	}
+''')
+sub('record/record.go', '''// readAheadForCorruption scans ahead in the log to detect corruption.''', '''// maxSyncedInBlock returns the largest synced offset that an intact WAL
+// sync chunk (its encoding, log number and checksum) records, at any offset
+// in the rest of the block holding the invalid chunk (r.buf[:r.n], after
+// r.invalidOffset), or 0 if there is none. Past r.invalidOffset, the invalid
+// chunk was synced, so it is a corruption, not a torn tail (F27, DST.md).
+func (r *Reader) maxSyncedInBlock() uint64 {
+	var max uint64
+	base := uint64(r.blockNum) * blockSize
+	if r.blockNum < 0 || r.invalidOffset < base || r.invalidOffset >= base+uint64(r.n) {
+		return 0
+	}
+	for p := int(r.invalidOffset-base) + 1; p+walSyncHeaderSize <= r.n; p++ {
+		enc := r.buf[p+6]
+		if int(enc) >= len(headerFormatMappings) || headerFormatMappings[enc].wireFormat != walSyncWireFormat {
+			continue
+		}
+		length := int(binary.LittleEndian.Uint16(r.buf[p+4 : p+6]))
+		end := p + walSyncHeaderSize + length
+		if end > r.n || binary.LittleEndian.Uint32(r.buf[p+7:p+11]) != r.logNum {
+			continue
+		}
+		if binary.LittleEndian.Uint32(r.buf[p:p+4]) != crc.New(r.buf[p+6:end]).Value() {
+			continue
+		}
+		if so := binary.LittleEndian.Uint64(r.buf[p+11 : p+19]); so > max {
+			max = so
+		}
+	}
+	return max
+}
+
+// readAheadForCorruption scans ahead in the log to detect corruption.''')
+
+# F29 manifest-corruption-checks-later-records: MANIFEST replay stops at
+# the first invalid record, as at a clean end, even when valid records follow
+# it. Each edit is synced before Pebble relies on it, so only the last record
+# can be torn: an invalid record followed by a valid one is corruption, and
+# replay silently drops every edit after it (synced writes lost). Candidate
+# fix (ours): on an invalid record, scan the rest of the file for an intact
+# chunk that starts a record (full or first, its checksum valid, within its
+# block); if there is one, fail Open with a corruption error. A torn last
+# record (zeros, garbage, a cut chunk, or its own later chunks) has none.
+sub('recovery.go', '''	rr := record.NewReader(manifestFile, 0 /* logNum */)
+	for {
+		r, err := rr.Next()
+		if err == io.EOF || record.IsInvalidRecord(err) {
+			break
+		}''', '''	rr := record.NewReader(manifestFile, 0 /* logNum */)
+	for {
+		dstOff := rr.Offset()
+		r, err := rr.Next()
+		if err == io.EOF || record.IsInvalidRecord(err) {
+			if dstbugs.Fix("manifest-corruption-checks-later-records") && err != io.EOF {
+				if later, ok := dstRecordAfter(opts.FS, manifestPath, dstOff); ok {
+					return nil, base.CorruptionErrorf("pebble: corruption in manifest file %q: an invalid record at offset %d, and a valid one at %d after it",
+						errors.Safe(manifestFilename), dstOff, later)
+				}
+			}
+			break
+		}''')
+sub('recovery.go', '''		err = ve.Decode(r)
+		if err != nil {
+			// Break instead of returning an error if the record is corrupted
+			// or invalid.
+			if err == io.EOF || record.IsInvalidRecord(err) {
+				break
+			}''', '''		err = ve.Decode(r)
+		if err != nil {
+			// Break instead of returning an error if the record is corrupted
+			// or invalid.
+			if err == io.EOF || record.IsInvalidRecord(err) {
+				if dstbugs.Fix("manifest-corruption-checks-later-records") {
+					if later, ok := dstRecordAfter(opts.FS, manifestPath, dstOff); ok {
+						return nil, base.CorruptionErrorf("pebble: corruption in manifest file %q: an invalid record at offset %d, and a valid one at %d after it",
+							errors.Safe(manifestFilename), dstOff, later)
+					}
+				}
+				break
+			}''')
+s_add = '''
+// dstRecordAfter reports the offset of an intact record start in the file
+// after offset off, if any: a full or first chunk (record's legacy
+// encodings, as a MANIFEST is written) whose checksum is valid and which
+// lies within its 32KB block (F29, DST.md).
+func dstRecordAfter(fs vfs.FS, path string, off int64) (int64, bool) {
+	f, err := fs.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return 0, false
+	}
+	const header, block = 7, 32 << 10
+	for p := int(off) + 1; p+header <= len(b); p++ {
+		if typ := b[p+6]; typ != 1 && typ != 2 {
+			continue
+		}
+		end := p + header + int(binary.LittleEndian.Uint16(b[p+4:p+6]))
+		if end > len(b) || p%block+header+(end-p-header) > block {
+			continue
+		}
+		if binary.LittleEndian.Uint32(b[p:p+4]) == crc.New(b[p+6:end]).Value() {
+			return int64(p), true
+		}
+	}
+	return 0, false
+}
+'''
+src=open('recovery.go').read()
+open('recovery.go','w').write(src.rstrip('\n')+'\n'+s_add)
+imports('recovery.go', 'github.com/cockroachdb/pebble/internal/crc')
+
+# C15's judge (not a switch): when a WAL reader takes an invalid chunk for
+# a torn tail, DSTOnTornTail is told the invalid chunk's offset and the
+# largest synced offset an intact chunk after it records, in its own block
+# or later ones. Larger than the invalid offset: the chunk was synced, so
+# this was a corruption, and the reader was wrong to call it a tail.
+sub('record/record.go', '''// readAheadForCorruption scans ahead in the log to detect corruption.''', '''// DSTOnTornTail, if set (by W1's C15), is told when a reader takes an
+// invalid chunk for a torn tail: its log number, the invalid chunk's offset,
+// and the largest synced offset an intact WAL sync chunk after it records
+// (0 if none). For a simulation only: production never sets it.
+var DSTOnTornTail func(logNum uint32, invalidOffset, maxSyncedAfter uint64)
+
+// readAheadForCorruption scans ahead in the log to detect corruption.''')
+sub('record/record.go', '''	if dstbugs.Fix("wal-corruption-scans-own-block") && r.maxSyncedInBlock() > r.invalidOffset {
+		return r.err
+	}
+''', '''	if dstbugs.Fix("wal-corruption-scans-own-block") && r.maxSyncedInBlock() > r.invalidOffset {
+		return r.err
+	}
+	var dstMaxSynced uint64
+	if DSTOnTornTail != nil {
+		dstMaxSynced = r.maxSyncedInBlock()
+	}
+''')
+sub('record/record.go', '''			if r.loggerForTesting != nil {
+				r.loggerForTesting.logf("\\tEncountered io.EOF; returning ErrUnexpectedEOF since no sync offset found.\\n")
+			}
+			return ErrUnexpectedEOF''', '''			if r.loggerForTesting != nil {
+				r.loggerForTesting.logf("\\tEncountered io.EOF; returning ErrUnexpectedEOF since no sync offset found.\\n")
+			}
+			if DSTOnTornTail != nil {
+				DSTOnTornTail(r.logNum, r.invalidOffset, dstMaxSynced)
+			}
+			return ErrUnexpectedEOF''')
+sub('record/record.go', '''				syncedOffset := binary.LittleEndian.Uint64(r.buf[r.begin-headerSize+11 : r.begin-headerSize+19])''', '''				syncedOffset := binary.LittleEndian.Uint64(r.buf[r.begin-headerSize+11 : r.begin-headerSize+19])
+				if syncedOffset > dstMaxSynced {
+					dstMaxSynced = syncedOffset
+				}''')
+
+# C15's judge for MANIFESTs (not a switch): when MANIFEST replay stops at an
+# invalid record, DSTOnManifestTail is told whether an intact record follows
+# it (then it was a corruption, not a torn last record: F29).
+sub('recovery.go', '''			if dstbugs.Fix("manifest-corruption-checks-later-records") && err != io.EOF {''', '''			if DSTOnManifestTail != nil && err != io.EOF {
+				_, later := dstRecordAfter(opts.FS, manifestPath, dstOff)
+				DSTOnManifestTail(later)
+			}
+			if dstbugs.Fix("manifest-corruption-checks-later-records") && err != io.EOF {''')
+src=open('recovery.go').read()
+open('recovery.go','w').write(src.rstrip('\n')+'''
+
+// DSTOnManifestTail, if set (by W1's C15), is told when MANIFEST replay
+// stops at an invalid record: whether an intact record follows it. For a
+// simulation only: production never sets it.
+var DSTOnManifestTail func(laterValid bool)
+''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

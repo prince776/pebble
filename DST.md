@@ -1176,6 +1176,13 @@ F4 fix, only seed 93 fails.
     - It fails on master f546ea14.
   - Candidate fix (ours): the copy takes the name of the new marker's
     first iteration, REMOTE-OBJ-CATALOG-000001.
+- **F27, F28, F29: silent corruption (§29).** F27
+  `wal-corruption-scans-own-block` (a WAL corruption in its last block
+  reads as a torn tail; new), F28 (a WAL created before the format
+  ratchet has no sync chunks; upstream #6268, known), F29
+  `manifest-corruption-checks-later-records` (a corrupt MANIFEST record
+  ends replay and later edits' tables are deleted; upstream #4560, closed
+  stale).
 - **F24 is invariants-only.** Its reopen failure ("version edit adds
   existing object") is an assertion behind `invariants.Enabled`
   (remoteobjcat/version_edit.go).
@@ -2600,6 +2607,133 @@ step. A guard in `createNewCatalogFileLocked` not to remove a file with
 the new file's name would also stop the deletion, but the overwrite
 would stay. With the fix the test passes.
 
+### F27: a WAL corruption in its last 32KB block is read as a torn tail
+
+New issue (no upstream match; related to, but not the same as, #6267).
+
+**Title:** record: a WAL corruption in the WAL's last block is never
+confirmed, and recovery drops the synced writes after it
+
+**Body:**
+
+A WAL that is corrupted in its last 32KB block (every WAL smaller than
+32KB, and the tail of every WAL) replays as if it ended at the
+corruption. `pebble.Open` succeeds and silently drops acknowledged
+`pebble.Sync` writes after it, although the WAL holds sync chunks that
+prove those bytes were synced. Seen on master f546ea14.
+
+- On an invalid chunk, `Reader.nextChunk` calls `readAheadForCorruption`,
+  which reads ahead for a WAL sync chunk whose `syncedOffset` passes
+  `invalidOffset`. It starts with the **next** 32KB block
+  (`r.blockNum+1`). The chunks after the invalid one in its own block are
+  never examined.
+- In the WAL's last block, there is no next block: read-ahead hits EOF and
+  returns `ErrUnexpectedEOF`, and replay treats the WAL as torn there.
+- The intact chunks right after the corrupt one, in the same block,
+  record a `syncedOffset` past it. The reader has the proof in `r.buf`
+  and doesn't look.
+
+How this differs from #6267: #6267 is a wrong watermark (`flushLoop`
+omits pending blocks from `syncedOffset`), so no chunk vouches for bytes
+that were synced. Here the watermark is right, and a chunk in the same
+block does vouch, but the reader only looks at later blocks.
+
+Repro (MemFS, FormatNewest): open, `Flush` once so the WAL is created at
+the new format (else #6268 applies: the first WAL has no sync chunks),
+write 40 keys of 50 bytes, each with `Sync` (about 3KB, one block),
+take a crash clone, flip one bit, reopen.
+
+| bit flipped at | Open | synced keys kept |
+|---|---|---|
+| 13 | nil | 0 of 40 |
+| 40 | nil | 0 of 40 |
+| 200 | nil | 2 of 40 |
+| 1685 | nil | 19 of 40 |
+
+```go
+func TestWALCorruptionInLastBlockIsReported(t *testing.T) {
+	const n = 40
+	for _, off := range []int64{13, 40, 200, 1685} {
+		t.Run(fmt.Sprint(off), func(t *testing.T) {
+			mem := vfs.NewCrashableMem()
+			d, err := Open("db", &Options{FS: mem, FormatMajorVersion: FormatNewest})
+			require.NoError(t, err)
+			require.NoError(t, d.Flush()) // a WAL with sync chunks (#6268)
+			for i := range n {
+				require.NoError(t, d.Set([]byte(fmt.Sprintf("k%03d", i)), bytes.Repeat([]byte("v"), 50), Sync))
+			}
+			fs := mem.CrashClone(vfs.CrashCloneCfg{})
+			require.NoError(t, d.Close())
+			wal := newestLog(t, fs, "db") // the highest-numbered .log
+			flipBit(t, fs, wal, off)      // read a byte, xor 4, write it back, sync
+			d, err = Open("db", &Options{FS: fs, FormatMajorVersion: FormatNewest})
+			if err == nil {
+				got := countKeys(d, n)
+				d.Close()
+				t.Fatalf("Open succeeded with %d of %d synced keys after a bit flip at %d", got, n, off)
+			}
+			require.True(t, IsCorruptionError(err) || strings.Contains(err.Error(), "invalid chunk"), "%v", err)
+		})
+	}
+}
+```
+
+The opposite direction must still hold: a torn tail (300 zero bytes, 300
+random bytes, or the last chunk again cut short, appended after the
+synced records) opens with every key. Our test does both.
+
+Candidate fix: in `readAheadForCorruption`, before reading the next
+block, scan the rest of the current block (`r.buf[:r.n]` after
+`invalidOffset`) at every offset for an intact WAL sync chunk (a
+WAL-sync encoding, this log's number, a valid checksum) and return the
+corruption if its `syncedOffset` passes `invalidOffset`. The scan runs
+only when a chunk is already invalid, so it costs nothing on a clean
+replay. A chunk from a recycled file is excluded by the log number. With
+it on, the torn tails above still open, and a 1000-seed simulated crash
+sweep (torn writes, holes, unordered writes, no corruption) has no new
+Open failures.
+
+### F29: comment on #4560 (MANIFEST corruption is undetected)
+
+#4560 was closed as stale on 2026-10-19, unfixed. A comment asking to
+reopen it, with a repro and a fix that needs no format change.
+
+**Comment:**
+
+This still happens on master f546ea14, and the loss is permanent, not
+just a replay that stops early.
+
+Repro (MemFS, FormatNewest, automatic compactions off): 8 keys, each
+`Set` with `Sync` and then `Flush`ed, so each is a table added by its own
+synced MANIFEST edit. Take a crash clone, flip one bit in the MANIFEST,
+reopen.
+
+| bit flipped at | Open | keys kept | tables left |
+|---|---|---|---|
+| 20% of the MANIFEST | nil | 2 of 8 | 2 of 8 |
+| 50% | nil | 4 of 8 | 4 of 8 |
+| 80% | nil | 7 of 8 | 7 of 8 |
+
+Replay stops at the corrupt record as at a clean end. The tables that
+later edits added are then unreferenced, and Open's obsolete-file scan
+deletes them.
+
+A fix without MANIFEST sync offsets: `logAndApply` writes one edit and
+syncs it before the next is written, so only a MANIFEST's last record
+can be torn. When replay stops at an invalid record (not at EOF), look
+for an intact record start (a full or first chunk with a valid checksum,
+inside its block) anywhere after it. If there is one, the invalid record
+was not the last: report a corruption instead of ending the replay.
+This also covers an edit that fails to decode (the same break in
+recovery). It is a heuristic, not proof: a corrupt **last** record still
+reads as a torn one. Sync offsets in the MANIFEST, as proposed above,
+would close that too.
+
+With it, the three cases fail Open with a corruption error. A torn tail
+(200 zero bytes, 200 random bytes, or the last record again cut short)
+still opens with every key. A 1000-seed simulated crash sweep has no new
+Open failures.
+
 ## 28. Step 3, the workload: external ingest (in progress)
 
 - **External files.**
@@ -2695,3 +2829,111 @@ would stay. With the fix the test passes.
   - The history that loses data involves no marker at all.
   - Not yet understood. Seeds 817 and 880 need the format marker's half
     only.
+
+## 29. Step 4: silent corruption (C15)
+
+- **The fault.** TestDSTW1Corrupt is W1's faults plus go-dst-kit's
+  `Faults.Corrupt`: a bit flip or a misdirected 4KB page, in live and
+  durable bytes, about every 0.9s of the 3s fault phase. 50 seeds by
+  default. Each is reported through `Harness.OnCorrupt`.
+- **C15: corruption is never silent.** After a corruption, a run's
+  failure is judged (w1Corrupt.judge, dst_w1_corrupt_test.go):
+  - Pebble reported it: an error that is a corruption error or reads
+    like one, an Open that fails, or a read or checkpoint that fails
+    that way. The run is known corrupt and stops being judged. C8 and
+    C3's finals don't apply.
+  - A data check (C1, C2, C4–C7, C16, C17) that fails otherwise becomes
+    C15: wrong data, passing as good.
+  - Allowed: C1 or C6 (durable writes lost) when every corruption so far
+    hit a WAL or a MANIFEST (or metadata that holds no data), and no
+    reader took one for a torn tail that a later record proved synced.
+    The model no longer holds, so the run stops there too (logged as
+    "C15: allowed silent loss").
+- **What tells the judge a reader was wrong** (hooks, nil in
+  production, set only by the harness):
+  - `record.DSTOnTornTail`: a WAL reader took an invalid chunk for a
+    torn tail. It is given the largest synced offset any intact sync
+    chunk after it records, in its own block (the F27 scan) or the
+    blocks it read ahead. Past the invalid offset means a misread.
+  - `DSTOnManifestTail`: MANIFEST replay stopped at an invalid record. It
+    is told whether an intact record follows (F29's scan).
+  - So the allowance is by evidence, not by file kind: it covers exactly
+    the losses no reader can tell from a torn tail.
+- **What is allowed, and why (classified, all by design):**
+  - The last synced records of a WAL, which no later chunk vouches for.
+    Seed 38: a misdirected page (from 36864, written at 102400) over
+    000010.log's last synced records. Nothing after it records a synced
+    offset past it, and the hook confirms it (no misread). A reader can't
+    tell that from a torn tail.
+  - A checkpoint's WAL copies (seeds 9, 23, 183). `wal.Copy` writes every
+    record and syncs once, at Close. Each chunk's synced offset is from
+    the copy's writer, which never synced before Close, so nothing
+    vouches, and Pebble's own Checkpoint did sync the files (at Close)
+    before returning. A corruption there is a tail case by construction.
+    (checkpoint.go also writes sync chunks only for formats
+    `> FormatWALSyncChunks`, where Open uses `>=`; that makes no
+    difference given the above.)
+  - A MANIFEST's last record (seed 94: the checkpoint's MANIFEST). With
+    F29's fix on, every remaining silent MANIFEST loss is a last record.
+  - A WAL without sync chunks: F28, below.
+- **The C8 failures were the harness.** Seeds 25, 50, 57, 74, 137, 165
+  (and 9, 23, 94, 183 once the allowance existed): an allowed loss
+  returned from the machine without finishing the quiet run, so C8 fired.
+  The run now ends at an allowed loss (w1Corrupt.over), and they pass.
+- **Findings:**
+  - **F27 `wal-corruption-scans-own-block` (new; §27 draft).** On an
+    invalid chunk, readAheadForCorruption looks for a vouching sync chunk
+    from the next 32KB block on, never in the rest of the corrupt chunk's
+    own block. A corruption in a WAL's last block reads as a torn tail,
+    and the synced writes after it are lost silently. Not #6267 (a wrong
+    watermark): here the watermark is correct, in the same block.
+    - `TestWALCorruptionInLastBlockIsReported` (dst_f27_test.go): bit
+      flips at 13, 40, 200, 1685. Without the fix, Open succeeds with 0,
+      0, 2 and 19 of 40 synced keys. With it, a corruption error. Fails
+      on master f546ea14.
+    - `TestWALTornTailStillOpens`: zeros, garbage, a cut chunk appended.
+      Passes with and without the fix: the scan doesn't turn a torn tail
+      into an Open error.
+    - Candidate fix: scan the rest of the block, at every offset, for an
+      intact sync chunk of this log whose synced offset passes the
+      invalid one (Reader.maxSyncedInBlock). The 1000-seed all-fixes
+      crash hunt (no corruption) is clean with it.
+    - With the fix off, the 200-seed corrupt sweep fails C15 on seed 20
+      (000068.log: "a WAL reader took the invalid chunk at 33272 for a
+      torn tail, but a later chunk records 60618 synced").
+  - **F28 = upstream #6268 (open, filed 2026-11-24; known, no fix).**
+    The LogWriter fixes its chunk format at creation. Open creates the
+    first WAL before it ratchets the format, so a new DB's first WAL
+    (and the live WAL at any ratchet across FormatWALSyncChunks) has no
+    sync chunks until it rotates. A corruption in it is read as a torn
+    tail. Found when F27's test used a new DB's first WAL; #6268
+    describes exactly this. Not a draft. The harness allows those losses
+    (w1Corrupt.oldWAL: a WAL created below FormatWALSyncChunks), like a
+    masked known bug. The F27 and F29 tests flush first to avoid it.
+  - **F29 `manifest-corruption-checks-later-records` (= upstream #4560,
+    closed stale 2026-10-19 unfixed; §27 draft is a comment there).**
+    MANIFEST replay breaks on any invalid record as at EOF. A corrupt
+    middle record drops every later edit, and Open's obsolete-file scan
+    then deletes the tables they added: the loss is permanent.
+    - `TestManifestCorruptionIsReported` (dst_f29_test.go): 8 keys, each
+      flushed by its own edit; bit flips at 20%, 50%, 80%. Without the
+      fix, Open succeeds with 2, 4 and 7 of 8 keys (and as many tables).
+      With it, a corruption error. Fails on master.
+    - `TestManifestTornTailStillOpens`: zeros, garbage, a cut record.
+      Passes both ways.
+    - Candidate fix: each edit is synced before the next is written, so
+      only the last record can be torn. When replay stops at an invalid
+      record, an intact record start after it (a full or first chunk with
+      a valid checksum, inside its block; dstRecordAfter) makes it a
+      corruption. A corrupt last record still reads as torn: upstream's
+      proposal (sync offsets in the MANIFEST) would close that.
+    - With the fix off, the corrupt sweep fails C15 on seeds 142
+      (ckpt-2's MANIFEST) and 174.
+- **Plant:** `wal-ignore-sync-offset` (read-ahead ignores the synced
+  offsets of later blocks; C15, 200 seeds): 1 of 200, via the hook.
+- **Runs (all fixes, at this commit):**
+  - 200-seed corrupt sweep: clean (was 21 of 100 before F27, F29 and the
+    classifications).
+  - 1000-seed crash hunt (TestDSTW1, no corruption): clean.
+- Seed 53 (§28) stays parked open: use-after-release, next step refcount
+  tracing of the released block-cache value.
