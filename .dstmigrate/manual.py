@@ -2060,6 +2060,42 @@ sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	if err := catal
 # durable writes after it are lost.
 sub('record/record.go', '''				if syncedOffset > r.invalidOffset {''', '''				if syncedOffset > r.invalidOffset && !dstbugs.Bug("wal-ignore-sync-offset") {''')
 
+# problemspans timed its expirations with crtime.NowMono passed as a
+# function value, which the rewriter (it rewrites calls) missed: the real
+# clock. Its time is the calling goroutine's World's (found while chasing
+# seed 53's nondeterminism under recovery-skips-wal-secondary).
+sub('internal/problemspans/set.go', '''	s.init(cmp, crtime.NowMono)''', '''	s.init(cmp, func() crtime.Mono { return dstworld.NowMono(nil) })''')
+imports('internal/problemspans/set.go', DW)
+
+# Package-level sync.Pools outside the migrated packages are dst.Pools: in a
+# simulation Get always calls New and Put drops, so no object carries one
+# seed's state into another, nor one run's into its determinism rerun
+# (go-dst-kit [pools-dont-cross-seeds]). internal/manual's pools hold the
+# block cache's memory.
+for f in ['sstable/valblk/writer.go', 'sstable/colblk/keyspan.go', 'sstable/rowblk/rowblk_fragment_iter.go',
+          'sstable/tablefilters/binaryfuse/hash_collector.go', 'sstable/tablefilters/binaryfuse/filter.go',
+          'sstable/tablefilters/bloom/hash_collector.go', 'sstable/block/physical.go', 'internal/rangedel/rangedel.go',
+          'internal/arenaskl/iterator.go', 'internal/compression/zstd_nocgo.go', 'internal/compression/adaptive.go']:
+    src = open(f).read()
+    n = len(re.findall(r'^var \w+ = sync\.Pool\{', src, re.M))
+    if n != 1:
+        failed.append(f"{f}: expected 1 package-level sync.Pool, found {n}")
+        continue
+    src = re.sub(r'^var (\w+) = sync\.Pool\{', r'var \1 = dst.Pool{', src, flags=re.M)
+    if not re.search(r'\bsync\.[A-Z]', src[src.index(')', src.index('import (')):]):
+        src = src.replace('\t"sync"\n', '', 1)
+    open(f, 'w').write(src)
+    imports(f, DST)
+sub('internal/intern/intern.go', '''import "sync"
+
+var pool = sync.Pool{''', '''import "github.com/prince776/go-dst-kit/dst"
+
+var pool = dst.Pool{''')
+sub('internal/manual/manual_nocgo.go', '''var pools [bits.UintSize]sync.Pool''', '''var pools [bits.UintSize]dst.Pool''')
+sub('internal/manual/manual_nocgo.go', '''	"sync"
+''', '''''')
+imports('internal/manual/manual_nocgo.go', DST)
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are
