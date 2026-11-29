@@ -2661,9 +2661,28 @@ would stay. With the fix the test passes.
     those aren't it.
   - Production code has no direct time.Now or global math/rand calls.
     MemFS has some, but the simulation doesn't use it.
-  - Next step: the harness's nondeterminism report names only the
-    nearest 1000-step checkpoint. An exact first differing step, with
-    each run's goroutine and code site, would localise it.
+  - With go-dst-kit main's step locator (9aa30d1), extended locally to
+    compare resume sites and random-stream states: at step 18996 one
+    reader, with no yield, runs checkIterIn on an eventually-file-only
+    snapshot's iterator. The step begins with a block-cache
+    `Value.Release`. After `SetBounds`, the same `Last()` finds r004 in
+    one run and nothing in the other.
+  - The experiments:
+    - Invariants off: deterministic (8/8, another history).
+    - Releases never free (Value.free and manual.Free no-ops):
+      deterministic (10/10).
+    - Fresh processes: still split, so this isn't cross-run process
+      state.
+    - So it is use-after-release. Something reads a block buffer after
+      its value is released, and what it reads depends on when.
+  - Open, parked after the timebox. Not found yet: who holds the
+    released handle. It is Pebble's iterator (a finding) or the harness
+    reading past a Close.
+  - Migration fixes made on the way (none resolves 53):
+    - problemspans' clock was passed as `crtime.NowMono`, a function
+      value the rewriter missed. It now runs on the World's clock.
+    - Thirteen package-level sync.Pools outside the migrated packages
+      are now dst.Pools (go-dst-kit [pools-dont-cross-seeds]).
 - **ratchet-skips-marker also counts C10.** Seed 79 under it fails a
   Pebble assertion ("format major version 023 does not support blob
   files"). That is the plant's own effect, a DB back at an older format.
