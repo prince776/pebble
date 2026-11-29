@@ -2630,6 +2630,69 @@ sub('version_set.go', '''func (vs *versionSet) close() error {
 	}''')
 imports('version_set.go', DB_)
 
+# F37 catalog-keeps-file-on-marker-error: createNewCatalogFileLocked removes
+# the new catalog file when its marker Move fails. Move's contract says that
+# after an error the marker may name the new value: a Move whose new marker
+# file was created and then failed (a Close EIO, say) leaves that marker in
+# place, and the next Open locates it and can't find the catalog it names.
+# C3 "could not open remote object catalog file ... does not exist" (a
+# guided fork of 4772). Candidate fix (ours): when Move fails, close the
+# new file but keep it; an unnamed one is only an obsolete file.
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	recWriter := record.NewWriter(file)
+	err = func() error {''', '''	recWriter := record.NewWriter(file)
+	dstMoveFailed := false
+	err = func() error {''')
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''		if err := c.mu.marker.Move(filename); err != nil {
+			return errors.Wrap(err, "moving marker")
+		}''', '''		if err := c.mu.marker.Move(filename); err != nil {
+			dstMoveFailed = true
+			return errors.Wrap(err, "moving marker")
+		}''')
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	if err != nil {
+		_ = recWriter.Close()
+		_ = file.Close()
+		_ = c.fs.Remove(filepath)
+		return err
+	}''', '''	if err != nil {
+		_ = recWriter.Close()
+		_ = file.Close()
+		if !(dstMoveFailed && dstbugs.Fix("catalog-keeps-file-on-marker-error")) {
+			_ = c.fs.Remove(filepath)
+		}
+		return err
+	}''')
+
+# catalog-checkpoint-closes-marker: the catalog's Checkpoint returns from a
+# failed Move of the checkpoint's catalog marker without closing it, leaking
+# its handle on the checkpoint directory (C13 "[ckpt-9]", a guided fork of
+# 4660: the marker file's Close failed with EIO). That half is upstream
+# 4e40d1dc's catalog.go fix (F16 is its checkpoint.go half), backported
+# here. Master still returns without closing on a failed SyncDir before the
+# Move (077bb4f9's sync); closing there too is ours.
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	if dstbugs.Fix("catalog-durable-before-marker") {
+		// Upstream 077bb4f9: the catalog file is durable before the marker.
+		if err := catalogMarker.SyncDir(); err != nil {
+			return err
+		}
+	}
+	if err := catalogMarker.Move(destName); err != nil {
+		return err
+	}''', '''	if dstbugs.Fix("catalog-durable-before-marker") {
+		// Upstream 077bb4f9: the catalog file is durable before the marker.
+		if err := catalogMarker.SyncDir(); err != nil {
+			if dstbugs.Fix("catalog-checkpoint-closes-marker") {
+				_ = catalogMarker.Close()
+			}
+			return err
+		}
+	}
+	if err := catalogMarker.Move(destName); err != nil {
+		if dstbugs.Fix("catalog-checkpoint-closes-marker") {
+			_ = catalogMarker.Close()
+		}
+		return err
+	}''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

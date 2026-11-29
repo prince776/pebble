@@ -7,10 +7,105 @@ lock, timer, clock read, random draw and file operation Pebble makes goes
 through a `*dst.World`, real in production and simulated in tests, so a
 run is decided by its seed and any failure replays exactly.
 
-Status (2026-11-28): **checkpoint 1 reviewed** (section 9); building
-what doesn't depend on the open library decisions. Blind
-rule: Pebble's history after the base, its issues and its PRs are not
-read until the benchmark list is released.
+## Summary (2026-11-29: the adoption, closed out)
+
+Pebble runs on a World end to end: the migration (section 10, a
+dstmigrate pass plus `.dstmigrate/manual.py`), one workload, W1, with
+checks C1–C16, 36 plants, crash, kill, disk, directory, second-disk, WAL
+failover and silent-corruption faults (sections 11 and 16–29), and a
+guided-exploration round (section 31). Each fix is a `dstbugs` switch
+whose off path is the original code; the known ones are `knownFixes` in
+dst_plants_test.go, and a sweep runs with all of them on.
+
+**Findings.** "Same on master" means the code is unchanged on upstream
+f546ea14 or later; a test fails without its switch and passes with it.
+
+| # | What (kind) | Upstream | Fix switch | Test | Found by |
+|---|---|---|---|---|---|
+| F1 | blob writer Aborts after a failed Finish: nil-pointer panic (crash) | none found; same on master | blob-abort-after-finish | — (W1 seeds) | checkpoint 3 sweeps |
+| F2 | CheckLevels ignores iter.Error: EIO reported as corruption (error handling) | none found | checklevels-iter-error | — | checkpoint 3 sweeps |
+| F3 | failed blob rewrite leaks its FileRewriter; Evict panics (leak, crash) | none found | blob-rewrite-abort | — | checkpoint 3 sweeps |
+| F4 | Open trusts an unsynced MANIFEST after a failed fsync (durability) | none found | open-trusts-unsynced-manifest | TestOpenAfterFailedManifestSyncLosesNothing | checkpoint 3 sweeps (seed 93) |
+| F5 | IngestAndExcise not atomic to readers (consistency) | none open (#6085 related, closed) | excise-wait-for-publish | TestIngestAndExciseIsAtomicToReaders | checkpoint 4 sweeps |
+| F6 | checkpoint before the first version edit has an empty MANIFEST | open #6254 | checkpoint-empty-manifest | TestCheckpointAfterFailedOpen | checkpoint 4 sweeps |
+| F7 | failed flush retried with no backoff (hot loop) | open #6139 | background-backoff | — (C12 plant) | checkpoint 4 sweeps |
+| F8 | excise can make a negative unreferenced value size (accounting) | open #5064 | excise-blob-refs-within-original | TestExciseKeeps…BelowValueSize (2) | checkpoint 4 sweeps |
+| F9 | checkpoint drops a NoSync batch, keeps a later ingest (consistency) | open #6255 | checkpoint-flush-wal-after-capture | — (W1 C6 strict) | checkpoint 4 sweeps |
+| F10 | syncingFile.Close leaks the fd when its sync fails (leak) | none found | syncing-close-always-closes | TestFailedFlushLeaksNoFile | the C13 open-file check |
+| F11 | copyCheckpointOptions leaks the OPTIONS fd on error (leak) | open #6197 | checkpoint-options-close-on-error | TestFailedCheckpointLeaksNoFile | the C13 check |
+| F12 | ZombieCount can go negative (metrics) | none found | zombie-memtables-count-memtables | TestZombieMemtablesNeverNegative | checkpoint 4 sweeps |
+| F13 | marker durable before its MANIFEST (durability; DB and checkpoint) | #5825, fixed after the base (79b311b8, 15b500fb) | manifest-durable-before-marker, checkpoint-manifest-… (backports) | — | step 2: unordered directory changes |
+| F14 | Open's error path closes the file cache under a running compaction (crash) | none found | open-error-waits-for-background-work | TestOpenErrorWaitsForCompactions | step 2: directory-op errors |
+| F15 | excise bounds check drops data on a read EIO (data loss) | none found | excise-bounds-check-iter-error | TestExciseKeepsDataOnReadError | step 2: timed failures |
+| F16 | checkpoint leaks marker handles on a failed Move (leak) | fixed after the base (4e40d1dc) | checkpoint-close-markers-on-error (backport) | TestFailedCheckpointMarkerLeaksNoFile | the C13 check |
+| F17 | Marker.Move can leave no marker after a crash (durability) | none found | marker-durable-before-removing-old | TestMarkerMoveKeepsAMarker (2) | step 2: unordered directory changes |
+| F18 | WaitForFileOnlySnapshot ignores its context (hang) | none found | efos-wait-honors-context | TestEFOSWaitHonorsContext | §18 EFOS workload |
+| F19 | checkpoint of a WALDir DB won't open (availability) | none found | checkpoint-drops-wal-dir | TestCheckpointOfWALDirOpens | §19 second disk |
+| F20 | failover WAL init leaks on three error paths (leak) | none found | failover-init-closes-on-error | TestFailedFailoverOpenLeaksNoFile | §19 WAL failover |
+| F21 | a stuck failover WAL blocks commits forever (hang) | none found | failover-fail-stops-when-stuck | TestFailoverRecoversAfterBothDirsFail | §19 WAL failover |
+| F22 | EFOS Get drops a blob value's read error (silent wrong value) | none found | efos-get-value-error | TestEFOSGetReportsValueError | §18/§22 reads |
+| F23 | compaction loses its inputs on a range-key read error (data loss) | none found | compaction-first-checks-error | TestCompactionKeepsDataOnReadError | §24 range keys |
+| F24 | catalog write error duplicates a record (invariants-only reopen failure) | none (#2894 similar) | catalog-rotates-after-write-error | TestCatalogWriteErrorWritesNoDuplicate | §28 external ingest |
+| F25 | Open builds on an unsynced MANIFEST tail (fsyncgate; durability) | #984, closed stale | open-writes-new-manifest | TestOpenDoesNotBuildOnAnUnsyncedManifest | F4's root, a second way |
+| F26 | a checkpoint's catalog is deleted by its first rotation (availability) | none found | catalog-checkpoint-keeps-numbering | TestCheckpointCatalogSurvivesReopens | §28 external ingest |
+| F27 | WAL corruption in its last block read as a torn tail (silent loss) | new | wal-corruption-scans-own-block | TestWALCorruptionInLastBlockIsReported (+ torn-tail) | §29 corruption |
+| F28 | WAL created before a format ratchet lacks sync chunks | open #6268 (known, no fix) | — (masked) | — | §29 corruption |
+| F29 | MANIFEST corruption undetected (silent loss) | #4560 | manifest-corruption-checks-later-records | TestManifestCorruptionIsReported (+ torn-tail) | §29 corruption |
+| F30 | SingleDelete elision panics on a read error (crash) | new; same on master | compaction-elision-returns-read-error | TestCompactionElidingSingleDeleteReturnsReadError | §30 rescore |
+| F31 | failed Open leaks the failover LogWriter (leak) | new; same on master | open-error-closes-wal-writer | TestFailedOpenClosesFailoverWAL | §30 rescore |
+| F32 | table stats spin forever on a corrupt blob file (livelock) | new; same on master | table-stats-skips-corrupt-blob | TestTableStatsFinishWithCorruptBlobFile | §30 corrupt half |
+| F33 | failed blob rewrite never reported, retried at once (livelock) | new; same on master | blob-rewrite-reports-failure | TestBlobRewriteOfCorruptFileIsReported | §30 corrupt half |
+| F34 | failed catalog load leaks the data directory handle (leak) | new; same on master | catalog-open-closes-on-error | TestFailedCatalogLoadLeaksNoFile | **guided exploration** (§31) |
+| F35 | checkpoint under WAL failover misses records moved to a later segment (consistency; F9's second path) | comment for #6255 | checkpoint-lists-wal-after-sync | TestCheckpointUnderWALFailoverHoldsAPrefix | §31: plain sweeps' C6-strict class |
+| F36 | failed MANIFEST close leaks the marker's directory handle (leak) | new; same on master | version-set-close-closes-marker | TestCloseWithFailedManifestCloseLeaksNoFile | §31: a plain find in the fde0deb1 cells |
+| F37 | a failed catalog marker Move removes the catalog file the marker may name: the DB never opens again (availability) | new; same on master | catalog-keeps-file-on-marker-error | TestCatalogMarkerErrorKeepsTheDBOpenable | **guided exploration** (§31, a fork of 4772) |
+| F38 | the catalog's Checkpoint leaks its marker's handle on a failed Move or SyncDir (leak) | Move path: 4e40d1dc's catalog.go half (backported); SyncDir path: new, still on master | catalog-checkpoint-closes-marker | TestCatalogCheckpointMarkerErrorLeaksNoFile | **guided exploration** (§31, a fork of 4660) |
+
+Backports of upstream fixes after the base: f546ea14 (#6253,
+compaction-keeps-value-error), 47a8eb6e (excise-seqnum-to-apply), and
+d9a912e8 with 077bb4f9 (catalog-durable-before-marker). #6229 (open
+upstream) has a test, `TestRecordQueuePushKeepsItsEntry`, and a candidate
+fix, record-queue-push-clears-first.
+
+**The blind benchmark (section 13, rescored in section 30):** found 7 of
+13 (one in part) against 0 at the frozen baseline; reachable but not hit
+3 (47a8eb6e, #6229, fde0deb1); not applicable or not a bug 3.
+
+**Guided exploration (section 31).** On the five common plants it ties
+plain (1083 against 1188 runs to the first find over four first seeds; 7
+of 20 finds were forks, three of them clearly sooner). At the rare end,
+its finds are F34, F37 and F38, real bugs no plain sweep of the same
+windows hit (F37 and F38 in the last round of cells, after the near-miss
+marker changed what it steered by).
+Two lessons beyond memberlist's saturated quantity: #6229 is outside
+search (a one-push window, not a capped state: lifting the caps made the
+quantity climb from 77 to 6465 and still can't steer the last push), and
+fde0deb1 needs a probe inside one block's suffix gap (guidance doubled
+the runs that reach its precondition, and a near-miss marker was reached
+in 48 guided runs but never forked from: about 2.5% of forks anchor on a
+marker at all, spread over about 100 markers; a library question, a
+marker priority, is with Prince).
+
+**Upstream drafts (section 27, none posted):** F23, F25 (on #984), F26,
+F27, F29 (on #4560), F34, F35 (on #6255), F36, F37, F38, and #6229's test
+and fix.
+
+**Open:**
+- Seed 2130 (C1, an acknowledged synced excise-ingest lost; WAL on its
+  own disk, after a failed Open): open, §30.
+- Nondeterministic seeds 53, 113, 150, 365, 430, 703, 956: Pebble-side
+  data with identical draws and yields (seed 430 traced in §31; not the
+  GC, not per-P pools, not the harness's maps); next step written there.
+- Parked seed 1834 ("Release called on a BufferPool with in-use
+  buffers"), possibly the blob-rewrite path of F33 (a hypothesis).
+- F1, F2, F3, F7, F9, F13 have W1 seeds and plants but no plain unit test.
+- dstlint's 13 standing hits (pooled values holding a dst.Chan or
+  Timer, a test fixture's package-level dst.Once): reviewed when the
+  migration was built, not re-reviewed this round.
+
+Blind rule (kept through checkpoint 4): Pebble's history after the base,
+its issues and its PRs were not read until the benchmark list was
+released.
 
 ## 1. What Pebble looks like to a simulator (from reading the base)
 
@@ -2827,6 +2922,44 @@ directory is still open. A test doing this is ready.
 
 A fix: close both and return the first error. Same code on master.
 
+### F37: a failed catalog marker Move deletes the catalog the marker names
+
+**Title:** remoteobjcat: a failed marker Move removes the new catalog
+file, which the marker may already name, so the DB never opens again
+
+**Body:**
+
+`createNewCatalogFileLocked` writes a new `REMOTE-OBJ-CATALOG-<iter>` file
+and calls `c.mu.marker.Move(filename)`. If Move returns an error, the
+function closes and removes the new file. But Move's own doc says: "If
+Move returns an error, the current value of the marker may be the old
+value or the new value." Move creates the new marker file first; if
+anything after that fails (the marker file's Sync or Close), the new
+marker exists and names the file that was just removed. The next Open
+locates the marker with the highest iteration and fails: "could not open
+remote object catalog file ...: file does not exist". It fails at every
+Open after that.
+
+Reproduction: remote storage configured; a VFS whose marker files for
+`remote-obj-catalog` return EIO from Close (after closing); the first
+catalog write (`SetCreatorID`) fails with "moving marker: input/output
+error"; Close and reopen: Open fails. A test doing this is ready.
+
+A fix: when Move fails, keep the new catalog file (close it, don't remove
+it). If the marker still names the old file, the new one is only an
+obsolete file. Same code on master.
+
+### F38 (the SyncDir half): the catalog's Checkpoint leaks its marker after a failed directory sync
+
+**Comment or small issue:**
+
+`Catalog.Checkpoint` locates the checkpoint's catalog marker (which opens
+the checkpoint directory), then calls `catalogMarker.SyncDir()` before the
+Move (added with the durability fix). On a SyncDir error it returns
+without closing the marker, so the directory handle leaks. The Move error
+path right after it does close the marker (since 4e40d1dc); this one was
+missed. A fix: `_ = catalogMarker.Close()` before returning there too.
+
 ## 28. Step 3, the workload: external ingest (in progress)
 
 - **External files.**
@@ -3458,3 +3591,45 @@ with it on.
   within a few seeds of before (largest moves: fatalf-on-read-eio 5 to 8 of
   200, checkpoint-leaks-options-file 6 to 9 of 200, external-drops-suffix 4
   to 2 of 300).
+- **The near-miss experiment (targeted): fde0deb1 still unreached; two
+  new guided-only finds.** The marker "a versioned probe into a
+  synthetic-suffix external file in row blocks" (a SeekLT, SeekGE or new
+  lower bound under crdbKeys inside such an ingest's span) fires in 4 of
+  1000 plain seeds. Guided only, first seeds 801/4601/5601/7301, 1000 runs
+  each: 0, 2, 0 and 0 failures. The marker was reached in 38, 5, 1 and 4
+  runs and anchored no fork.
+  - **Why it was never forked: dilution.** Forks per cell: 438–500
+    step-anchored (progress, states and goroutine-site pairs) against
+    9–13 marker-anchored, spread over 8–11 distinct markers out of about
+    100 reached, one or two forks each. Markers share the weight-1 class
+    with order and pair features, and inside it a feature weighs
+    1/(runs that reached it), so a marker reached in 38 runs weighs less
+    than any one-run pair. A test can't say "this marker matters more":
+    a library question (a priority or target marker), with Prince.
+  - **F37 `catalog-keeps-file-on-marker-error` (new; the same on
+    master).** Run 761 from 4601, path `4772/@22927:3700279171227382704`:
+    C3, "could not open remote object catalog file
+    REMOTE-OBJ-CATALOG-000006: file does not exist". Logging every catalog
+    file operation with its stack: the rotation created catalog 000006,
+    the marker's Move created marker 000006 and then failed (the marker
+    file's Close: EIO), and createNewCatalogFileLocked, on that error,
+    removed catalog 000006. Move's doc says that after an error the
+    marker may name the new value, and here it does: every later Open
+    fails. Not d9a912e8/077bb4f9 (those order durability; no crash is
+    involved). Candidate fix (ours): when Move fails, keep the new file.
+    The path fails without it and passes with it;
+    `TestCatalogMarkerErrorKeepsTheDBOpenable` likewise.
+  - **F38 `catalog-checkpoint-closes-marker`.** Run 398, path
+    `4660/@13633:6531066250156269282!/@15466:6028257626301113154` (a
+    struck fork, then a fork): C13 "[ckpt-9]". Opener stacks: the leaked
+    handle is LocateMarker in the catalog's Checkpoint; the checkpoint
+    marker's Move failed (its Close: EIO) and Checkpoint returned without
+    closing the marker. Upstream fixed that path in 4e40d1dc's catalog.go
+    half (F16 is its checkpoint.go half), so this backports it; master
+    still returns without closing after a failed SyncDir (077bb4f9's),
+    which the switch also closes (ours). The path fails without it and
+    passes with it; `TestCatalogCheckpointMarkerErrorLeaksNoFile` likewise.
+  - Seeds 113 and 703 are nondeterministic too (two traces in four
+    replays each), making seven: 53, 113, 150, 365, 430, 703, 956.
+- **Validation with every fix (F37 and F38 included):** seeds 1–1000, 0
+  failures; both guided paths pass.

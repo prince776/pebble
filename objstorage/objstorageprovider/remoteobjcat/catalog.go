@@ -351,6 +351,7 @@ func (c *Catalog) createNewCatalogFileLocked() (outErr error) {
 		return err
 	}
 	recWriter := record.NewWriter(file)
+	dstMoveFailed := false
 	err = func() error {
 		// Create a VersionEdit that gets us from an empty catalog to the current state.
 		var ve VersionEdit
@@ -372,6 +373,7 @@ func (c *Catalog) createNewCatalogFileLocked() (outErr error) {
 		// Move the marker to the new filename. Move handles syncing the data
 		// directory as well.
 		if err := c.mu.marker.Move(filename); err != nil {
+			dstMoveFailed = true
 			return errors.Wrap(err, "moving marker")
 		}
 
@@ -381,7 +383,9 @@ func (c *Catalog) createNewCatalogFileLocked() (outErr error) {
 	if err != nil {
 		_ = recWriter.Close()
 		_ = file.Close()
-		_ = c.fs.Remove(filepath)
+		if !(dstMoveFailed && dstbugs.Fix("catalog-keeps-file-on-marker-error")) {
+			_ = c.fs.Remove(filepath)
+		}
 		return err
 	}
 
@@ -420,10 +424,16 @@ func (c *Catalog) Checkpoint(fs vfs.FS, dir string) error {
 	if dstbugs.Fix("catalog-durable-before-marker") {
 		// Upstream 077bb4f9: the catalog file is durable before the marker.
 		if err := catalogMarker.SyncDir(); err != nil {
+			if dstbugs.Fix("catalog-checkpoint-closes-marker") {
+				_ = catalogMarker.Close()
+			}
 			return err
 		}
 	}
 	if err := catalogMarker.Move(destName); err != nil {
+		if dstbugs.Fix("catalog-checkpoint-closes-marker") {
+			_ = catalogMarker.Close()
+		}
 		return err
 	}
 	return catalogMarker.Close()

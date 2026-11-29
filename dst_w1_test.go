@@ -469,6 +469,10 @@ type w1Model struct {
 	units, nsfx, nslots int
 	sfx                 [][]byte // the range-key suffixes, newest first
 	sfxTS               []int    // their timestamps (wall*100+logical; crdbKeys)
+	// sfxRowSpans are the key spans of external ingests with a synthetic
+	// suffix into row blocks (fde0deb1's precondition; targeted, DST.md
+	// §31), for the near-miss marker in checkIterIn.
+	sfxRowSpans [][2]int
 	// minFormat is the format every Open must find at least (C16): the
 	// configured one, raised by each ratchet that returned; maxFormat
 	// the highest one asked for.
@@ -1283,7 +1287,25 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 	defer func() { it.Close() }() // it may be a clone by then
 	lo0, hi0 := lo, hi            // the bounds the model replays from (SetBounds changes lo, hi)
 	var moves []w1Move
+	// fde0deb1's near miss (targeted, DST.md §31): a versioned probe (a
+	// SeekLT, a SeekGE or a new lower bound) inside a synthetic-suffix
+	// external file in row blocks, where IsLowerBound compares the
+	// file's on-disk suffix.
+	nearSfx := func(k int) {
+		if !m.cfg.crdbKeys || k%4 == 0 || m.sig == nil {
+			return
+		}
+		for _, sp := range m.sfxRowSpans {
+			if k >= sp[0] && k < sp[1] {
+				m.sig.h.Sometimes("a versioned probe into a synthetic-suffix external file in row blocks")
+				return
+			}
+		}
+	}
 	do := func(op string, arg int, ok bool) (bool, error) {
+		if op == "SeekLT" || op == "SeekGE" {
+			nearSfx(arg)
+		}
 		mv := w1Move{op: op, arg: arg, valid: ok}
 		if ok {
 			k, kok := m.keyIndex(it.Key())
@@ -1340,6 +1362,7 @@ func checkIterIn(r dst.Rand, m *w1Model, kind string, from, to int,
 				nlo := from + r.IntN(to-from)
 				nhi := nlo + 1 + r.IntN(to-nlo)
 				it.SetBounds(m.key(nlo), m.key(nhi))
+				nearSfx(nlo)
 				moves = append(moves, w1Move{op: "SetBounds", arg: nlo, arg2: nhi})
 				lo, hi = nlo, nhi
 				if reverse {
@@ -2665,6 +2688,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 					h.Sometimes("external ingest with a synthetic suffix")
 					if cur.TableFormat() < sstable.TableFormatPebblev5 { // fde0deb1's precondition (targeted)
 						h.Sometimes("external ingest with a synthetic suffix into row blocks")
+						m.sfxRowSpans = append(m.sfxRowSpans, [2]int{lo, hi})
 					}
 				}
 			}
