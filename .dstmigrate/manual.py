@@ -153,8 +153,53 @@ for fn in ['func (m *StandaloneManager) init(o Options, initial Logs) error {']:
     in_func('wal/standalone_manager.go', fn, '__w', 'dstworld.Or(o.World)')
 in_func('wal/standalone_manager.go', 'func (m *StandaloneManager) Create(', '__w', 'dstworld.Or(m.o.World)')
 in_func('wal/failover_writer.go', 'func (q *recordQueue) pop(', '__w', 'dstworld.Or(q.world)')
+# The queue's World is set after init's struct assignment (setting it
+# before, as this did, was wiped by the assignment: pop then read the real
+# clock for its latency sample, a metric only).
 sub('wal/failover_writer.go', 'func (q *recordQueue) init(failoverWriteAndSyncLatency prometheus.Histogram) {',
-    'func (q *recordQueue) init(world *dst.World, failoverWriteAndSyncLatency prometheus.Histogram) {\n\tq.world = world')
+    'func (q *recordQueue) init(world *dst.World, failoverWriteAndSyncLatency prometheus.Histogram) {')
+sub('wal/failover_writer.go', '''		failoverWriteAndSyncLatency: failoverWriteAndSyncLatency,
+	}
+}''', '''		failoverWriteAndSyncLatency: failoverWriteAndSyncLatency,
+	}
+	q.world = world
+}''')
+# #6229 record-queue-push-clears-first (open upstream; fix ours): push writes
+# its entry, then clears the slots consumers freed since the previous push;
+# when that push left the queue exactly full and a pop came between, the
+# clearing reaches the new slot and zeroes it (a synced commit then never
+# hears of its sync). Candidate fix: clear first, then write.
+sub('wal/failover_writer.go', '''	q.mu.RLock()
+	q.buffer[int(h)%m] = recordQueueEntry{
+		p:          p,
+		opts:       opts,
+		refCount:   refCount,
+		writeStart: writeStart,
+	}
+	// Reclaim memory for consumed entries. We couldn't do that in pop since
+	// multiple consumers are popping using CAS and that immediately transfers
+	// ownership to the producer.
+	for i := q.lastTailObservedByProducer; i < t; i++ {
+		q.buffer[int(i)%m] = recordQueueEntry{}
+	}''', '''	q.mu.RLock()
+	if dstbugs.Fix("record-queue-push-clears-first") {
+		for i := q.lastTailObservedByProducer; i < t; i++ {
+			q.buffer[int(i)%m] = recordQueueEntry{}
+		}
+	}
+	q.buffer[int(h)%m] = recordQueueEntry{
+		p:          p,
+		opts:       opts,
+		refCount:   refCount,
+		writeStart: writeStart,
+	}
+	// Reclaim memory for consumed entries. We couldn't do that in pop since
+	// multiple consumers are popping using CAS and that immediately transfers
+	// ownership to the producer.
+	for i := q.lastTailObservedByProducer; i < t && !dstbugs.Fix("record-queue-push-clears-first"); i++ {
+		q.buffer[int(i)%m] = recordQueueEntry{}
+	}''')
+imports('wal/failover_writer.go', DB_)
 sub('wal/failover_writer.go', 'ww.q.init(opts.failoverWriteAndSyncLatency)', 'ww.q.init(opts.world, opts.failoverWriteAndSyncLatency)')
 in_func('wal/failover_writer.go', 'func (ww *failoverWriter) WriteRecord(', '__w', 'dstworld.Or(ww.opts.world)')
 sub('wal/failover_writer.go', '''type failoverWriterOpts struct {
@@ -2478,6 +2523,112 @@ sub('blob_rewrite.go', '''	d.opts.EventListener.BlobFileRewriteEnd(info)
 	}
 	return nil
 }''')
+
+# F34 catalog-open-closes-on-error: remoteobjcat.Open locates the catalog's
+# marker (which opens the data directory) and returns without closing it
+# when loading the catalog file or removing obsolete markers fails; and the
+# provider's open, when remoteInit fails after the catalog is attached,
+# closes only the local side. A retried Open leaks a directory handle per
+# failure (C13 "[db]": seeds 3025, 8874, and a guided fork of 4660 two deep,
+# which plain sweeps of the same windows never hit). Candidate fix (ours):
+# close what was opened on those paths.
+sub('objstorage/objstorageprovider/remoteobjcat/catalog.go', '''	if c.mu.catalogFilename != "" {
+		if err := c.loadFromCatalogFile(c.mu.catalogFilename); err != nil {
+			return nil, CatalogContents{}, err
+		}
+		if err := c.mu.marker.RemoveObsolete(); err != nil {
+			return nil, CatalogContents{}, err
+		}''', '''	if c.mu.catalogFilename != "" {
+		if err := c.loadFromCatalogFile(c.mu.catalogFilename); err != nil {
+			if dstbugs.Fix("catalog-open-closes-on-error") {
+				_ = c.mu.marker.Close()
+			}
+			return nil, CatalogContents{}, err
+		}
+		if err := c.mu.marker.RemoveObsolete(); err != nil {
+			if dstbugs.Fix("catalog-open-closes-on-error") {
+				_ = c.mu.marker.Close()
+			}
+			return nil, CatalogContents{}, err
+		}''')
+imports('objstorage/objstorageprovider/remoteobjcat/catalog.go', DB_)
+sub('objstorage/objstorageprovider/provider.go', '''	if err := p.remoteInit(); err != nil {
+		_ = p.localClose()
+		return nil, err
+	}''', '''	if err := p.remoteInit(); err != nil {
+		if dstbugs.Fix("catalog-open-closes-on-error") {
+			if p.remote.cache != nil {
+				_ = p.remote.cache.Close()
+			}
+			if p.remote.catalog != nil {
+				_ = p.remote.catalog.Close()
+			}
+		}
+		_ = p.localClose()
+		return nil, err
+	}''')
+imports('objstorage/objstorageprovider/provider.go', DB_)
+
+# F35 checkpoint-lists-wal-after-sync (F9's second path, under WAL
+# failover): Checkpoint lists the WALs' segments at its capture. With WAL
+# failover, records still queued in the failover writer at the capture can
+# reach a segment created after that list (F9's sync, which pushes them out,
+# is one way), so the copy, reading only the listed segments, leaves out
+# batches below the visible sequence number while a later ingest (in the
+# MANIFEST) stays: strict C6, seeds 724, 4152, 4508, 7291, 8589, all with
+# failover. Candidate fix (ours): after F9's sync, take each captured log's
+# segments from a fresh list (a log the fresh list lacks keeps its captured
+# segments); the copy still stops at the visible sequence number.
+sub('checkpoint.go', '''	if dstbugs.Fix("checkpoint-flush-wal-after-capture") && !d.opts.DisableWAL {
+		if err := d.LogData(nil /* data */, Sync); err != nil {
+			return err
+		}
+	}
+''', '''	if dstbugs.Fix("checkpoint-flush-wal-after-capture") && !d.opts.DisableWAL {
+		if err := d.LogData(nil /* data */, Sync); err != nil {
+			return err
+		}
+		if dstbugs.Fix("checkpoint-lists-wal-after-sync") {
+			fresh := d.mu.log.manager.List()
+			for i := range allLogicalLogs {
+				for _, f := range fresh {
+					if f.Num == allLogicalLogs[i].Num {
+						allLogicalLogs[i] = f
+					}
+				}
+			}
+		}
+	}
+''')
+
+# F36 version-set-close-closes-marker: versionSet.close closes the MANIFEST
+# file and then the manifest marker, returning at the first error, so a
+# MANIFEST close that fails (EIO from close(2), which still closes the fd)
+# leaves the marker's directory handle open: C13 "[ckpt-3]", seed 8120,
+# on a checkpoint the harness opened and closed. Candidate fix (ours):
+# close both and return the first error. The same on master.
+sub('version_set.go', '''func (vs *versionSet) close() error {
+	if vs.manifestFile != nil {
+		if err := vs.manifestFile.Close(); err != nil {
+			return err
+		}
+	}''', '''func (vs *versionSet) close() error {
+	if dstbugs.Fix("version-set-close-closes-marker") {
+		var err error
+		if vs.manifestFile != nil {
+			err = vs.manifestFile.Close()
+		}
+		if vs.manifestMarker != nil {
+			err = firstError(err, vs.manifestMarker.Close())
+		}
+		return err
+	}
+	if vs.manifestFile != nil {
+		if err := vs.manifestFile.Close(); err != nil {
+			return err
+		}
+	}''')
+imports('version_set.go', DB_)
 
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its

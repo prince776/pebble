@@ -125,6 +125,7 @@ type w1cfg struct {
 
 	chk *w1Checks  // the run's named checks (set by w1, not drawn)
 	cor *w1Corrupt // the run's silent corruptions (set by w1, not drawn)
+	sig *w1Signals // guided exploration's signals (set by w1, not drawn)
 	// ext is the run's external object store (set by w1, not drawn): in
 	// memory, outside the simulated disks, so it outlives every crash, as
 	// an object store would. External ingests write their files there.
@@ -186,6 +187,10 @@ func drawW1(seed uint64) w1cfg {
 			ElevatedWriteStallThresholdLag:     time.Second,
 		}
 	}
+	// Drawn last (targeted, DST.md §31), so each seed keeps its earlier draws.
+	if c.crdbKeys && c.format >= FormatColumnarBlocks && r.IntN(2) == 0 { // fde0deb1's: row blocks
+		c.format = FormatMinSupported + FormatMajorVersion(r.IntN(int(FormatColumnarBlocks-FormatMinSupported)))
+	}
 	return c
 }
 
@@ -220,7 +225,7 @@ func (c w1cfg) options(w *dst.World, h *dsttest.Harness, mach *dsttest.Machine, 
 		CacheSize:                   c.cacheSize,
 		BytesPerSync:                c.bytesPerSync,
 		WALBytesPerSync:             c.walBytesPerSync,
-		Logger:                      &w1Logger{h: h, mach: mach, chk: c.chk},
+		Logger:                      &w1Logger{h: h, mach: mach, chk: c.chk, sig: c.sig},
 		EventListener:               el,
 	}
 	o.CompactionConcurrencyRange = func() (int, int) { return 1, c.compactions }
@@ -265,10 +270,15 @@ type w1Logger struct {
 	h    *dsttest.Harness
 	mach *dsttest.Machine
 	chk  *w1Checks
+	sig  *w1Signals // log templates as markers (nil: none)
 }
 
-func (l *w1Logger) Infof(format string, args ...any) { l.h.Logf("pebble: "+format, args...) }
+func (l *w1Logger) Infof(format string, args ...any) {
+	l.sig.logMark("INFO", format, args...)
+	l.h.Logf("pebble: "+format, args...)
+}
 func (l *w1Logger) Errorf(format string, args ...any) {
+	l.sig.logMark("ERROR", format, args...)
 	l.h.Logf("pebble error: "+format, args...)
 }
 func (l *w1Logger) Fatalf(format string, args ...any) {
@@ -449,6 +459,7 @@ func (b *w1Batch) end() base.SeqNum {
 
 type w1Model struct {
 	cor      *w1Corrupt     // the run's silent corruptions (w1cfg.cor)
+	sig      *w1Signals     // guided exploration's signals (w1cfg.sig)
 	keyBytes [][]byte       // key i (key)
 	keyIdx   map[string]int // keyIndex
 	// A state is a value id per key (0: absent), then, with range keys,
@@ -827,6 +838,7 @@ func (m *w1Model) whoWrote(id uint32) string {
 }
 
 func (m *w1Model) markDurable(s base.SeqNum) {
+	m.sig.durable()
 	if s > m.durable {
 		m.durable = s
 	}
@@ -1476,6 +1488,9 @@ type w1Events struct {
 	// walCreated, if set, is told of each WAL Pebble creates (C15: its
 	// wire format).
 	walCreated func(path string)
+
+	// sig, if set, counts MANIFEST edits and background errors (signals).
+	sig *w1Signals
 }
 
 // C12: a failing background job backs off. Pebble's own TODOs in DB.flush
@@ -1488,7 +1503,22 @@ const (
 	c12Window = 100 * time.Millisecond
 )
 
+// mark is a signal's marker (nil sig: none).
+func (e *w1Events) mark(name string) {
+	if e.sig != nil {
+		e.sig.h.Sometimes(name)
+	}
+}
+
+// edit counts a MANIFEST edit (signals).
+func (e *w1Events) edit() {
+	if e.sig != nil {
+		e.sig.edits++
+	}
+}
+
 func (e *w1Events) backgroundError(err error) {
+	e.sig.backgroundError(err)
 	e.bgErrors++
 	if e.now == nil {
 		return
@@ -1517,10 +1547,18 @@ func (e *w1Events) sdCheck() error {
 func (e *w1Events) listener() *EventListener {
 	return &EventListener{
 		FlushBegin:      func(FlushInfo) { e.flushing++ },
-		FlushEnd:        func(FlushInfo) { e.flushing-- },
+		FlushEnd:        func(FlushInfo) { e.flushing--; e.edit() },
 		CompactionBegin: func(CompactionInfo) { e.compacting++ },
-		CompactionEnd:   func(CompactionInfo) { e.compacting--; e.compactions++ },
-		ManifestCreated: func(ManifestCreateInfo) { e.manifests++ },
+		CompactionEnd:   func(CompactionInfo) { e.compacting--; e.compactions++; e.edit() },
+		ManifestCreated: func(ManifestCreateInfo) {
+			e.manifests++
+			if e.sig != nil {
+				e.sig.edits = 0
+			}
+		},
+		TableIngested:   func(TableIngestInfo) { e.edit() },
+		WriteStallBegin: func(info WriteStallBeginInfo) { e.mark("event: write stall: " + info.Reason) },
+		LowDiskSpace:    func(LowDiskSpaceInfo) { e.mark("event: low disk space") },
 		BackgroundError: e.backgroundError,
 		// C17: W1 keeps SingleDelete's contract (sdBand), so Pebble must
 		// never see a SingleDelete meet anything but its one Set. Judged at
@@ -1582,6 +1620,9 @@ func w1(h *dsttest.Harness) {
 	boots := 0
 	quietDone, finalDone := false, false
 	ev := &w1Events{now: h.World().Now, fail: func(format string, args ...any) { c.chk.failf(h, format, args...) }, sometimes: h.Sometimes, walCreated: c.cor.walCreated}
+	c.sig = w1NewSignals(h, ev, c.cor)
+	m.sig = c.sig
+	c.sig.ckptsPending = func() int { return len(ckpts) }
 	var machOpts []dsttest.MachineOption
 	if c.walLayout != walNone {
 		machOpts = append(machOpts, dsttest.Mount("wal"))
@@ -1724,6 +1765,7 @@ func w1(h *dsttest.Harness) {
 			quietDone = true
 		})
 	}, machOpts...)
+	c.sig.mach = mach
 	h.Final(w1FinalName("C8"), func(w *dst.World) error {
 		if !quietDone && !c.cor.over() { // a corrupt DB needn't finish
 			return errors.New("C8: the quiet run after the fault phase never finished")
@@ -1918,8 +1960,10 @@ func w1Open(h *dsttest.Harness, w *dst.World, c w1cfg, mach *dsttest.Machine, ev
 	for attempt := 0; ; attempt++ {
 		d, err := Open("db", c.options(w, h, mach, ev.listener()))
 		if err == nil {
+			c.sig.opened(d)
 			return d, nil
 		}
+		c.sig.openFailed()
 		if !c.cor.diskErr(err) || (h.Phase() != dsttest.Faulty && attempt > 50) {
 			return nil, err
 		}
@@ -2064,6 +2108,7 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 			case err == nil:
 				mb.seq, mb.acked, mb.synced = batchSeq(b), true, synced
 				mb.b = nil
+				c.sig.acked(synced)
 				w.Logf("model: %s -> seq %d", mb.name, mb.seq)
 				if synced {
 					m.markDurable(mb.end())
@@ -2618,6 +2663,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				h.Sometimes("external ingest")
 				if sfxV > 0 {
 					h.Sometimes("external ingest with a synthetic suffix")
+					if cur.TableFormat() < sstable.TableFormatPebblev5 { // fde0deb1's precondition (targeted)
+						h.Sometimes("external ingest with a synthetic suffix into row blocks")
+					}
 				}
 			}
 		default:
@@ -2634,6 +2682,9 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 				excised = append(excised, [2]int{lo, hi})
 			}
 			if stats.MemtableOverlappingFiles > 0 {
+				if c.sig != nil {
+					c.sig.overlapping++
+				}
 				h.Sometimes("ingest overlapping a memtable")
 			} else {
 				h.Sometimes("ingest straight into the LSM")

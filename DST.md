@@ -2734,6 +2734,99 @@ With it, the three cases fail Open with a corruption error. A torn tail
 still opens with every key. A 1000-seed simulated crash sweep has no new
 Open failures.
 
+### F34: a failed Open leaks the data directory's handle when the remote object catalog fails to load
+
+**Title:** objstorage: Open leaks a directory handle when the remote
+object catalog fails to load
+
+**Body:**
+
+With remote storage configured, an `Open` that fails while loading the
+remote object catalog leaves the data directory open. A process that
+retries `Open` leaks one handle per failed attempt.
+
+Where it happens:
+- `remoteobjcat.Open` calls `atomicfs.LocateMarker`, which opens the
+  directory (`fs.OpenDir`) and keeps it in the returned `Marker`.
+- If `loadFromCatalogFile` or `marker.RemoveObsolete` then fails, `Open`
+  returns the error without closing the marker.
+- In `objstorageprovider.open`, when `remoteInit` fails after
+  `p.remote.catalog` is set (for instance in `sharedcache.Open`, or in
+  `ensureStorageLocked` for an object's locator), only `p.localClose()`
+  runs; the catalog and the cache aren't closed.
+
+Reproduction: a DB with `Experimental.RemoteStorage` set and a creator
+ID (so a catalog file exists), closed, then reopened through a VFS that
+fails reads of the `REMOTE-OBJ-CATALOG-*` file with EIO. The `Open`
+fails as expected; the data directory is still open afterwards. A test
+doing this is ready (a wrapping VFS that counts open files).
+
+A fix: close the marker on those two error paths in
+`remoteobjcat.Open`, and close the cache and catalog in `open` when
+`remoteInit` fails. Same code on master.
+
+### F35 (a comment for #6255): Checkpoint under WAL failover, after the WAL sync
+
+**Comment:**
+
+A second path to the same violation, with WAL failover configured, and
+one that a WAL sync after the capture doesn't close.
+
+`Checkpoint` takes `d.mu.log.manager.List()` at its capture and copies
+only those segments. Under failover, records still queued in the
+failover writer at the capture can be written to a segment created
+after that list: when the primary stalls, the switch rewrites the
+queue's records to a new segment in the secondary. A sync after the
+capture (the fix suggested here) waits for exactly that switch, so the
+records below the visible sequence number are durable, but in a segment
+the copy never reads. The checkpoint keeps a later ingest (it's in the
+MANIFEST) and loses the earlier write.
+
+Reproduction: WAL failover with a controllable unhealthy-latency
+threshold; stall writes to the primary's log files; a NoSync `Set` of
+`a`; an `Ingest` of `z`; lower the threshold; `Checkpoint`. The
+checkpoint holds `z` and not `a`. A test doing this is ready.
+
+A fix: after the sync, take each captured log's segments from a fresh
+`List()` (the copy still stops at the visible sequence number).
+
+### #6229 (a comment): a test and a candidate fix
+
+**Comment:**
+
+A deterministic test for this, driving `recordQueue` directly:
+`initialBufferLen` pushes of NoSync records, a `pop` of them all (a sync
+completing), then a push of a synced record. That record's entry is
+zeroed, and popping it reports 0 syncs, so its `Done` is never called.
+With one more push before the pop, the buffer doubles first and nothing
+is lost, which matches the sequence in the description: the window is a
+single push.
+
+A fix that keeps the reclaim in the producer: clear the slots in
+`[lastTailObservedByProducer, t)` before writing the new entry instead
+of after. The slots being cleared were freed by consumers, and the new
+slot `h % m` is only among them in exactly this case, so writing last
+makes it safe. The test passes with that change.
+
+### F36: DB.Close leaks the data directory's handle when closing the MANIFEST fails
+
+**Title:** db: Close leaks the manifest marker's directory handle when
+the MANIFEST's Close fails
+
+**Body:**
+
+`versionSet.close` closes `vs.manifestFile` and then `vs.manifestMarker`,
+returning at the first error. If closing the MANIFEST fails (close(2) can
+return EIO, and the descriptor is released anyway), the marker, which
+holds an open handle on the data directory, is never closed. `DB.Close`
+returns the error and the handle leaks.
+
+Reproduction: a VFS whose MANIFEST files return EIO from Close (after
+closing); open a DB, write, Close. Close returns EIO and the data
+directory is still open. A test doing this is ready.
+
+A fix: close both and return the first error. Same code on master.
+
 ## 28. Step 3, the workload: external ingest (in progress)
 
 - **External files.**
@@ -3091,3 +3184,277 @@ failed, and two chunks hung. Classified, about an hour's timebox:
   create; without the fix the WAL file stays open, with it nothing does.
 - Pebble's Infof now goes to the verbose log (not into the fingerprint:
   seed 2130 replays the same).
+
+## 31. Guided exploration (go-dst-kit docs/guided-exploration.md)
+
+**Rebase and pin.** go-dst-kit adopt/pebble is rebased onto main 4d0f7cc
+(a fast-forward: main had merged it), plus 41a14b1: a panic that kills its
+process logs its stack, in verbose mode only (the log isn't part of the
+fingerprint). Pebble pins 41a14b1. main's dstmigrate rewrites the base the
+same as before (no diff).
+- Seeds still replay: 1000 seeds of TestDSTW1 against the old pin, traces
+  compared. 2 differ (150, 365), and both are nondeterministic run to run,
+  each with two traces (in one-seed sweeps: 150 gave one trace 3 times in
+  4, 365 likewise). So no seed moved for the pin. 150 and 365 join seed 53
+  (§28) as nondeterministic; probably the same use-after-release, not
+  checked.
+- The plant run on the new pin: every plant caught, at the same rates as
+  before; seed 53 is still flagged nondeterministic.
+
+**Signals** (dst_w1_signals_test.go). None schedules: they read counters
+kept by the harness and the event listener, and Pebble's current version
+without its mutex (a simulation runs one goroutine at a time, and these run
+between steps). With the signals on, the same 1000 seeds replay with the
+same traces (except 150 and 365, above).
+- **Markers:** Pebble's Infof and Errorf templates (the format string, or
+  for a bare "%s"/"%v" the message with file names, keys and numbers made
+  generic), background errors, write stalls, low disk space. Pebble logs
+  few templates itself (4 distinct Infos in 1000 seeds, two of them in
+  every seed); the background errors are where the variety is: 17
+  templates, at 0.1–17% of seeds.
+- **Progress quantities**, from the preconditions of W1's bugs. Over 300
+  seeds (high-water mark per run; "levels" as Progress buckets them):
+
+| quantity | p50 | p90 | p99 | max | levels | runs at the top level |
+|---|---|---|---|---|---|---|
+| L0 sublevels (F23, F5) | 2 | 4 | 6 | 9 | 7 | 2 |
+| L0 files | 2 | 5 | 10 | 15 | 10 | 1 |
+| flushes and compactions in flight (F30, F32, F33) | 1 | 2 | 3 | 4 | 4 | 1 |
+| acknowledged writes not yet synced (C1, F27, F28) | 16 | 817 | 2954 | 5476 | 40 | 1 |
+| MANIFEST edits since its rotation (F25, F29, F4) | 6 | 20 | 48 | 56 | 18 | 2 |
+| failed Opens in a row (F31, F25, F14, F20) | 1 | 12 | 23 | 27 | 16 | 1 |
+| ingests overlapping a memtable (flushable ingests) | 0 | 3 | 10 | 10 | 10 | 3 |
+| background errors since the last Open (F7, F21) | 0 | 2 | 5 | 9 | 7 | 2 |
+
+  None saturates: each top level is reached by 1–3 runs of 300.
+- **Abstract state:** L0 sublevels (capped at 6) and files (bucketed), which
+  of L1–L6 hold files, the format (three buckets: no WAL sync chunks, older,
+  newest), whether a flush or compaction runs, whether the machine is down,
+  checkpoints waiting (capped at 3). Over 300 seeds: 705 distinct states,
+  23 per run at the median, 293 reached by one run, 4 by more than half.
+  The first version kept the exact format version: 1845 states, 890
+  reached by one run, too fine to recur, so I coarsened it.
+
+**The guided no-plant control:** TestDSTW1, every fix on, 1000 runs from
+first seed 1 (keep going), about 3 minutes. 525 fresh seeds, 239 unstruck
+forks, 236 struck forks, up to 6 forks deep. **No failure.**
+
+**Cells: plain against guided.** Runs to the first find, first seeds 801,
+4601, 5601, 7301 (windows clear of the base failures below), budget 1000,
+KeepGoing off. Every find was replayed: all pass with the bug off and fail
+with it on.
+
+| plant (plant-run rate) | plain: 801 / 4601 / 5601 / 7301 | sum | guided | sum |
+|---|---|---|---|---|
+| background-no-backoff (2/200) | 70 / 28 / 2 / 164 | 264 | 119 / 28 / 2 / 51 struck fork | 200 |
+| checkpoint-wal-unflushed (5/300) | 65 / 135 / 140 / 3 | 343 | 103 / 129 fork / 136 struck fork / 3 | 371 |
+| excise-ignores-efos (3/300) | 59 / 35 / 7 / 148 | 249 | 91 / 40 / 7 / 37 fork (a background-error marker) | 175 |
+| external-drops-suffix (4/300) | 9 / 35 / 47 / 67 | 158 | 9 / 40 / 59 / 90 | 198 |
+| fatalf-on-read-eio (5/200) | 85 / 13 / 38 / 38 | 174 | 48 struck fork / 13 / 41 struck fork / 37 fork (an ENOSPC marker) | 139 |
+| all five | | 1188 | | 1083 |
+
+- 7 of the 20 guided finds were forks (4 struck); three clearly sooner than
+  plain (51 vs 164, 37 vs 148, 48 vs 85). The other guided finds were
+  plain's own fresh seeds, sometimes later because forks dilute them. A tie
+  overall (1.1x), as the doc predicts for bugs at 1 in 30–150 seeds.
+- **The rare end, 4000 runs a mode:** 47a8eb6e with its fix off: nothing
+  either way (no check reads ExciseBoundsRecord). No plant (for #6229 and
+  fde0deb1): plain 0 failures; guided 1, the C13 [db] base lead (the db
+  directory open after Close), by a fork two deep from 4660 anchored on
+  "a crash lost an unsynced remove" (path
+  `4660/@28398:2674952745302040977/"a crash lost an unsynced remove"#1:4068037756414279075`),
+  which plain never hit in these windows.
+- **#6229 is outside search: a one-push window, not a capped state.**
+  - First reading: it needs 8192 records unsynced in one failover WAL, and
+    W1 caps that. "acknowledged writes not yet synced" in failover seeds:
+    p50 18, p90 766, max 6330; W1's memtable (64KB–1MB), its power losses
+    every ~300ms and its writers' pacing end a WAL first.
+  - Lifting the caps was built and measured (then reverted): in 1 of 3
+    failover seeds a 4–64MB memtable, 1-op batches, 1 sync in 2000, no
+    W1 power loss and 1–40µs between batches, and a per-WAL quantity
+    ("records in the current WAL since its last sync"). Its high-water
+    mark rose from 77 to 6465 (seed 1) and from 303 to 3099 (seed 46), at
+    2–9s of wall time per such seed.
+  - But push's arithmetic makes the trigger a single push: the slot
+    collides only when the push before left the queue holding exactly m
+    entries and a pop (a sync completing) comes before the very next
+    push. One more push first and the buffer doubles. With one writer,
+    the 8192nd record since the last pop must be the synced one (at most
+    about e^-1/8192 a stretch), and the hang also needs the next record
+    synced. With more, any push during the sync's latency grows the
+    buffer first. A fork at 8191 still needs "sync now, then sync next".
+  - Climbing a quantity reaches the neighbourhood; nothing steers the
+    last step. Scheduling writes around 8192 would plant the trigger.
+    That differs from memberlist's saturated quantity: there the state
+    was reachable and the signal blind to it; here the signal works and
+    the bug sits in a window no distribution of runs lands in.
+  - `TestRecordQueuePushKeepsItsEntry` (wal/dst_6229_test.go) confirms
+    the window: 8192 pushes, a pop, a synced push: the entry is zeroed,
+    its sync never signalled. 8193 pushes before the pop: nothing lost.
+    It passes with a candidate fix (ours; #6229 is open upstream, master
+    unchanged), `record-queue-push-clears-first`: clear the freed slots,
+    then write.
+- **Why fde0deb1 isn't reached:** it needs row-block tables, an external
+  ingest with a synthetic suffix, and a seek consulting IsLowerBound. The
+  suffix marker fires in 2.3% of seeds, the combination with row blocks in
+  1 of 1000.
+  - **Targeted change (built; any find counts as targeted, not blind):**
+    a marker, "external ingest with a synthetic suffix into row blocks",
+    and half the crdbKeys seeds drawn at or above FormatColumnarBlocks
+    redrawn below it (drawn last, so other seeds keep every draw). The
+    combination now fires in 5 of 1000 seeds (0.5%).
+- **Base failures in plain sweeps of seeds 1–9000** (every fix on, leads):
+  C6 strict (724, 4152, 4508, 7291, 8589: an ingest kept above a dropped
+  batch, with F9's fix on), C13 [db] (3025, 8874, and guided's 4660 fork),
+  C1 (2130). The corrupt cell (wal-ignore-sync-offset) is confounded: the
+  corrupt test's base failure rate (about 1.7%) is above the plant's.
+- **The C13 [db] class is F34 `catalog-open-closes-on-error` (new; the same
+  on master; no upstream match).** remoteobjcat.Open locates the catalog's
+  marker, which opens the data directory, and returns without closing it when
+  loading the catalog file (or removing obsolete markers) fails. The
+  provider's open, when remoteInit fails after the catalog is attached,
+  closes only the local side. Every retried Open that fails there leaks a
+  directory handle. Found from the guided fork of 4660 (a simfs build that
+  recorded each handle's opening stack: catalog.go's LocateMarker inside
+  recovery's provider Open; a read EIO on the catalog file at that Open).
+  The fork path and plain seeds 3025 and 8874 fail without the fix and pass
+  with it. `TestFailedCatalogLoadLeaksNoFile` (dst_f34_test.go, real disk,
+  a read EIO on the catalog file at reopen): the directory stays open
+  without the fix, nothing does with it. **This is guided exploration's
+  find:** plain sweeps of the same four windows never hit it.
+- **F33's test:** `TestBlobRewriteOfCorruptFileIsReported` (dst_f33_test.go,
+  MemFS, a blob file made half garbage, corrupted, reopened with automatic
+  compactions). With the other fixes on, without F33's fix: 26,227 failed
+  rewrites of the same file in 2s, none reported; with it, one, reported.
+  (With blob-rewrite-abort's fix off too, the failed rewrite panics on its
+  buffer pool first: the parked seed 1834's message. A hypothesis, not
+  checked: 1834 may be that path with another trigger; no replay shows it
+  yet.)
+- **#6229's lesson:** no steering climbs past a state the workload caps.
+  "acknowledged writes not yet synced" fires and climbs, but W1's
+  memtables rotate the WAL before 8192 records: the same lesson as
+  memberlist's capped quantity.
+- **The C6-strict class is F35 `checkpoint-lists-wal-after-sync`, F9's
+  second path (#6255's contract, under WAL failover; the same on master).**
+  All five seeds (724, 4152, 4508, 7291, 8589) run WAL failover. Checkpoint
+  lists each WAL's segments at its capture and copies only those. With
+  failover, records still queued in the failover writer at the capture can
+  land in a segment created after the list. In 7291, F9's post-capture sync
+  waited while the failover writer switched to a new segment (its LogWriter
+  spawned at 148.5ms). The copy, 35 batches in 9854 bytes, missed the
+  batches below the visible sequence number (87) that went there, while a
+  later ingest stayed.
+  - Candidate fix (ours): after F9's sync, take each captured log's
+    segments from a fresh List (a log missing from it keeps its captured
+    segments); the copy still stops at the visible sequence number.
+  - All five fail without it and pass with it. In 7291 the two runs are
+    identical up to the segment switch and first differ at the fix's re-list
+    (149.2ms), so the pass is the fix's doing, not another history.
+  - Upstream: belongs as a comment on #6255 (another path to the same
+    violation), not a new issue. A draft only, with the other drafts; never
+    posted.
+- **Validation hunt with every fix (F34 and F35 included):** TestDSTW1,
+  seeds 1–1000, keepgoing, 59s: 0 failures (the C6-strict seed 724 and
+  the C13 [db] seeds among them now pass).
+- **F35's test:** `TestCheckpointUnderWALFailoverHoldsAPrefix`
+  (dst_f35_test.go, MemFS, WAL failover): a NoSync write whose primary
+  write is stalled, an ingest, then a checkpoint whose sync waits for
+  failover to switch. With F9's fix on and F35's off, the checkpoint holds
+  the ingest but not the write (3 of 3); with both, both (3 of 3).
+- **A harness fix, no escape:** manual.py (our hand-written patch, not
+  dstmigrate's output) set the failover record queue's World before
+  init's `*q = recordQueue{...}`, which wiped it. So `q.world` was always
+  nil. pop's `dstworld.NowMono(dstworld.Or(q.world))` then took Or's nil
+  branch, `dst.Current()`, which returns the calling task's World: pop
+  runs on the LogWriter's flush goroutine or a Close path, both simulated
+  tasks, so it read the simulated clock all along. The real World (the
+  realworld.Default() that dst.Current returns outside any task) was never
+  reached. It is now set after the assignment.
+  - dstlint's [flags-unset-world] should have reported the literal (a
+    `world` parameter at hand, the field unset) and didn't: it excuses a
+    literal whose variable's World field the function assigns anywhere,
+    before or after, so the earlier `q.world = world` excused it. Its doc
+    says "sets later"; the code didn't compare positions. Fixed on
+    go-dst-kit adopt/pebble (8b22dad): only a set after the literal's end
+    excuses it; testdata has set-before-overwrite (flagged) and
+    set-after (excused), and with the position check removed the new
+    case goes unflagged. On the old failover writer the fixed analyzer
+    reports `wal.recordQueue literal leaves world unset while world is at
+    hand`; on pebble now it reports the same 13 hits as before (pooled
+    values and a test fixture's dst.Once, all older than this round),
+    nothing new.
+  - The probe: a build counting pops with a nil queue World, by
+    `dst.Current().Simulated()`, over seeds 1–400: 15,504 pops, all on a
+    simulated World, 0 on the real one.
+  - Traces before and after the fix, seeds 1–1000: identical except 150,
+    365, 430 and 956, each of which gives two traces on either binary
+    (three replays each). So 430 and 956 join 53, 150 and 365 as
+    nondeterministic (open; not this fix).
+- **F36 `version-set-close-closes-marker` (new; the same on master):**
+  versionSet.close closes the MANIFEST file, then the manifest marker,
+  returning at the first error. A MANIFEST close that fails (EIO from
+  close(2), which still closes the descriptor) leaves the marker's
+  directory handle open. C13 "[ckpt-3]", seed 8120 (a plain find in the
+  fde0deb1 cells; a checkpoint the harness opened and closed, its MANIFEST
+  close failing). Opener stacks: the leaked handle is LocateMarkerInListing
+  in findCurrentManifest. Candidate fix (ours): close both, return the
+  first error. 8120 fails without it, passes with it.
+  `TestCloseWithFailedManifestCloseLeaksNoFile` (dst_f36_test.go, MemFS,
+  EIO on the MANIFEST's close): the directory stays open without the fix,
+  nothing with it.
+- **The fde0deb1 rare cells, after the targeted change** (TestDSTW1, every
+  fix, no plant; first seeds 801, 4601, 5601, 7301; 1000 runs each):
+
+  | | 801 | 4601 | 5601 | 7301 |
+  |---|---|---|---|---|
+  | plain | 0 failed | 0 failed | 0 failed | 1 failed: run 820, seed 8120, C13 [ckpt-3] = F36 |
+  | guided | 0 failed | 0 failed | 0 failed | 0 failed |
+
+  - Neither mode reached fde0deb1. The row-blocks marker fired in 31 plain
+    runs and 61 guided runs (guided: 2049 fresh seeds, 1951 forks; no fork
+    anchored on that marker). So guidance doubled the time spent in the
+    precondition, and it still isn't enough: the bug also needs a seek whose
+    probe falls between the synthetic suffix and the on-disk one, so that
+    IsLowerBound answers wrongly. That is the held near-miss marker.
+  - F36 is a plain find, the rare end's only find. Guided's 7301 run
+    spent 553 of its 1000 runs on fresh seeds (7301–7853), so it never
+    reached seed 8120.
+- **Validation hunt with every fix, F36 and #6229's included:** seeds
+  1–1000, 0 failures; 8120 passes.
+- **The nondeterministic seeds (53, 150, 365, 430, 956): seed 430 traced,
+  timeboxed (1h), parked. Classified as Pebble-side data, not the
+  schedule, the random streams or the GC; a library escape isn't excluded
+  but nothing points at one.**
+  - The runner's own pinpoint (DeterminismChecks on, -dst.xprocess=false)
+    puts the first difference at step 24079, "in the random draws": in
+    the step before it, a reader goroutine (from the cache's
+    unrefAndTryRemoveFromMap to getWithReadEntry's RLock) drew a different
+    number of times. 14 replays split about 5 to 9 between two paths.
+  - A throwaway go-dst-kit build logging every draw and yield in that step,
+    with stacks: every draw and yield before the step is the same in both
+    paths. In the step, the harness's iterator check runs SetBounds then
+    Last. In one path the sstable iterator's SeekLT finds its data block
+    already loaded and valid (`i.dataBH == bhp.Handle &&
+    PD(&i.data).Valid()` in loadDataBlock) and so skips a reload; in the
+    other it reloads (a release, then the cache's RLock, a yield). So the
+    iterator's state was already different, with no draw or yield to show
+    it: data, not scheduling.
+  - Not the GC: the same split with GOGC=off and with GOGC=1. Not
+    per-P state such as a sync.Pool's local cache: the same split (8 to 6
+    of 14) with the process's real GOMAXPROCS=1 and -dst.parallel=1, and
+    no raw sync.Pool is left in Pebble's non-test code (every pool is a
+    dst.Pool, which in a simulation always calls New). Not the
+    harness's maps (W1's maps are lookups only). dstlint reports no escape
+    in sstable, cache or block.
+  - Left: a map iteration in Pebble's read path or LSM bookkeeping,
+    logic that depends on a pointer, or a read of memory the iterator no
+    longer owns (seed 430 also panics at 33.01s with "Release called on a
+    BufferPool with in-use buffers", in a killed incarnation's
+    table-stats goroutine, as the parked seed 1834 does). Next step: log
+    the sstable iterator's state (dataBH, offset, restarts) at each
+    positioning call and diff the two paths for the first silent
+    difference.
+- **The plant run after the fde0deb1 redraw:** every plant caught, at rates
+  within a few seeds of before (largest moves: fatalf-on-read-eio 5 to 8 of
+  200, checkpoint-leaks-options-file 6 to 9 of 200, external-drops-suffix 4
+  to 2 of 300).

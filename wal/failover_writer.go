@@ -5,6 +5,7 @@
 package wal
 
 import (
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"sync/atomic"
 	"time"
@@ -144,11 +145,11 @@ type recordQueue struct {
 }
 
 func (q *recordQueue) init(world *dst.World, failoverWriteAndSyncLatency prometheus.Histogram) {
-	q.world = world
 	*q = recordQueue{
 		buffer:                      make([]recordQueueEntry, initialBufferLen),
 		failoverWriteAndSyncLatency: failoverWriteAndSyncLatency,
 	}
+	q.world = world
 }
 
 // NB: externally synchronized, i.e., no concurrent push calls.
@@ -176,6 +177,11 @@ func (q *recordQueue) push(
 		q.mu.Unlock()
 	}
 	q.mu.RLock()
+	if dstbugs.Fix("record-queue-push-clears-first") {
+		for i := q.lastTailObservedByProducer; i < t; i++ {
+			q.buffer[int(i)%m] = recordQueueEntry{}
+		}
+	}
 	q.buffer[int(h)%m] = recordQueueEntry{
 		p:          p,
 		opts:       opts,
@@ -185,7 +191,7 @@ func (q *recordQueue) push(
 	// Reclaim memory for consumed entries. We couldn't do that in pop since
 	// multiple consumers are popping using CAS and that immediately transfers
 	// ownership to the producer.
-	for i := q.lastTailObservedByProducer; i < t; i++ {
+	for i := q.lastTailObservedByProducer; i < t && !dstbugs.Fix("record-queue-push-clears-first"); i++ {
 		q.buffer[int(i)%m] = recordQueueEntry{}
 	}
 	q.lastTailObservedByProducer = t

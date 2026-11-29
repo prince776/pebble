@@ -102,9 +102,15 @@ func Open(fs vfs.FS, dirname string) (*Catalog, CatalogContents, error) {
 	// If the filename is empty, there is no existing catalog.
 	if c.mu.catalogFilename != "" {
 		if err := c.loadFromCatalogFile(c.mu.catalogFilename); err != nil {
+			if dstbugs.Fix("catalog-open-closes-on-error") {
+				_ = c.mu.marker.Close()
+			}
 			return nil, CatalogContents{}, err
 		}
 		if err := c.mu.marker.RemoveObsolete(); err != nil {
+			if dstbugs.Fix("catalog-open-closes-on-error") {
+				_ = c.mu.marker.Close()
+			}
 			return nil, CatalogContents{}, err
 		}
 		// TODO(radu): remove obsolete catalog files.

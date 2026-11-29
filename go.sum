@@ -181,6 +181,8 @@ github.com/prince776/go-dst-kit v0.2.1-0.20261128145045-177e9e627750 h1:zytXJfs3
 github.com/prince776/go-dst-kit v0.2.1-0.20261128145045-177e9e627750/go.mod h1:0xndArfgTlvMaQtpg0Iwe/FhSplvNox334pv6t3XHk8=
 github.com/prince776/go-dst-kit v0.2.1-0.20261128152308-53ebebf96554 h1:bXU5DThXtwAKiz5i+nZNf743ORFbeqSaULFNdmFhKcY=
 github.com/prince776/go-dst-kit v0.2.1-0.20261128152308-53ebebf96554/go.mod h1:0xndArfgTlvMaQtpg0Iwe/FhSplvNox334pv6t3XHk8=
+github.com/prince776/go-dst-kit v0.2.1-0.20261129123358-41a14b1cc688 h1:Hp1gi/SmUBcK7dlTPZRTE0cLgP0Tv4AK8qC7vikV4yg=
+github.com/prince776/go-dst-kit v0.2.1-0.20261129123358-41a14b1cc688/go.mod h1:0xndArfgTlvMaQtpg0Iwe/FhSplvNox334pv6t3XHk8=
 github.com/prometheus/client_golang v0.9.1/go.mod h1:7SWBe2y4D6OKWSNQJUaRYU/AaXPKyh/dDVn+NZz0KFw=
 github.com/prometheus/client_golang v0.9.3/go.mod h1:/TN21ttK/J9q6uSwhBd54HahCDft0ttaMvbicHlPoso=
 github.com/prometheus/client_golang v1.16.0 h1:yk/hx9hDbrGHovbci4BY+pRMfSuuat626eFsHb7tmT8=

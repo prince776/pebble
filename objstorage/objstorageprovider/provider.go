@@ -7,6 +7,7 @@ package objstorageprovider
 import (
 	"cmp"
 	"context"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"io"
 	"os"
 	"slices"
@@ -245,6 +246,14 @@ func open(settings Settings) (p *provider, _ error) {
 
 	// Initialize remote subsystem (if configured) and add remote objects.
 	if err := p.remoteInit(); err != nil {
+		if dstbugs.Fix("catalog-open-closes-on-error") {
+			if p.remote.cache != nil {
+				_ = p.remote.cache.Close()
+			}
+			if p.remote.catalog != nil {
+				_ = p.remote.catalog.Close()
+			}
+		}
 		_ = p.localClose()
 		return nil, err
 	}

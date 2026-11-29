@@ -268,6 +268,16 @@ func (vs *versionSet) initRecoveredDB(
 }
 
 func (vs *versionSet) close() error {
+	if dstbugs.Fix("version-set-close-closes-marker") {
+		var err error
+		if vs.manifestFile != nil {
+			err = vs.manifestFile.Close()
+		}
+		if vs.manifestMarker != nil {
+			err = firstError(err, vs.manifestMarker.Close())
+		}
+		return err
+	}
 	if vs.manifestFile != nil {
 		if err := vs.manifestFile.Close(); err != nil {
 			return err

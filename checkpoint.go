@@ -260,6 +260,16 @@ func (d *DB) Checkpoint(
 		if err := d.LogData(nil /* data */, Sync); err != nil {
 			return err
 		}
+		if dstbugs.Fix("checkpoint-lists-wal-after-sync") {
+			fresh := d.mu.log.manager.List()
+			for i := range allLogicalLogs {
+				for _, f := range fresh {
+					if f.Num == allLogicalLogs[i].Num {
+						allLogicalLogs[i] = f
+					}
+				}
+			}
+		}
 	}
 
 	// Wrap the normal filesystem with one which wraps newly created files with
