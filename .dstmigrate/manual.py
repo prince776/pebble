@@ -2282,6 +2282,98 @@ open('recovery.go','w').write(src.rstrip('\n')+'''
 var DSTOnManifestTail func(laterValid bool)
 ''')
 
+# compaction-keeps-value-error (upstream f546ea14, #6253, after our base):
+# iterNext overwrote a recorded value read error with the input's nil
+# error when the input ran out, so a compaction installed the key with an
+# empty value. Seed 1271 of the 3000-seed rescore (C4, "garbage value (0
+# bytes)").
+sub('internal/compact/iterator.go', '''	if i.iterKV == nil {
+		i.err = i.iter.Error()
+	}
+	return i.iterKV != nil''', '''	if i.iterKV == nil {
+		if !dstbugs.Fix("compaction-keeps-value-error") {
+			i.err = i.iter.Error()
+		} else if err := i.iter.Error(); err != nil {
+			// Preserve a value-fetch error when the input is exhausted
+			// without an error.
+			i.err = err
+		}
+	}
+	return i.iterKV != nil''')
+
+# F30 compaction-elision-returns-read-error: skipDueToSingleDeleteElision
+# checks i.err right after nextInStripe, before the stripe change, and
+# panics on it. nextInStripe sets i.err on a read error of the compaction's
+# input (returning newStripeNewKey, i.iterKV nil), so a read EIO while a
+# compaction elides a SingleDelete kills the process, in every build. (The
+# other panic(i.err) sites check for sameStripe first, where i.err can't be
+# set.) The deferred BufferPool.Release then panics too ("in-use buffers"),
+# hiding the first. Seed 1914 of the 3000-seed rescore (C10). Candidate fix
+# (ours): return, leaving i.err; Next's loop ends on i.iterKV == nil and
+# the compaction fails with the error.
+sub('internal/compact/iterator.go', '''		stripeChange := i.nextInStripe()
+		if i.err != nil {
+			panic(i.err)
+		}''', '''		stripeChange := i.nextInStripe()
+		if i.err != nil {
+			if dstbugs.Fix("compaction-elision-returns-read-error") {
+				return
+			}
+			panic(i.err)
+		}''')
+sub('internal/compact/iterator.go', '''				change := i.nextInStripe()
+				if i.err != nil {
+					panic(i.err)
+				}''', '''				change := i.nextInStripe()
+				if i.err != nil {
+					if dstbugs.Fix("compaction-elision-returns-read-error") {
+						return
+					}
+					panic(i.err)
+				}''')
+
+# F31 open-error-closes-wal-writer: Manager.Close requires its writers to
+# be closed, and Open's error path closes the WAL manager (maybeCleanUp)
+# without closing d.mu.log.writer. The standalone manager closes its writer
+# itself; the failover manager doesn't, so an Open that fails after
+# creating its WAL leaks the LogWriter (its flushLoop goroutine and its
+# file), one per retry. Seed 1314 of the 3000-seed rescore (C9). Candidate
+# fix (ours): close the writer first (deferred after the manager's close,
+# so it runs before it).
+sub('open.go', '''	defer maybeCleanUp(walManager.Close)
+	d.mu.log.manager = walManager
+''', '''	defer maybeCleanUp(walManager.Close)
+	d.mu.log.manager = walManager
+	if dstbugs.Fix("open-error-closes-wal-writer") {
+		defer maybeCleanUp(func() error {
+			if d.mu.log.writer == nil {
+				return nil
+			}
+			_, err := d.mu.log.writer.Close()
+			d.mu.log.writer = nil
+			return err
+		})
+	}
+''')
+
+# excise-seqnum-to-apply (upstream 47a8eb6e, after our base; a section 13
+# benchmark item): ingest passed the first table's seqnum to ingestApply as
+# the excise's, so the MANIFEST's ExciseBoundsRecord held the wrong one.
+sub('ingest.go', '''		if args.ExciseSpan.Valid() {
+			seqNum++ // the first seqNum is reserved for the excise.
+		}''', '''		exciseSeqNum := seqNum + 1 // as at the base: the first table's
+		if dstbugs.Fix("excise-seqnum-to-apply") {
+			exciseSeqNum = seqNum
+		}
+		if args.ExciseSpan.Valid() {
+			seqNum++ // the first seqNum is reserved for the excise.
+		}''')
+sub('ingest.go', '''		ve, manifestUpdateDuration, err = d.ingestApply(ctx, jobID, loadResult, mut, args.ExciseSpan, args.ExciseBoundsPolicy, seqNum, args.SkipRemoteProbe)''', '''		applySeqNum := seqNum
+		if dstbugs.Fix("excise-seqnum-to-apply") && args.ExciseSpan.Valid() {
+			applySeqNum = exciseSeqNum
+		}
+		ve, manifestUpdateDuration, err = d.ingestApply(ctx, jobID, loadResult, mut, args.ExciseSpan, args.ExciseBoundsPolicy, applySeqNum, args.SkipRemoteProbe)''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

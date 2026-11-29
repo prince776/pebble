@@ -2004,6 +2004,10 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 		// assign the lowest sequence number in the set of sequence numbers for this
 		// ingestion to the excise. Note that we've already allocated sstCount+1
 		// sequence numbers in this case.
+		exciseSeqNum := seqNum + 1 // as at the base: the first table's
+		if dstbugs.Fix("excise-seqnum-to-apply") {
+			exciseSeqNum = seqNum
+		}
 		if args.ExciseSpan.Valid() {
 			seqNum++ // the first seqNum is reserved for the excise.
 		}
@@ -2036,7 +2040,11 @@ func (d *DB) ingest(ctx context.Context, args ingestArgs) (IngestOperationStats,
 		}
 		// Assign the sstables to the correct level in the LSM and apply the
 		// version edit.
-		ve, manifestUpdateDuration, err = d.ingestApply(ctx, jobID, loadResult, mut, args.ExciseSpan, args.ExciseBoundsPolicy, seqNum, args.SkipRemoteProbe)
+		applySeqNum := seqNum
+		if dstbugs.Fix("excise-seqnum-to-apply") && args.ExciseSpan.Valid() {
+			applySeqNum = exciseSeqNum
+		}
+		ve, manifestUpdateDuration, err = d.ingestApply(ctx, jobID, loadResult, mut, args.ExciseSpan, args.ExciseBoundsPolicy, applySeqNum, args.SkipRemoteProbe)
 	}
 
 	// Only one ingest can occur at a time because if not, one would block waiting

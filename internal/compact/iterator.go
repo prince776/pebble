@@ -749,7 +749,13 @@ func (i *Iter) iterNext() bool {
 		i.nextMeta = base.KVMeta{}
 	}
 	if i.iterKV == nil {
-		i.err = i.iter.Error()
+		if !dstbugs.Fix("compaction-keeps-value-error") {
+			i.err = i.iter.Error()
+		} else if err := i.iter.Error(); err != nil {
+			// Preserve a value-fetch error when the input is exhausted
+			// without an error.
+			i.err = err
+		}
 	}
 	return i.iterKV != nil
 }
@@ -1108,6 +1114,9 @@ func (i *Iter) skipDueToSingleDeleteElision() {
 	for {
 		stripeChange := i.nextInStripe()
 		if i.err != nil {
+			if dstbugs.Fix("compaction-elision-returns-read-error") {
+				return
+			}
 			panic(i.err)
 		}
 		switch stripeChange {
@@ -1158,6 +1167,9 @@ func (i *Iter) skipDueToSingleDeleteElision() {
 				// that was single deleted.
 				change := i.nextInStripe()
 				if i.err != nil {
+					if dstbugs.Fix("compaction-elision-returns-read-error") {
+						return
+					}
 					panic(i.err)
 				}
 				switch change {

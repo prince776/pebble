@@ -381,6 +381,16 @@ func Open(dirname string, opts *Options) (db *DB, err error) {
 
 	defer maybeCleanUp(walManager.Close)
 	d.mu.log.manager = walManager
+	if dstbugs.Fix("open-error-closes-wal-writer") {
+		defer maybeCleanUp(func() error {
+			if d.mu.log.writer == nil {
+				return nil
+			}
+			_, err := d.mu.log.writer.Close()
+			d.mu.log.writer = nil
+			return err
+		})
+	}
 
 	// The delete pacer will call calculateDiskAvailableBytes (and thus
 	// GetDiskUsage) O(number of file deletions) times. This may seem inefficient,
