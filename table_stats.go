@@ -324,6 +324,10 @@ func (d *DB) scanBlobFileProperties(
 		maxNum--
 		v, err := d.fileCache.findOrCreateBlob(ctx, f.Physical, block.InitFileReadStats{})
 		if err != nil {
+			if dstbugs.Fix("table-stats-skips-corrupt-blob") && base.IsCorruptionError(err) {
+				d.opts.EventListener.BackgroundError(err)
+				continue
+			}
 			// Set moreRemain so we'll try again.
 			moreRemain = true
 			continue
@@ -332,6 +336,10 @@ func (d *DB) scanBlobFileProperties(
 		blobProps, err := blobReader.ReadProperties(ctx)
 		v.Unref()
 		if err != nil {
+			if dstbugs.Fix("table-stats-skips-corrupt-blob") && base.IsCorruptionError(err) {
+				d.opts.EventListener.BackgroundError(err)
+				continue
+			}
 			// Set moreRemain so we'll try again.
 			moreRemain = true
 			continue

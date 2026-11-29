@@ -72,7 +72,8 @@ func w1CorruptKind(file string) string {
 		return "wal"
 	case strings.HasPrefix(b, "MANIFEST-"):
 		return "manifest"
-	case strings.HasPrefix(b, "OPTIONS-"), strings.HasPrefix(b, "marker."), strings.HasSuffix(b, ".dbtmp"):
+	case strings.HasPrefix(b, "OPTIONS-"), strings.HasPrefix(b, "marker."), strings.HasSuffix(b, ".dbtmp"),
+		b == "failover_source": // a WAL directory's identifier, no data
 		return "meta"
 	default:
 		return "data" // sstables, blob files, catalogs, identifiers: checksummed or checked

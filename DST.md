@@ -2937,3 +2937,157 @@ Open failures.
   - 1000-seed crash hunt (TestDSTW1, no corruption): clean.
 - Seed 53 (§28) stays parked open: use-after-release, next step refcount
   tracing of the released block-cache value.
+
+## 30. The rescore against section 13 (3000 seeds)
+
+TestDSTW1, seeds 0–2999, every known fix on, keep going (4.5 minutes),
+then TestDSTW1Corrupt the same way.
+
+**The first pass failed 4 seeds. Each replays alone, the same way, twice:**
+- **1271 (C4, "garbage value (0 bytes)") = upstream #6253, fixed on
+  master by f546ea14 after our base.** A failed value-block read in a
+  compaction, at the end of its input, was overwritten by the input's nil
+  error: the compaction installed the key with an empty value. Backported
+  as `compaction-keeps-value-error`; seed 1271 passes with it, and with
+  only it.
+- **1914 (C10, "Release called on a BufferPool with in-use buffers") =
+  F30 `compaction-elision-returns-read-error` (new; no upstream match;
+  the same on master).** While a compaction elides a SingleDelete,
+  skipDueToSingleDeleteElision checks i.err right after nextInStripe,
+  before the stripe change, and panics on it. nextInStripe sets i.err on a
+  read error of the input (and returns newStripeNewKey, i.iterKV nil), so
+  one read EIO during that compaction kills the process, in every build.
+  The other `panic(i.err)` sites check for sameStripe first, where i.err
+  can't be set. Unwinding, a deferred BufferPool.Release panics as well
+  (its check is unconditional), and that message hides the first. Found
+  from the panic's stack: go-dst-kit's scheduler now logs it (adopt/pebble).
+  Candidate fix (ours): return, leaving i.err; Next's loop ends on a nil
+  iterKV and the compaction fails with the error. Seed 1914 passes with it,
+  and with only it. A unit test is still to do.
+- **1314 (C9, record.NewLogWriter.func2 still running after Close) = F31
+  `open-error-closes-wal-writer` (new; no upstream match; the same on
+  master).** Manager.Close requires its writers closed ("REQUIRES:
+  Writers and Readers have already been closed"). Open's error path
+  closes the WAL manager (maybeCleanUp) without closing d.mu.log.writer.
+  The standalone manager closes its writer anyway; the failover manager
+  doesn't. So an Open that fails after creating its WAL (here an ENOSPC
+  creating a later file) leaks the failover LogWriter: its flushLoop
+  goroutine and its file, one set per retried Open. Found by logging each
+  LogWriter's creation and close: WAL 000003's failoverWriter was never
+  closed. Candidate fix (ours): close the writer before the manager on
+  that path. Seed 1314 passes with it. A unit test is still to do.
+- **2130 (C1: an acknowledged, synced excise-ingest lost) is open.**
+  WAL on its own disk. The ingest is acked at 2.542s, then a crash. Boot
+  6's Open hits a directory-sync EIO and fails. A crash then loses its
+  unsynced removals (MANIFEST-000046, OPTIONS-000047, WALs 000048 and
+  000053), and boot 7 recovers without the ingest.
+  - It is not 47a8eb6e: backported as `excise-seqnum-to-apply`, it still
+    fails.
+  - It also fails with no fixes at all (as C6, another history).
+  - With open-writes-new-manifest, open-trusts-unsynced-manifest or
+    manifest-durable-before-marker off it passes. Each of those diverges
+    long before the ingest (at 0.01–1.7s), so those passes are other
+    histories and say nothing.
+  - Next: trace boot 6's Open (what it deletes, and which MANIFEST the
+    marker names afterwards) and boot 7's recovery.
+
+**Second pass, with the four new switches in knownFixes: 1 of 3000
+(seed 2130).** So the new fixes cause no new failure in 3000 seeds.
+
+**Section 13, rescored (13 items):**
+
+| Item | Baseline | Now |
+|---|---|---|
+| 79b311b8 marker before MANIFEST durable | out of the model | **found** (F13, unordered directories) |
+| 15b500fb the same, for a checkpoint | out of the model | **found** (F13) |
+| d9a912e8 the same, for the remote catalog | out of the model | **found**: seed 562, C6 (a checkpoint's catalog marker without its file) once remote storage was in every run; backported with 077bb4f9 |
+| d40d2414 syncedOffset only with a histogram | not applicable | not applicable |
+| 4e40d1dc vfs: multiple bugs | not applicable | **found in part**: F16 is its checkpoint.go fix (markers left open on a failed Move). The rest (disk_full, errorfs, memfs) is still not applicable |
+| 47a8eb6e excise seqnum to ingestApply | reachable, not hit | reachable, not hit (EFOS is in the workload now; no check reads ExciseBoundsRecord). Backported |
+| #6229 failover recordQueue.push | reachable, not hit | reachable (failover in a quarter of seeds), not hit in 3000 |
+| #6139 flush retries without backoff | seen, not identified | **found** (F7) |
+| #5064 negative unreferenced value size | reachable, not hit | **found** (F8) |
+| #4560 MANIFEST corruption undetected | out of the model | **found** (F29, corruption faults) |
+| fde0deb1 rowblk IsLowerBound, synthetic suffix | reachable, not hit | reachable (external ingest with suffixes, the read workload), not hit |
+| 4d308359 iterv2 | not applicable | not applicable |
+| 521683ee colblk KeySeeker | not a bug | not a bug |
+
+**Counts:** found 7 (one in part), against 0 at the baseline; reachable
+but not hit 3; not applicable or not a bug 3.
+
+**The corrupt half (TestDSTW1Corrupt, seeds 1–3000, every fix on; run in
+500-seed chunks).** Seeds 1–200 had been clean. Over 3000, about 50 seeds
+failed, and two chunks hung. Classified, about an hour's timebox:
+- **"pebble: closed" panics (443, 1314, 1346, 1829, 2132, 2245, 2334,
+  2408): the harness.** w1Run's `fail` sets stop, but a writer or reader
+  already waiting on life's read lock took it after a failed reopen and
+  used the closed DB. A real failure ends the simulation, so this showed
+  only once C15's judge skipped failures and let runs go on. Writers,
+  readers, flushOnce and compactOnce now check stop after taking the lock.
+  All 8 pass.
+- **F32 `table-stats-skips-corrupt-blob` (new; the same on master; no
+  upstream match): the step-limit livelocks (1109, 1144, 1964, 2378).**
+  scanBlobFileProperties sets moreRemain on any error reading a blob
+  file's properties. The initial table stats load never completes, and
+  collectTableStats is rescheduled at once, forever: a goroutine spins on
+  a corrupt blob file, with no backoff and no error reported. Candidate
+  fix (ours): report a corruption error (BackgroundError) and skip that
+  file; other errors still retry. All 4 pass with it.
+  `TestTableStatsFinishWithCorruptBlobFile` (dst_f32_test.go, MemFS, a
+  byte flipped 20–100 bytes from a blob file's end): without the fix the
+  stats never load in 5s; with it they load and the corruption is
+  reported.
+- **F33 `blob-rewrite-reports-failure` (new; the same on master; no
+  upstream match): the hangs (504, 2843).** blobFileRewriteCompaction.
+  Execute returns nil even when the rewrite failed; the error goes only to
+  the BlobFileRewriteEnd event. compact() never sees it: no
+  BackgroundError, no backoff (F7's included), and RecordError is a TODO
+  anyway ("Track problematic blob files and avoid re-picking the same blob
+  file compaction"). The picker takes the same blob file again at once. In
+  seed 504, blob file 46 failed its checksum 46,202 times, each attempt
+  creating, syncing and removing an output file (that is what made the
+  wall time explode). Candidate fix (ours): return the error, and skip a
+  failed blob file for 30s (5 minutes on a corruption), as table
+  compactions do with problem spans. Both pass with it. My first version
+  only recorded the failure, and changed nothing: the event log showed why.
+  No unit test yet.
+- **C15 as C2 after a MANIFEST bit flip (225, 445, 610, 839, 2331):
+  parked, the allowance unchanged.** The idea: a lost last MANIFEST
+  record (a flush's edit) leaves a hole, not a lost suffix. A plain test
+  didn't show it: WAL recycling keeps the flushed WAL, so the lost edit's
+  data replays again. The seeds' holes need that WAL deleted or reused.
+  WALs other than the last replay strictly (strictWALTail), so a WAL
+  corruption can't make a hole silently.
+- **Parked, with guesses:**
+  - 2030 (an sstable page misdirected from 4096 to 0): block checksums
+    don't cover a block's offset, so a page of whole valid blocks moved
+    within a file reads as good. By design, likely.
+  - 405 (ingest-1.sst, the ingest's source file, corrupted): corrupt input
+    ingested. Probably reported later, or a checksum gap; unchecked.
+  - 1834 (C10 BufferPool again, with F30's fix on): another site that
+    panics on an iterator error, likely.
+  - 2643 (failover_source plus OPTIONS): still C15 after failover_source
+    became metadata (607, 1756, 2003 pass with that fix).
+  - 222, 320, 1450, 1539, 1749, 1878, 2294, 2536, 2549, 2582, 2631, 2839,
+    2841: mixed flips across sstables, blob files, checkpoint files and the
+    MANIFEST. Not looked at.
+- **2130 (W1, parked after one trace).** Boot 6's Open replays nothing
+  from WAL 53 (its two writes were unsynced, lost), then hits a
+  directory-sync EIO. The next crash loses its removals (MANIFEST-000046,
+  OPTIONS-000047, WALs 48 and 53), and boot 7 recovers without the ingest.
+  An excise ingest is only a MANIFEST edit, so the question is which
+  MANIFEST boot 7's marker names. Next: log the marker target at each
+  Open.
+- **724 (W1, parked).** After F32 and F33 joined knownFixes, a 1000-seed
+  hunt fails seed 724 C6 strict: a checkpoint holding an ingest above a
+  batch it dropped, #6255's shape, with F9's fix on. A second path or a
+  gap in that fix. (It passes with F33's fix off: another history.)
+- **F30 and F31 tests.** `TestCompactionElidingSingleDeleteReturnsReadError`
+  (dst_f30_test.go): the n-th sstable read of a SINGLEDEL-eliding
+  compaction fails, n = 1..40. Without the fix the process panics (at the
+  site in skipDueToSingleDeleteElision); with it, all 40 compactions fail
+  with the error. `TestFailedOpenClosesFailoverWAL` (dst_f31_test.go, real
+  disk): a reopen that ratchets the format fails on the format marker's
+  create; without the fix the WAL file stays open, with it nothing does.
+- Pebble's Infof now goes to the verbose log (not into the fingerprint:
+  seed 2130 replays the same).

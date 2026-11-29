@@ -558,6 +558,9 @@ type DB struct {
 	// compactions have failed; used to avoid retrying these compactions too
 	// quickly.
 	problemSpans problemspans.ByLevel
+	// dstFailedBlobs (F33's fix) holds the blob files whose rewrite failed,
+	// with when they may be picked again. Protected by mu.
+	dstFailedBlobs map[base.BlobFileID]time.Time
 
 	// the time at database Open; may be used to compute metrics like effective
 	// compaction concurrency

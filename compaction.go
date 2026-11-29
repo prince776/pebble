@@ -2085,6 +2085,9 @@ func (d *DB) makeCompactionEnvLocked() *compactionEnv {
 	if !d.problemSpans.IsEmpty() {
 		env.problemSpans = &d.problemSpans
 	}
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		env.dstFailedBlobs = d.dstFailedBlobs
+	}
 	return env
 }
 
@@ -2351,6 +2354,18 @@ func (d *DB) handleCompactFailure(c compaction, err error) {
 		return
 	}
 	c.RecordError(&d.problemSpans, err)
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		if bc, ok := c.(*blobFileRewriteCompaction); ok {
+			expiration := 30 * time.Second
+			if IsCorruptionError(err) {
+				expiration = 5 * time.Minute
+			}
+			if d.dstFailedBlobs == nil {
+				d.dstFailedBlobs = map[base.BlobFileID]time.Time{}
+			}
+			d.dstFailedBlobs[bc.input.FileID] = d.opts.private.timeNow().Add(expiration)
+		}
+	}
 	// TODO(peter): count consecutive compaction errors and backoff.
 	d.opts.EventListener.BackgroundError(err)
 }

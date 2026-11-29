@@ -267,7 +267,7 @@ type w1Logger struct {
 	chk  *w1Checks
 }
 
-func (l *w1Logger) Infof(format string, args ...any) {}
+func (l *w1Logger) Infof(format string, args ...any) { l.h.Logf("pebble: "+format, args...) }
 func (l *w1Logger) Errorf(format string, args ...any) {
 	l.h.Logf("pebble error: "+format, args...)
 }
@@ -1959,6 +1959,10 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	writer := func(wid int) {
 		for !stop && h.Phase() == dsttest.Faulty {
 			life.RLock()
+			if stop { // a check failed (or was judged after a corruption) while we waited: cur may be closed
+				life.RUnlock()
+				break
+			}
 			b := cur.NewBatch()
 			mb := &w1Batch{b: b}
 			var names []string
@@ -2419,6 +2423,10 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	reader := func() {
 		for !stop && h.Phase() == dsttest.Faulty {
 			life.RLock()
+			if stop {
+				life.RUnlock()
+				break
+			}
 			readOnce()
 			life.RUnlock()
 			if r.IntN(2) == 0 {
@@ -2710,6 +2718,10 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	}
 	flushOnce := func() {
 		life.RLock()
+		if stop {
+			life.RUnlock()
+			return
+		}
 		at := visible(cur)
 		if err := cur.Flush(); err == nil {
 			m.markDurable(at)
@@ -2721,6 +2733,10 @@ func w1Run(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Model, 
 	}
 	compactOnce := func() {
 		life.RLock()
+		if stop {
+			life.RUnlock()
+			return
+		}
 		lo := r.IntN(c.keys)
 		hi := lo + 1 + r.IntN(c.keys-lo)
 		if err := cur.Compact(context.Background(), m.key(lo), m.key(hi), r.IntN(2) == 0); err == nil {

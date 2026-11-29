@@ -2374,6 +2374,111 @@ sub('ingest.go', '''		ve, manifestUpdateDuration, err = d.ingestApply(ctx, jobID
 		}
 		ve, manifestUpdateDuration, err = d.ingestApply(ctx, jobID, loadResult, mut, args.ExciseSpan, args.ExciseBoundsPolicy, applySeqNum, args.SkipRemoteProbe)''')
 
+# F32 table-stats-skips-corrupt-blob: scanBlobFileProperties sets moreRemain
+# on any error reading a blob file's properties, so the initial table stats
+# load never completes and collectTableStats is rescheduled at once, forever:
+# a corrupt blob file keeps a goroutine spinning (no backoff, no error
+# reported). Seeds 1109, 1144, 1964, 2378 of the corrupt rescore (the step
+# limit). Candidate fix (ours): a corruption error is reported
+# (BackgroundError) and the file skipped; other errors still retry.
+for old in ('''		v, err := d.fileCache.findOrCreateBlob(ctx, f.Physical, block.InitFileReadStats{})
+		if err != nil {
+			// Set moreRemain so we'll try again.
+			moreRemain = true
+			continue
+		}''', '''		blobProps, err := blobReader.ReadProperties(ctx)
+		v.Unref()
+		if err != nil {
+			// Set moreRemain so we'll try again.
+			moreRemain = true
+			continue
+		}'''):
+	new = old.replace('''		if err != nil {
+			// Set moreRemain so we'll try again.''', '''		if err != nil {
+			if dstbugs.Fix("table-stats-skips-corrupt-blob") && base.IsCorruptionError(err) {
+				d.opts.EventListener.BackgroundError(err)
+				continue
+			}
+			// Set moreRemain so we'll try again.''')
+	sub('table_stats.go', old, new)
+
+# F33 blob-rewrite-reports-failure: blobFileRewriteCompaction.Execute
+# returns nil even when the rewrite failed (it only passes the error to the
+# BlobFileRewriteEnd event), so compact() never sees it: no BackgroundError,
+# no backoff, and RecordError (a TODO: "Track problematic blob files and
+# avoid re-picking the same blob file compaction") wouldn't record it anyway.
+# The picker picks the same blob file again at once. A corrupt blob file
+# fails every rewrite: an endless loop, each attempt creating, syncing and
+# removing an output file. Seeds 504 and 2843 of the corrupt rescore (a
+# hang: blob file 46 failed its checksum 46,202 times in seed 504).
+# Candidate fix (ours): return the error, and, as table compactions do with
+# problem spans, skip that blob file for 30s after a failure, or 5 minutes
+# on a corruption.
+sub('db.go', '''	problemSpans problemspans.ByLevel
+''', '''	problemSpans problemspans.ByLevel
+	// dstFailedBlobs (F33's fix) holds the blob files whose rewrite failed,
+	// with when they may be picked again. Protected by mu.
+	dstFailedBlobs map[base.BlobFileID]time.Time
+''')
+sub('compaction_picker.go', '''	problemSpans *problemspans.ByLevel
+}
+''', '''	problemSpans *problemspans.ByLevel
+	// dstFailedBlobs (F33's fix): blob files not to rewrite until then.
+	dstFailedBlobs map[base.BlobFileID]time.Time
+}
+''')
+sub('compaction_picker.go', '''	candidate, ok := p.latestVersionState.blobFiles.ReplacementCandidate()
+	if !ok {
+		// None meet the heuristic.
+		return nil
+	}
+''', '''	candidate, ok := p.latestVersionState.blobFiles.ReplacementCandidate()
+	if !ok {
+		// None meet the heuristic.
+		return nil
+	}
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		if until, failed := env.dstFailedBlobs[candidate.FileID]; failed && p.opts.private.timeNow().Before(until) {
+			return nil
+		}
+	}
+''')
+imports('compaction_picker.go', "time", DB_)
+sub('compaction.go', '''	if !d.problemSpans.IsEmpty() {
+		env.problemSpans = &d.problemSpans
+	}
+	return env''', '''	if !d.problemSpans.IsEmpty() {
+		env.problemSpans = &d.problemSpans
+	}
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		env.dstFailedBlobs = d.dstFailedBlobs
+	}
+	return env''')
+sub('compaction.go', '''	c.RecordError(&d.problemSpans, err)
+	// TODO(peter): count consecutive compaction errors and backoff.''', '''	c.RecordError(&d.problemSpans, err)
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		if bc, ok := c.(*blobFileRewriteCompaction); ok {
+			expiration := 30 * time.Second
+			if IsCorruptionError(err) {
+				expiration = 5 * time.Minute
+			}
+			if d.dstFailedBlobs == nil {
+				d.dstFailedBlobs = map[base.BlobFileID]time.Time{}
+			}
+			d.dstFailedBlobs[bc.input.FileID] = d.opts.private.timeNow().Add(expiration)
+		}
+	}
+	// TODO(peter): count consecutive compaction errors and backoff.''')
+
+sub('blob_rewrite.go', '''	d.opts.EventListener.BlobFileRewriteEnd(info)
+	return nil
+}''', '''	d.opts.EventListener.BlobFileRewriteEnd(info)
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		return err
+	}
+	return nil
+}''')
+
 # W1's cockroachkvs keys (w1cfg.crdbKeys): package pebble's tests can't
 # import cockroachkvs (its blockproperties.go imports pebble), so its
 # comparer and key schema (cockroachkvs.go alone, which doesn't) are

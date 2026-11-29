@@ -8,11 +8,13 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"github.com/prince776/go-dst-kit/dstbugs"
 	"iter"
 	"math"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -46,6 +48,8 @@ type compactionEnv struct {
 	// overlap an active "problem span". It can be nil when there are no problem
 	// spans.
 	problemSpans *problemspans.ByLevel
+	// dstFailedBlobs (F33's fix): blob files not to rewrite until then.
+	dstFailedBlobs map[base.BlobFileID]time.Time
 }
 
 type compactionPickerMetrics struct {
@@ -1827,6 +1831,11 @@ func (p *compactionPickerByScore) pickBlobFileRewriteCandidate(
 	if !ok {
 		// None meet the heuristic.
 		return nil
+	}
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		if until, failed := env.dstFailedBlobs[candidate.FileID]; failed && p.opts.private.timeNow().Before(until) {
+			return nil
+		}
 	}
 	return &pickedBlobFileCompaction{
 		vers:              p.vers,

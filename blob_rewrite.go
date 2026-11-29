@@ -281,6 +281,9 @@ func (c *blobFileRewriteCompaction) Execute(jobID JobID, d *DB) error {
 	info.Done = true
 	info.Err = err
 	d.opts.EventListener.BlobFileRewriteEnd(info)
+	if dstbugs.Fix("blob-rewrite-reports-failure") {
+		return err
+	}
 	return nil
 }
 
