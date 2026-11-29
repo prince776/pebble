@@ -5,8 +5,8 @@
 package binaryfuse
 
 import (
+	"github.com/prince776/go-dst-kit/dst"
 	"iter"
-	"sync"
 )
 
 // hashCollector accumulates key hashes.
@@ -26,7 +26,7 @@ const hashBlockLen = 8192
 
 type hashBlock [hashBlockLen]uint64
 
-var hashBlockPool = sync.Pool{
+var hashBlockPool = dst.Pool{
 	New: func() interface{} {
 		return &hashBlock{}
 	},

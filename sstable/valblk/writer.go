@@ -5,7 +5,7 @@
 package valblk
 
 import (
-	"sync"
+	"github.com/prince776/go-dst-kit/dst"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/invariants"
@@ -36,7 +36,7 @@ type bufferedValueBlock struct {
 	handle block.Handle
 }
 
-var valueBlockWriterPool = sync.Pool{
+var valueBlockWriterPool = dst.Pool{
 	New: func() interface{} {
 		return &Writer{}
 	},

@@ -5,9 +5,9 @@
 package compression
 
 import (
+	"github.com/prince776/go-dst-kit/dst"
 	"math"
 	"math/rand/v2"
-	"sync"
 
 	"github.com/cockroachdb/pebble/internal/ewma"
 )
@@ -66,7 +66,7 @@ func NewAdaptiveCompressor(p AdaptiveCompressorParams) *AdaptiveCompressor {
 
 var _ Compressor = (*AdaptiveCompressor)(nil)
 
-var adaptiveCompressorPool = sync.Pool{
+var adaptiveCompressorPool = dst.Pool{
 	New: func() any { return &AdaptiveCompressor{} },
 }
 

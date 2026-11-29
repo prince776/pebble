@@ -7,8 +7,8 @@
 package manual
 
 import (
+	"github.com/prince776/go-dst-kit/dst"
 	"math/bits"
-	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -45,7 +45,7 @@ func Free(purpose Purpose, b Buf) {
 	pools[sizeClass(b.n)].Put(b.data)
 }
 
-var pools [bits.UintSize]sync.Pool // pools[n] is for allocs of size 1 << n
+var pools [bits.UintSize]dst.Pool // pools[n] is for allocs of size 1 << n
 
 func init() {
 	for i := range pools {

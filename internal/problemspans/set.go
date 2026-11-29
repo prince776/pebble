@@ -6,6 +6,7 @@ package problemspans
 
 import (
 	"fmt"
+	"github.com/cockroachdb/pebble/internal/dstworld"
 	"strings"
 	"time"
 
@@ -39,7 +40,7 @@ type expirationTime crtime.Mono
 
 // Init must be called before a Set can be used.
 func (s *Set) Init(cmp base.Compare) {
-	s.init(cmp, crtime.NowMono)
+	s.init(cmp, func() crtime.Mono { return dstworld.NowMono(nil) })
 }
 
 func (s *Set) init(cmp base.Compare, nowFn func() crtime.Mono) {

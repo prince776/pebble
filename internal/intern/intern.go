@@ -4,9 +4,9 @@
 
 package intern
 
-import "sync"
+import "github.com/prince776/go-dst-kit/dst"
 
-var pool = sync.Pool{
+var pool = dst.Pool{
 	New: func() interface{} {
 		return make(map[string]string)
 	},

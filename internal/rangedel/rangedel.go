@@ -5,7 +5,7 @@
 package rangedel
 
 import (
-	"sync"
+	"github.com/prince776/go-dst-kit/dst"
 
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/invariants"
@@ -89,7 +89,7 @@ func Interleave(
 	return ii, ii
 }
 
-var interleavingIterPool = sync.Pool{
+var interleavingIterPool = dst.Pool{
 	New: func() interface{} {
 		return &interleavingIter{}
 	},

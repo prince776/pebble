@@ -19,8 +19,8 @@ package arenaskl
 
 import (
 	"context"
+	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dstbugs"
-	"sync"
 
 	"github.com/cockroachdb/pebble/internal/base"
 	"github.com/cockroachdb/pebble/internal/treesteps"
@@ -64,7 +64,7 @@ type Iterator struct {
 // Iterator implements the base.InternalIterator interface.
 var _ base.InternalIterator = (*Iterator)(nil)
 
-var iterPool = sync.Pool{
+var iterPool = dst.Pool{
 	New: func() interface{} {
 		return &Iterator{}
 	},

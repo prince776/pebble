@@ -8,8 +8,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"github.com/prince776/go-dst-kit/dst"
 	"os"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -63,7 +63,7 @@ type fragmentIter struct {
 
 var _ keyspan.FragmentIterator = (*fragmentIter)(nil)
 
-var fragmentBlockIterPool = sync.Pool{
+var fragmentBlockIterPool = dst.Pool{
 	New: func() interface{} {
 		i := &fragmentIter{}
 		if invariants.UseFinalizers {

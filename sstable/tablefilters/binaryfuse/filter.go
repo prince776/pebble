@@ -7,6 +7,7 @@ package binaryfuse
 import (
 	"context"
 	"encoding/binary"
+	"github.com/prince776/go-dst-kit/dst"
 	"math/bits"
 	"runtime"
 	"slices"
@@ -48,7 +49,7 @@ func ensureInitialized() {
 	})
 }
 
-var builderPool = sync.Pool{
+var builderPool = dst.Pool{
 	New: func() interface{} {
 		// Preallocate enough size to avoid allocations while ramping up.
 		b := &builder{

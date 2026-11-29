@@ -9,8 +9,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"github.com/prince776/go-dst-kit/dst"
 	"os"
-	"sync"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
@@ -335,7 +335,7 @@ func NewKeyspanIter(
 	return i
 }
 
-var keyspanIterPool = sync.Pool{
+var keyspanIterPool = dst.Pool{
 	New: func() interface{} {
 		i := &KeyspanIter{}
 		if invariants.UseFinalizers {

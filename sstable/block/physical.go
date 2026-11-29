@@ -6,8 +6,8 @@ package block
 
 import (
 	"encoding/binary"
+	"github.com/prince776/go-dst-kit/dst"
 	"slices"
-	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/invariants"
@@ -252,7 +252,7 @@ func (tb *TempBuffer) Release() {
 
 // tempBufferPool is a pool of buffers that are used to temporarily hold either
 // compressed or uncompressed block data.
-var tempBufferPool = sync.Pool{
+var tempBufferPool = dst.Pool{
 	New: func() any {
 		return &TempBuffer{b: make([]byte, 0, tempBufferInitialSize)}
 	},

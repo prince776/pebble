@@ -8,7 +8,7 @@ package compression
 
 import (
 	"encoding/binary"
-	"sync"
+	"github.com/prince776/go-dst-kit/dst"
 
 	"github.com/cockroachdb/errors"
 	"github.com/cockroachdb/pebble/internal/base"
@@ -22,7 +22,7 @@ type zstdCompressor struct {
 
 var _ Compressor = (*zstdCompressor)(nil)
 
-var zstdCompressorPool = sync.Pool{
+var zstdCompressorPool = dst.Pool{
 	New: func() any { return &zstdCompressor{} },
 }
 

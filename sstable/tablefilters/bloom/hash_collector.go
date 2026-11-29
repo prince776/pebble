@@ -5,8 +5,8 @@
 package bloom
 
 import (
+	"github.com/prince776/go-dst-kit/dst"
 	"iter"
-	"sync"
 )
 
 // hashCollector accumulates key hashes.
@@ -26,7 +26,7 @@ const hashBlockLen = 16384
 
 type hashBlock [hashBlockLen]uint32
 
-var hashBlockPool = sync.Pool{
+var hashBlockPool = dst.Pool{
 	New: func() interface{} {
 		return &hashBlock{}
 	},
