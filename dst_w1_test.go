@@ -3147,7 +3147,7 @@ func (n *w1Newest) Finish(includesBase bool) ([]byte, io.Closer, error) {
 // disk stalls (100ms to 30s, ending with the fault phase), slow disks and
 // a slow machine's short stalls (the network kinds don't apply to one
 // machine).
-var w1Faults = fault.Enable("host.power-loss", "process.kill", "disk.full", "disk.errors", "points.latency").Enable(faults.Disk...).Enable(faults.Gray...)
+var w1Faults = fault.Enable("host.crash", "disk.full", "disk.errors", "points.latency").Enable(faults.Disk...).Enable(faults.Gray...)
 
 // w1Recovery is the recovery phase: long enough for C8's quiet run on a
 // slow disk (Gray: fsyncs 10 to 100 times slower, up to about 200ms on
