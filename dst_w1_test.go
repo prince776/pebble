@@ -32,6 +32,8 @@ import (
 	"github.com/cockroachdb/pebble/wal"
 	"github.com/prince776/go-dst-kit/dst"
 	"github.com/prince776/go-dst-kit/dsttest"
+	"github.com/prince776/go-dst-kit/fault"
+	"github.com/prince776/go-dst-kit/faults"
 )
 
 // W1, the contract workload (DST.md section 4). One simulated machine runs
@@ -1882,7 +1884,7 @@ func w1Closed(h *dsttest.Harness, w *dst.World, mach *dsttest.Machine, m *w1Mode
 // disk stalled or the machine paused (overlapping intervals counted once).
 // A time-bounded check allows for it, as raft's leadership bound does.
 func w1Held(mach *dsttest.Machine, from, to time.Time) time.Duration {
-	return heldWithin(append(mach.DiskStalls(), mach.Pauses()...), from, to)
+	return heldWithin(append(mach.Timeline().Of(dsttest.Stalled).Intervals(), mach.Timeline().Of(dsttest.Paused).Intervals()...), from, to)
 }
 
 // heldWithin is the length of [from, to) covered by the union of ivs; an
@@ -3145,7 +3147,7 @@ func (n *w1Newest) Finish(includesBase bool) ([]byte, io.Closer, error) {
 // disk stalls (100ms to 30s, ending with the fault phase), slow disks and
 // a slow machine's short stalls (the network kinds don't apply to one
 // machine).
-var w1Faults = dsttest.Faults{Crash: true, Kill: true, Disk: true, DiskErrors: true, Gray: true}
+var w1Faults = fault.Enable("host.power-loss", "process.kill", "disk.full", "disk.errors", "points.latency").Enable(faults.Disk...).Enable(faults.Gray...)
 
 // w1Recovery is the recovery phase: long enough for C8's quiet run on a
 // slow disk (Gray: fsyncs 10 to 100 times slower, up to about 200ms on

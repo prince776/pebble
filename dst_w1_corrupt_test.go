@@ -21,7 +21,7 @@ import (
 )
 
 // C15, corruption is never silent (DST.md 15.3). TestDSTW1Corrupt runs W1
-// with go-dst-kit's silent corruption (Faults.Corrupt): now and then a
+// with go-dst-kit's silent corruption (disk.corrupt): now and then a
 // byte of a file flips, or a page of it holds another page's content, in
 // reads and on disk alike, with no error. Pebble checksums its WALs,
 // MANIFESTs, sstables and blob files, so a corruption must be reported
@@ -37,12 +37,12 @@ import (
 //     corruption is one Pebble is allowed not to see (w1Corrupt.allowed).
 //   - The other checks (liveness, resources, metrics) keep their names.
 //
-// Without Faults.Corrupt nothing is corrupted, and W1 is unchanged.
+// Without disk.corrupt nothing is corrupted, and W1 is unchanged.
 
 // TestDSTW1Corrupt is W1 with silent corruption (C15's sweep).
 func TestDSTW1Corrupt(t *testing.T) {
 	f := w1Faults
-	f.Corrupt = true
+	f = f.Enable("disk.corrupt")
 	dsttest.Run(t, dsttest.Options{Seeds: 50, Faults: f, FaultPhase: 3 * time.Second, RecoveryPhase: w1Recovery}, w1)
 }
 
